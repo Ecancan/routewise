@@ -321,6 +321,25 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
                     .unwrap_or(168);
                 sink.send_json(200, &live::summary(hours).map_err(db_failure)?);
             }
+        "/api/worker/live" => {
+            let (_path_part, query_part) = req.route().split_once('?').unwrap_or((req.route(), ""));
+            let mut sid = "";
+            let mut after: usize = 0;
+            for kv in query_part.split('&') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    match k {
+                        "session" => sid = v,
+                        "after" => after = v.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+            }
+            if sid.is_empty() {
+                return Err(Failure::value("missing session"));
+            }
+            sink.send_json(200, &live_events::read(sid, after));
+        },
+
             p => match device_provider(p) {
                 Some(provider) => sink.send_json(200, &device_login::status(provider)),
                 None => return Ok(false),
@@ -623,25 +642,6 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             verify_key(app, &app.key())?;
             sink.send_json(200, &json!({"verified": true}));
         }
-
-        "/api/worker/live" => {
-            let (_path_part, query_part) = path.split_once('?').unwrap_or((path, ""));
-            let mut sid = "";
-            let mut after: usize = 0;
-            for kv in query_part.split('&') {
-                if let Some((k, v)) = kv.split_once('=') {
-                    match k {
-                        "session" => sid = v,
-                        "after" => after = v.parse().unwrap_or(0),
-                        _ => {}
-                    }
-                }
-            }
-            if sid.is_empty() {
-                return Err(Failure::value("missing session"));
-            }
-            sink.send_json(200, &live_events::read(sid, after));
-        },
 
         "/api/integrations/openai-codex/connect"
         | "/api/integrations/claude-subscription/connect" => {

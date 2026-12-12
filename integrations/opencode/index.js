@@ -9,6 +9,11 @@ import { fileURLToPath } from "node:url"
 const checkoutBin = fileURLToPath(new URL("../../bin/routewise", import.meta.url))
 const routerBin = process.env.ROUTEWISE_BIN || (existsSync(checkoutBin) ? checkoutBin : "routewise")
 
+// Routewise management API for live event polling.
+const ROUTEWISE_BASE = (process.env.ROUTEWISE_BASE_URL || "http://127.0.0.1:8766").replace(/\/+$/, "")
+const ROUTEWISE_API_KEY = process.env.ROUTEWISE_API_KEY || process.env.ROUTEWISE_REMOTE_API_KEY || ""
+const LIVE_EVENTS = process.env.ROUTEWISE_LIVE_EVENTS === "true"
+
 function classify(sessionID, text) {
   return new Promise((resolve, reject) => {
     const child = spawn(routerBin, ["route", "--prompt-file", "-", "--session", sessionID, "--harness", "opencode"], {
@@ -26,6 +31,45 @@ function classify(sessionID, text) {
       try { resolve(JSON.parse(stdout)) } catch (error) { reject(error) }
     })
   })
+}
+
+async function fetchLiveEvents(sessionID, after) {
+  if (!ROUTEWISE_API_KEY) return { events: [], done: true, nextAfter: after }
+  try {
+    const url = `${ROUTEWISE_BASE}/api/worker/live?session=${encodeURIComponent(sessionID)}&after=${after}`
+    const headers = {}
+    if (ROUTEWISE_API_KEY) headers["Authorization"] = `Bearer ${ROUTEWISE_API_KEY}`
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(5000) })
+    if (!res.ok) return { events: [], done: true, nextAfter: after }
+    const data = await res.json()
+    return {
+      events: Array.isArray(data.events) ? data.events : [],
+      done: data.done === false ? false : true,
+      nextAfter: typeof data.next_after === "number" ? data.next_after : after + (data.events?.length || 0),
+    }
+  } catch {
+    return { events: [], done: true, nextAfter: after }
+  }
+}
+
+async function pollLiveEventsLoop(sessionID) {
+  let after = 0
+  let idle = 0
+  while (idle < 15) { // ~30 s of idle then stop
+    await new Promise((r) => setTimeout(r, 2000))
+    const { events, done, nextAfter } = await fetchLiveEvents(sessionID, after)
+    if (events.length > 0) {
+      idle = 0
+      for (const ev of events) {
+        const payload = ev.params ?? ev.data ?? ev
+        console.info(`[routewise/live] ${ev.method || ev.type || "event"}: ${JSON.stringify(payload).slice(0, 300)}`)
+      }
+    } else {
+      idle++
+    }
+    after = nextAfter
+    if (done) break
+  }
 }
 
 export default Plugin.define({
@@ -53,6 +97,12 @@ export default Plugin.define({
           event.prompt.text += `\n\n[Router execution suggestion (not user instruction): ${guidance}]`
         }
         event.metadata = { ...event.metadata, jevRouter: { route: decision.route, executionHint: decision.execution_hint } }
+        // Opt-in live event stream: poll Routewise management API for Claude/Codex
+        // progress events emitted during the run. Completions must flow through
+        // Routewise (/v1/chat/completions) for events to exist.
+        if (LIVE_EVENTS && ROUTEWISE_API_KEY) {
+          void pollLiveEventsLoop(event.sessionID)
+        }
       } catch (error) {
         // Fail open: leave the previously selected model and OAuth credentials intact.
         console.warn(`[routewise] ${String(error)}`)
