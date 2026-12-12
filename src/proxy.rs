@@ -699,7 +699,7 @@ fn decision_chat_fn(
     model: &str,
     messages: Value,
 ) -> Result<(String, Value), Failure> {
-    let result = subscription_completion(provider, model, &json!({"messages": messages}))?;
+    let result = subscription_completion(provider, model, &json!({"messages": messages}), None)?;
     let content = result
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -1034,6 +1034,7 @@ pub fn subscription_completion(
     provider: &str,
     model: &str,
     body: &Value,
+    sid: Option<&str>,
 ) -> Result<Value, Failure> {
     let body = util::merged(body, vec![("stream", json!(false))]);
     match provider {
@@ -1046,7 +1047,10 @@ pub fn subscription_completion(
              binary with your own Anthropic sign-in (the Claude Code worker). No tokens are read or reused; no metered \
              fallback is performed. See https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use .",
         )),
-        "openai-codex" => codex::complete(&body, model),
+        "openai-codex" => {
+                        let sid = sid.unwrap_or("unknown");
+                        codex::complete(&body, model, sid)
+                    },
         _ => Err(Failure::value(format!("Unsupported subscription provider: {}", provider))),
     }
 }
@@ -1184,7 +1188,7 @@ impl Exec<'_> {
                         claude_worker::complete(self.body, &model, &self.turn.sid, cfg)
                     })?
                 } else {
-                    subscription_completion(&provider, &model, self.body)?
+                    subscription_completion(&provider, &model, self.body, Some(&self.turn.sid))?
                 };
                 subscription_payload(completion)
             })();

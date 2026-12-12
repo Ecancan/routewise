@@ -6,7 +6,7 @@
 //! No OAuth token is read, copied or forwarded; only the binary is executed.
 
 use crate::http::{Failure, Kind};
-use crate::{paths, proc, skill_bridge, util};
+use crate::{live_events, paths, proc, skill_bridge, util};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -571,7 +571,11 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
         env: Some(env),
         timeout: Duration::from_secs_f64(timeout),
     };
-    let out = match proc::run(spec) {
+    let out = match proc::run_live(spec, &mut |line| {
+        if let Some(ev) = live_event_from_line(line) {
+            let _ = live_events::claude(sid, "stream", ev);
+        }
+    }) {
         Ok(o) => o,
         Err(proc::RunError::Timeout) => {
             return Err(worker_error(
@@ -711,6 +715,78 @@ fn window_label(key: &str) -> String {
     }
 }
 
+/// Map one `stream-json` line to a live event (or None to skip).
+fn live_event_from_line(line: &str) -> Option<Value> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+        return None;
+    };
+    let kind = util::get_str(&event, "type").unwrap_or("");
+    match kind {
+        "system" => {
+            let subtype = util::get_str(&event, "subtype").unwrap_or("");
+            Some(json!({"label": format!("system {}", subtype)}))
+        }
+        "assistant" => {
+            let msg = util::get(&event, "message");
+            let mut parts: Vec<Value> = Vec::new();
+            if let Some(blocks) = util::get(msg, "content").as_array() {
+                for block in blocks {
+                    match util::get_str(block, "type").unwrap_or("") {
+                        "text" => {
+                            let t = util::str_or(block, "text", "");
+                            if !t.trim().is_empty() {
+                                parts.push(json!({"type": "text", "text_head": util::take_chars(t, 200)}));
+                            }
+                        }
+                        "thinking" => {
+                            let t = util::str_or(block, "thinking", "");
+                            if !t.trim().is_empty() {
+                                parts.push(json!({"type": "thinking", "text_head": util::take_chars(t, 200)}));
+                            }
+                        }
+                        "tool_use" => {
+                            let name = util::get_str(block, "name").unwrap_or("?");
+                            let args = util::py_dumps(util::get(block, "input"), false, false);
+                            parts.push(json!({
+                                "type": "tool_call",
+                                "name": name,
+                                "args_head": util::take_chars(&args, 160),
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (!parts.is_empty()).then(|| json!({"parts": parts}))
+        }
+        "user" => {
+            // Tool results arrive as user messages; summarize the head only.
+            let msg = util::get(&event, "message");
+            let mut heads: Vec<Value> = Vec::new();
+            if let Some(blocks) = util::get(msg, "content").as_array() {
+                for block in blocks {
+                    if util::get_str(block, "type") == Some("tool_result") {
+                        let content = util::get(block, "content");
+                        let text = match content {
+                            Value::String(s) => s.clone(),
+                            v => util::py_dumps(v, false, false),
+                        };
+                        heads.push(json!({"tool_result_head": util::take_chars(&text, 160)}));
+                    }
+                }
+            }
+            (!heads.is_empty()).then(|| json!({"tool_results": heads}))
+        }
+        "rate_limit_event" => Some(json!({"label": "rate limit update"})),
+        _ => None,
+    }
+}
+
+
 /// (final result event, latest rate-limit info) from `stream-json` output.
 pub fn parse_stream(text: &str) -> (Value, Option<Value>) {
     let mut result = json!({});
@@ -845,4 +921,39 @@ mod tests {
         assert_eq!(r["result"], "ok");
         assert_eq!(l.unwrap()["status"], "allowed");
     }
-}
+    use super::*;
+
+    #[test]
+    fn assistant_tool_use_becomes_live_event() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}"#;
+        let ev = live_event_from_line(line).expect("event");
+        let parts = util::get(&ev, "parts").as_array().cloned().unwrap_or_default();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(util::get_str(&parts[0], "type"), Some("tool_call"));
+        assert_eq!(util::get_str(&parts[0], "name"), Some("Bash"));
+    }
+
+    #[test]
+    fn thinking_becomes_live_event() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"plan the fix"}]}}"#;
+        let ev = live_event_from_line(line).expect("event");
+        let parts = util::get(&ev, "parts").as_array().cloned().unwrap_or_default();
+        assert_eq!(util::get_str(&parts[0], "type"), Some("thinking"));
+        assert_eq!(util::get_str(&parts[0], "text_head"), Some("plan the fix"));
+    }
+
+    #[test]
+    fn tool_result_is_summarized() {
+        let line = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"12 files"}]}}"#;
+        let ev = live_event_from_line(line).expect("event");
+        assert_eq!(
+            util::get_str(util::get(&ev, "tool_results").pointer("/0").expect("pointer"), "tool_result_head"),
+            Some("12 files")
+        );
+    }
+
+    #[test]
+    fn non_json_lines_are_skipped() {
+        assert!(live_event_from_line("not json").is_none());
+        assert!(live_event_from_line("{\"type\":\"other\"}").is_none());
+    }}

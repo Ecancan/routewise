@@ -117,3 +117,77 @@ pub fn run(spec: Spec<'_>) -> Result<Output, RunError> {
 pub fn quick(program: &str, args: &[&str], timeout_secs: f64) -> Option<Output> {
     run(Spec::new(program, args, timeout_secs)).ok()
 }
+
+/// Like `run`, but invokes `on_line` for every completed stdout line while the
+/// child is still running. `stdin` is written as in `run`.
+pub fn run_live(
+    spec: Spec<'_>,
+    on_line: &mut (dyn FnMut(&str) + Send),
+) -> Result<Output, RunError> {
+    let mut cmd = Command::new(spec.program);
+    cmd.args(&spec.args)
+        .stdin(if spec.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    if let Some(env) = &spec.env {
+        cmd.env_clear();
+        cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    let mut child = cmd.spawn().map_err(RunError::Spawn)?;
+    if let (Some(input), Some(mut pipe)) = (spec.stdin, child.stdin.take()) {
+        thread::spawn(move || {
+            let _ = pipe.write_all(input.as_bytes());
+        });
+    }
+    let (lines, stderr) = std::thread::scope(|s| {
+        let out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+        let err_t = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = err_pipe.as_mut() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let line_t = s.spawn(move || {
+            let mut lines: Vec<String> = Vec::new();
+            if let Some(p) = out_pipe {
+                let reader = std::io::BufReader::new(p);
+                for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+                    on_line(&line);
+                    lines.push(line);
+                }
+            }
+            lines
+        });
+        (line_t.join().unwrap_or_default(), err_t.join().unwrap_or_default())
+    });
+    let deadline = Instant::now() + spec.timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(_) => break None,
+        }
+    };
+    match status {
+        None => Err(RunError::Timeout),
+        Some(status) => Ok(Output {
+            code: status.code(),
+            stdout: lines.join("\n"),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        }),
+    }
+}
