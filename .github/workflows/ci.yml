@@ -32,15 +32,16 @@ jobs:
         # state, drop the runtime and build the binary the service will run.
         run: |
           mkdir -p src/routewise/__pycache__
-          echo '{"routing_mode": "legacy"}' > src/routewise/routes.json
+          cp data/routes.example.json src/routewise/routes.json
           touch src/routewise/__pycache__/proxy.cpython-312.pyc
           python3 -m venv .venv
           scripts/install.sh --no-restart --no-rustup
           test -x bin/routewise && test -f bin/.build-rev
-          grep -q legacy var/routes.json
+          cmp data/routes.example.json var/routes.json
           test ! -e src/routewise && test ! -e .venv
           scripts/install.sh --needs-build && exit 1 || true  # the stamp matches: nothing to rebuild
           bin/routewise version
+          rm -rf var  # later steps start from a clean checkout
       - name: Smoke test the server
         run: |
           export HERMES_HOME="$RUNNER_TEMP/home" ROUTEWISE_VAR_DIR="$RUNNER_TEMP/var"
