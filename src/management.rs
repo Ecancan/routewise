@@ -322,7 +322,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
                 sink.send_json(200, &live::summary(hours).map_err(db_failure)?);
             }
         "/api/worker/live" => {
-            let (_path_part, query_part) = req.route().split_once('?').unwrap_or((req.route(), ""));
+            let (_path_part, query_part) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
             let mut sid = "";
             let mut after: usize = 0;
             for kv in query_part.split('&') {
@@ -350,7 +350,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
     match answered {
         Ok(b) => b,
         Err(e) => {
-            crate::warn!("routewise.management", "request failed: {}", e.type_name);
+            crate::warn!("routewise.management", "request failed: {} / {}", e.type_name, e.message);
             sink.error(502, "Backend unavailable; see provider status");
             true
         }

@@ -111,3 +111,6 @@ export default Plugin.define({
     return () => hook.dispose()
   },
 })
+
+// Exposed for standalone/live testing of the event stream.
+export { fetchLiveEvents, pollLiveEventsLoop }
