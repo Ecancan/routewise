@@ -14,7 +14,7 @@
 # Internal (used by scripts/serve.sh): --needs-build, --build-only
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BIN_DIR="$ROOT/bin"
 BIN="$BIN_DIR/routewise"
 STAMP="$BIN_DIR/.build-rev"
@@ -160,7 +160,7 @@ fix_systemd_dropins() {
   for d in "/etc/systemd/system/$name.service.d" "${XDG_CONFIG_HOME:-${HOME:-}/.config}/systemd/user/$name.service.d"; do
     [ -d "$d" ] || continue
     for f in "$d"/*.conf; do
-      [ -f "$f" ] && grep -q 'rust/target/release/routewise' "$f" || continue
+      if [ ! -f "$f" ] || ! grep -q 'rust/target/release/routewise' "$f"; then continue; fi
       case "$d" in
         /etc/*) as_root rm -f "$f" && as_root systemctl daemon-reload ;;
         *) rm -f "$f" && systemctl --user daemon-reload ;;

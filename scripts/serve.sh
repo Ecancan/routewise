@@ -4,7 +4,7 @@
 # missing or older than the checkout it is rebuilt first, so `git pull` + a service restart is a
 # complete upgrade. scripts/install.sh does the same build explicitly, with rollback and a health check.
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BIN="$ROOT/bin/routewise"
 # Supervisors start with a minimal PATH; rustup installs cargo under ~/.cargo/bin.
 PATH="${CARGO_HOME:-${HOME:-}/.cargo}/bin:$PATH"
