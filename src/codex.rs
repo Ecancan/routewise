@@ -1,7 +1,7 @@
 //! OpenAI Codex subscription adapter: drives the installed `codex app-server`
 //! over stdio JSON-RPC. The codex process owns every subscription secret.
 
-use crate::http::{Failure, Kind};
+use crate::{live_events, http::{Failure, Kind}};
 use crate::{util, warn};
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
@@ -144,7 +144,7 @@ impl Server {
     }
 
     /// Run the turn until it completes or the model calls a dynamic tool.
-    fn wait_turn(&mut self) -> Result<TurnResult, Failure> {
+    fn wait_turn(&mut self, sid: &str) -> Result<TurnResult, Failure> {
         let mut out = TurnResult {
             completed: None,
             tool_calls: Vec::new(),
@@ -197,6 +197,11 @@ impl Server {
                 }
             };
             events += 1;
+            let ev_method = recv
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let _ = live_events::codex(sid, ev_method, recv.get("params").cloned().unwrap_or_else(|| json!({})));
             let method = recv
                 .get("method")
                 .and_then(Value::as_str)
@@ -284,7 +289,7 @@ struct TurnResult {
 }
 
 /// Return an OpenAI ChatCompletion dict for the request (buffered, never streamed).
-pub fn complete(body: &Value, model: &str) -> Result<Value, Failure> {
+pub fn complete(body: &Value, model: &str, sid: &str) -> Result<Value, Failure> {
     ensure_codex_available()?;
     let mut server = Server::start()?;
     server.initialize()?;
@@ -342,7 +347,7 @@ pub fn complete(body: &Value, model: &str) -> Result<Value, Failure> {
         .and_then(Value::as_str)
         .ok_or_else(|| Failure::new("KeyError", Kind::Other, "'turn'"))?
         .to_string();
-    let result = server.wait_turn()?;
+    let result = server.wait_turn(sid)?;
     let (agent, tool_calls) = match &result.completed {
         None => {
             let agent = (!result.agent_text.is_empty())

@@ -24,6 +24,7 @@ mod go;
 mod http;
 mod install;
 mod ledger;
+mod live_events;
 mod management;
 mod matrix;
 mod paths;

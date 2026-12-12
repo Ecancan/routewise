@@ -4,7 +4,7 @@ use crate::evolution::{live, metrics, store};
 use crate::http::{Failure, Request};
 use crate::server::{App, Req, Sink};
 use crate::{
-    catalog, dashboard_users as users, device_login, go, matrix, paths, proc, util, validate,
+    catalog, dashboard_users as users, device_login, go, live_events, matrix, paths, proc, util, validate,
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -623,6 +623,26 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             verify_key(app, &app.key())?;
             sink.send_json(200, &json!({"verified": true}));
         }
+
+        "/api/worker/live" => {
+            let (_path_part, query_part) = path.split_once('?').unwrap_or((path, ""));
+            let mut sid = "";
+            let mut after: usize = 0;
+            for kv in query_part.split('&') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    match k {
+                        "session" => sid = v,
+                        "after" => after = v.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+            }
+            if sid.is_empty() {
+                return Err(Failure::value("missing session"));
+            }
+            sink.send_json(200, &live_events::read(sid, after));
+        },
+
         "/api/integrations/openai-codex/connect"
         | "/api/integrations/claude-subscription/connect" => {
             let args: Vec<&str> = if path.contains("openai-codex") {
