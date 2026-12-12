@@ -8,8 +8,8 @@ import react from '@vitejs/plugin-react'
 import { configDefaults, defineConfig } from 'vitest/config'
 
 // https://vite.dev/config/
-// Build output lands directly in the Python package so the published wheel
-// stays stdlib-only: no Node is required at install or run time.
+// Build output is committed under data/ and served by the Rust binary, so no
+// Node is required at install or run time.
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
@@ -17,7 +17,7 @@ export default defineConfig({
   },
   base: '/dashboard/',
   build: {
-    outDir: '../src/routewise/data/dashboard',
+    outDir: '../data/dashboard',
     emptyOutDir: true,
     assetsDir: 'assets',
     // recharts + Radix in one internal-tool bundle; served once and cached as immutable.

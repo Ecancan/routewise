@@ -1,48 +1,21 @@
 #!/bin/sh
-# Standalone by default; opt in to the legacy Hermes dependency closure.
+# Run Routewise from this checkout: `scripts/serve.sh [routewise args]` (default: serve on 127.0.0.1:8766).
+# Every supervisor (systemd, launchd) starts the server through this file. If bin/routewise is
+# missing or older than the checkout it is rebuilt first, so `git pull` + a service restart is a
+# complete upgrade. scripts/install.sh does the same build explicitly, with rollback and a health check.
 set -eu
-# Pre-rename variable names keep working.
-: "${ROUTEWISE_PYTHON:=${JEV_ROUTER_PYTHON:-}}"
-: "${ROUTEWISE_USE_HERMES:=${JEV_ROUTER_USE_HERMES:-0}}"
-export ROUTEWISE_PYTHON ROUTEWISE_USE_HERMES
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-export ROOT
+BIN="$ROOT/bin/routewise"
+# Supervisors start with a minimal PATH; rustup installs cargo under ~/.cargo/bin.
+PATH="${CARGO_HOME:-${HOME:-}/.cargo}/bin:$PATH"
+export PATH
+# Pre-0.4 form `serve.sh -- --port N` still works.
+if [ "${1:-}" = "--" ]; then shift; fi
 
-pick_python() {
-  if [ -n "${ROUTEWISE_PYTHON:-}" ]; then
-    command -v "$ROUTEWISE_PYTHON"; return $?
+if "$ROOT/scripts/install.sh" --needs-build; then
+  if ! "$ROOT/scripts/install.sh" --build-only >&2; then
+    [ -x "$BIN" ] || { echo "routewise: no binary at $BIN; run $ROOT/scripts/install.sh" >&2; exit 1; }
+    echo "routewise: rebuild failed; starting the previous binary" >&2
   fi
-  if [ "${ROUTEWISE_USE_HERMES:-0}" = 1 ]; then
-    for launcher in "${HERMES_LAUNCHER:-}" "$HOME/.local/bin/hermes" "$(command -v hermes 2>/dev/null || true)"; do
-      [ -n "$launcher" ] && [ -f "$launcher" ] || continue
-      candidate=$(sed -n 's/^exec \([^ ]*python3[^ ]*\) .*/\1/p' "$launcher" | head -n 1)
-      if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-        printf '%s\n' "$candidate"; return 0
-      fi
-    done
-    return 1
-  fi
-  if [ -x "$ROOT/.venv/bin/python" ]; then
-    printf '%s\n' "$ROOT/.venv/bin/python"; return 0
-  fi
-  command -v python3
-}
-
-if ! python=$(pick_python); then
-  printf '%s\n' 'Python not found; create .venv or set ROUTEWISE_PYTHON (legacy: ROUTEWISE_USE_HERMES=1).' >&2
-  exit 1
 fi
-if [ "${1:-}" = "--print-python" ]; then
-  printf '%s\n' "$python"; exit 0
-fi
-if [ -d "$ROOT/src/routewise" ]; then
-  PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
-  export PYTHONPATH
-fi
-if [ "${ROUTEWISE_USE_HERMES:-0}" = 1 ]; then
-  HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
-  HERMES_SOURCE="${HERMES_SOURCE:-$HERMES_HOME/hermes-agent}"
-  export HERMES_HOME HERMES_SOURCE
-  exec "$python" -c 'import os,sys,runpy; sys.path.insert(0,os.environ["HERMES_SOURCE"]); import hermes_bootstrap; runpy.run_module("routewise", run_name="__main__", alter_sys=True)' "$@"
-fi
-exec "$python" -m routewise "$@"
+exec "$BIN" "$@"

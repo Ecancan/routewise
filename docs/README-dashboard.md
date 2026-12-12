@@ -9,11 +9,11 @@ Open `http://127.0.0.1:8766/dashboard` (or the router's allow-listed HTTPS name)
 - **Password change** signs out the account's other sessions. **Access → Accounts** adds accounts, sets a temporary password (the user must change it) and removes accounts; the last account and your own cannot be removed.
 - **Recovery from a terminal:** `routewise dashboard-user list` and `routewise dashboard-user set-password <email>` (prompts, or `--password-stdin`).
 
-The UI is a prebuilt React + TypeScript single-page app, committed under `src/routewise/data/dashboard/` (`index.html` plus hashed `assets/`). The Python package stays dependency-free: nothing at runtime needs Node, npm, or a build step. If that build is missing, `/dashboard` returns 404.
+The UI is a prebuilt React + TypeScript single-page app, committed under `data/dashboard/` (`index.html` plus hashed `assets/`) and served by the Rust binary: nothing at runtime needs Node, npm, or a build step. If that build is missing, `/dashboard` returns 404.
 
 ## Developing the dashboard
 
-The source lives in `dashboard/`, a standalone Vite project with its own `package.json`/lockfile — it is never installed as a Python dependency.
+The source lives in `dashboard/`, a standalone Vite project with its own `package.json`/lockfile — it is never a runtime dependency of the server.
 
 ```sh
 cd dashboard
@@ -22,10 +22,10 @@ npm run dev             # local dev server with HMR, proxies nothing: point it a
 npm run typecheck       # tsc -b --noEmit
 npm run lint            # oxlint
 npm test                # vitest run: API client, sign-in page, formatting
-npm run build            # tsc -b && vite build -> writes src/routewise/data/dashboard/
+npm run build            # tsc -b && vite build -> writes data/dashboard/
 ```
 
-`npm run build` writes straight into the Python package's `data/` tree. Commit the resulting `index.html` and `assets/*` alongside the source change: `pyproject.toml`'s `package-data` ships `data/dashboard/*` and `data/dashboard/assets/*`, so `pip install -e .` needs no Node toolchain at all.
+`npm run build` writes straight into the repository's `data/dashboard/`. Commit the resulting `index.html` and `assets/*` alongside the source change: the server reads them from the checkout, so installs need no Node toolchain at all.
 
 No CDN scripts, external fonts, or third-party runtime requests: the CSP is `connect-src 'self'` and the build must stay fully self-contained.
 
@@ -37,7 +37,7 @@ npx playwright install chromium   # once, downloads the pinned browser
 npm run test:e2e
 ```
 
-`playwright.config.ts` starts an isolated Python server itself (`e2e/fixtures/paths.ts` picks a fixture `HERMES_HOME`/`ROUTEWISE_VAR_DIR` and an unused port), so e2e tests never touch the real `~/.hermes` state or the live LaunchAgent. The suite covers the public overview and activity, a rejected sign-in, a saved routing change that survives reload, and a password change followed by sign-out and sign-in with the new password; it fails on any browser console error or CSP violation. Full-page screenshots at 1440 and 375px land in `artifacts/e2e/screenshots/` (git-ignored) for manual visual review.
+`playwright.config.ts` starts an isolated server itself through `e2e/fixtures/run_server.mjs` (Node 22.5+ for `node:sqlite`; it runs `bin/routewise`, so run `scripts/install.sh --no-restart` once first; `e2e/fixtures/paths.ts` picks a fixture `HERMES_HOME`/`ROUTEWISE_VAR_DIR` and an unused port), so e2e tests never touch the real `~/.hermes` state or the live LaunchAgent. The suite covers the public overview and activity, a rejected sign-in, a saved routing change that survives reload, and a password change followed by sign-out and sign-in with the new password; it fails on any browser console error or CSP violation. Full-page screenshots at 1440 and 375px land in `artifacts/e2e/screenshots/` (git-ignored) for manual visual review.
 
 ## What the panel manages
 
@@ -57,9 +57,9 @@ API and subscription identity is derived from the **executed provider**, not a r
 
 ## Serving
 
-`GET /dashboard` serves the React build's `index.html` when `src/routewise/data/dashboard/index.html` exists, with `Cache-Control: no-store` (it names the current hashed asset filenames, so it must always be revalidated) and a tightened CSP (`script-src 'self'`, no `unsafe-inline` for scripts). `GET /dashboard/assets/<file>` serves the matching hashed asset with `Cache-Control: ...immutable` and a strict extension allowlist + MIME map; any traversal attempt, symlink escape, or extension outside the allowlist 404s, the same response a path that simply doesn't exist gets, so a prober learns nothing. `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, the loopback Host check and the foreign-Origin rejection all still apply, same as every other route.
+`GET /dashboard` serves the React build's `index.html` when `data/dashboard/index.html` exists, with `Cache-Control: no-store` (it names the current hashed asset filenames, so it must always be revalidated) and a tightened CSP (`script-src 'self'`, no `unsafe-inline` for scripts). `GET /dashboard/assets/<file>` serves the matching hashed asset with `Cache-Control: ...immutable` and a strict extension allowlist + MIME map; any traversal attempt, symlink escape, or extension outside the allowlist 404s, the same response a path that simply doesn't exist gets, so a prober learns nothing. `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, the loopback Host check and the foreign-Origin rejection all still apply, same as every other route.
 
-When the build directory is missing (a checkout that skipped `npm run build`), `/dashboard` returns a 404 JSON error. `tests/test_dashboard.py` covers both cases.
+When the build directory is missing (a checkout that skipped `npm run build`), `/dashboard` returns a 404 JSON error. The CI smoke test checks `/dashboard` against the committed build.
 
 ## Endpoints
 
@@ -87,11 +87,10 @@ The ledger under `$HERMES_HOME/routewise-usage.sqlite3` stores metadata, not pro
 
 ## Verification
 
-Python (full suite, from the repo root, inside the project's own venv):
+Server (from the repo root):
 
 ```sh
-python -m pip install -e '.[dev]'
-pytest
+cargo test --locked
 ```
 
 Frontend (from `dashboard/`): `npm ci`, `npm run typecheck`, `npm run lint`, `npm test`, `npm run build`, then `npm run test:e2e` (see above). CI and local review should treat any regression in any of these as blocking; none of them talk to the real router, a live LaunchAgent, or a real credential store.

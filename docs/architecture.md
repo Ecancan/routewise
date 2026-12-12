@@ -40,8 +40,8 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A["Clone repository"] --> B["Create venv and install package"]
-    B --> C["Run unit tests"]
+    A["Clone repository"] --> B["scripts/install.sh<br/>Rust toolchain + bin/routewise"]
+    B --> C["Run unit tests (cargo test)"]
     C --> D["Authenticate required upstream providers"]
     D --> E["Review routes policy<br/>keep premium disabled unless explicitly allowed"]
     E --> F["Register Hermes/OpenCode integration"]
@@ -59,14 +59,14 @@ flowchart TD
 ## Dashboard serving
 
 The dashboard is a separate React + TypeScript + Vite project in `dashboard/`
-whose build output is committed into the package, so a plain `pip install -e .`
-never needs Node at runtime. The proxy serves it directly and returns 404 when
+whose build output is committed under `data/dashboard/`, so an install never
+needs Node at runtime. The proxy serves it directly and returns 404 when
 the build is absent.
 
 ```mermaid
 flowchart TD
-    Dev["dashboard/ source<br/>React + TypeScript + Vite"] -->|"npm run build"| Build["src/routewise/data/dashboard/<br/>index.html + hashed assets/ (committed)"]
-    Build -->|"pyproject.toml package-data"| Wheel["Installed routewise package<br/>(no Node at runtime)"]
+    Dev["dashboard/ source<br/>React + TypeScript + Vite"] -->|"npm run build"| Build["data/dashboard/<br/>index.html + hashed assets/ (committed)"]
+    Build -->|"read from the checkout"| Wheel["bin/routewise<br/>(no Node at runtime)"]
 
     Req["GET /dashboard or /dashboard/assets/*"] --> Chk{"Build dir present?"}
     Chk -->|"yes"| React["Serve React index.html / asset<br/>script-src 'self', no unsafe-inline<br/>index: no-store · assets: immutable"]
@@ -76,14 +76,14 @@ flowchart TD
 
     UI["Dashboard UI"] -->|"e-mail + password"| Sess["POST /api/session -> HttpOnly cookie"]
     Sess --> API["/api/config · /api/stats · /api/integrations/*"]
-    API --> Mgmt["management.py<br/>authenticated route/ledger/integration reads+writes"]
+    API --> Mgmt["management.rs<br/>authenticated route/ledger/integration reads+writes"]
 ```
 
 Detail and the full `/api/*` contract: [docs/README-dashboard.md](README-dashboard.md).
 
 ## Configuration boundaries
 
-- `src/routewise/data/routes.example.json` is the tracked default policy.
+- `data/routes.example.json` is the tracked default policy.
 - `var/routes.json` is machine policy and is ignored by Git. If absent, the shipped example is read.
 - `var/capability_matrix.json` is generated locally. The default pool requires it for model ranking; do not treat a checked-in example as machine-specific benchmark evidence.
 - The proxy token lives in `$HERMES_HOME/routewise-token`. Upstream OAuth and API credentials remain in their provider-managed stores.

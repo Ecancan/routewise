@@ -1,3 +1,5 @@
+> Historical design note, written for the 0.3 Python service. The modules it names now live in `src/*.rs` and `src/evolution/*.rs` (for example `proxy.py` → `src/proxy.rs`); the offline importer is `routewise import-outcomes`.
+
 Evolution v1 feasibility: Hermes turn to delivered answer
 ===========================================================
 

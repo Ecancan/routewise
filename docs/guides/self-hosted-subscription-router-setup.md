@@ -73,7 +73,8 @@ tailscale serve :443  ──►  Routewise 127.0.0.1:8766
 |---|---|---|
 | OS | Debian 12/13 or Ubuntu 22.04+ | Any systemd Linux works; a small VM or LXC is enough |
 | CPU / RAM / disk | 2 vCPU, 2 GiB RAM, 20 GiB | Claude Code worker tasks need the RAM |
-| Python | 3.9+ | Standard library only at runtime |
+| Rust toolchain | 1.80+ | Build only; `scripts/install.sh` installs it with rustup when missing |
+| C compiler | any | Build only, for the bundled SQLite (`build-essential`) |
 | Node.js | 22+ | For the Claude Code and OpenCode Console CLIs |
 | Network | Outbound HTTPS | No inbound ports are opened |
 | Tailscale | Installed and logged in | Used for private HTTPS access |
@@ -95,7 +96,7 @@ Create a dedicated service user and install the base packages:
 
 ```bash
 sudo apt update
-sudo apt install -y git python3 python3-venv curl sqlite3 ca-certificates
+sudo apt install -y git build-essential curl sqlite3 ca-certificates
 sudo useradd --create-home --shell /bin/bash routewise
 ```
 
@@ -124,16 +125,14 @@ sudo mkdir -p /opt/routewise && sudo chown routewise: /opt/routewise
 sudo -iu routewise
 git clone https://github.com/Ecancan/routewise.git /opt/routewise
 cd /opt/routewise
-python3 -m venv .venv
-.venv/bin/pip install --upgrade pip
-.venv/bin/pip install -e '.[dev]'
-.venv/bin/python -m pytest -q          # the test suite must pass before you continue
+scripts/install.sh --no-restart        # Rust toolchain (rustup, if missing) + release build into bin/
+cargo test --locked                     # optional: the unit tests
 ```
 
-> Install from the Git repository. An unrelated package named `routewise` exists on PyPI — do not
-> `pip install routewise` from the index.
+> Install from the Git repository. An unrelated package named `routewise` exists on PyPI; it is not
+> this project. Upgrading a 0.3 (Python) install instead? Follow [docs/upgrading.md](../upgrading.md).
 
-**Check:** the test run ends with `passed` and no failures.
+**Check:** `bin/routewise version` prints `routewise 0.4.0` or newer.
 
 ## Step 3 — Create the routing config
 
@@ -141,7 +140,7 @@ Copy the shipped example into the machine-local `var/` directory (git-ignored):
 
 ```bash
 mkdir -p var
-cp src/routewise/data/routes.example.json var/routes.json
+cp data/routes.example.json var/routes.json
 ```
 
 Edit `var/routes.json`. The settings that matter for a server install:
@@ -172,7 +171,7 @@ Edit `var/routes.json`. The settings that matter for a server install:
 Create the bearer token that clients will use (stored with mode `0600`, value never printed):
 
 ```bash
-.venv/bin/python -m routewise.setup_token
+bin/routewise setup-token
 ```
 
 **Check:** `ls -l ~/.config/routewise/` shows `routewise-token` with `-rw-------`.
@@ -314,6 +313,8 @@ curl -s http://127.0.0.1:8766/health
 ```
 
 `Restart=always` matters: it also restarts the router after a stray signal, not only after a crash.
+`scripts/serve.sh` runs `bin/routewise` and rebuilds it first when it is missing or older than the
+checkout, so this unit stays the same across upgrades (`scripts/install.sh --pull`).
 
 **Check:** `/health` returns `{"status": "ok", ...}` and `systemctl is-active routewise` prints `active`.
 
@@ -324,7 +325,7 @@ name on port 443**. Tailscale provides exactly that, without opening a port:
 
 ```bash
 sudo -iu routewise tailscale serve --bg --https=443 http://127.0.0.1:8766
-tailscale status --self --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'
+tailscale status --self --json | jq -r '.Self.DNSName | rtrimstr(".")'
 ```
 
 Put that DNS name in `allowed_hosts` in `var/routes.json`, then restart (the config is read at start):

@@ -1,6 +1,6 @@
-// Types mirror the real server responses exactly (ledger.py / management.py /
-// proxy.py). Never invent fields: every optional/nullable value here reflects
-// a case the Python side actually produces.
+// Types mirror the real server responses exactly (src/ledger.rs / management.rs /
+// proxy.rs). Never invent fields: every optional/nullable value here reflects
+// a case the server actually produces.
 
 export interface Totals {
   events: number
@@ -43,7 +43,7 @@ export interface RecentEvent {
   input_tokens: number | null
   output_tokens: number | null
   cost_usd: number | null
-  // The three literals ledger.record() is ever called with (proxy.py); kept
+  // The three literals ledger::record() is ever called with (proxy.rs); kept
   // narrow instead of `string` so a new basis value is caught at compile time.
   cost_basis: 'reported' | 'unreported' | 'subscription'
   access_mode: AccessMode
@@ -277,7 +277,7 @@ export interface LimitWindow {
 
 export type LimitsResponse = Record<string, LimitWindow[]>
 
-// Mirrors management.evolution_report() / evolution/metrics.py exactly. A
+// Mirrors management::evolution_report() / evolution/metrics.rs exactly. A
 // window's own stats (accepted/rejected/etc.) share this shape whether they
 // are the current window or nested under `prior_window`; only the outer
 // row carries provider/model/workload/delta_pp/min_sample.

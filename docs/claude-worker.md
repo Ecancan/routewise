@@ -33,7 +33,7 @@ streams (Hermes: 180 s stale detector -> retry = duplicate worker run; OpenCode 
 timeout) stay connected. `timeout_seconds` (default 3600) is then the only limit.
 Non-streaming clients get no heartbeat and need their own HTTP timeout above it; the worker can touch anything the service user can,
 so keep the tool allow-list tight.
-Tests: `tests/test_claude_worker.py` (fake binary).
+Tests: the `claude_worker` unit tests in `src/claude_worker.rs` (`cargo test`).
 
 ## Full-permission mode (agent-services deployment)
 
