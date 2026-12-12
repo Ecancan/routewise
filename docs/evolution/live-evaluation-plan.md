@@ -1,5 +1,7 @@
 # Model Evolution v2 — canlı değerlendirme ve outcome-aware routing planı
 
+> Historical design note, written for the 0.3 Python service. The modules it names now live in `src/*.rs` and `src/evolution/*.rs` (for example `proxy.py` → `src/proxy.rs`); the offline importer is `routewise import-outcomes`.
+
 Tarih: 2026-12-10 · Durum: öneri (kod değişikliği yok)
 
 ## 1. Bugünkü durum (analiz)

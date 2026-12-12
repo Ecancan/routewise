@@ -1,5 +1,7 @@
 # Model Evolution v2 — canlı başarı ölçümü ve geri-beslemeli routing
 
+> Historical design note, written for the 0.3 Python service. The modules it names now live in `src/*.rs` and `src/evolution/*.rs` (for example `proxy.py` → `src/proxy.rs`); the offline importer is `routewise import-outcomes`.
+
 Tarih: 2026-12-10 · Baz: `1596ed7` · Durum: **plan (kod değişikliği yok)**
 
 ## 1. Mevcut durum (analiz)
@@ -15,7 +17,7 @@ Tarih: 2026-12-10 · Baz: `1596ed7` · Durum: **plan (kod değişikliği yok)**
 | Bulgu | Kanıt |
 |---|---|
 | `outcomes` tablosu boş | `SELECT count(*) FROM outcomes` → 0 |
-| Importer hiç çalıştırılmamış, otomatik tetikleyici yok | sadece `python -m routewise.evolution.importer` |
+| Importer hiç çalıştırılmamış, otomatik tetikleyici yok | sadece `routewise import-outcomes` |
 | Join anahtarı yok: Hermes `X-Routewise-Turn` / `X-Routewise-Session` göndermiyor | `integrations/` içinde header yok; 677 turn_id'nin hepsi proxy'nin ürettiği `uuid4` → Hermes mesaj id'siyle eşleşemez |
 | Trafiğin çoğu Mac'ten geliyor, transkriptleri bu sunucuda değil | `client_machine=ahmets-macbook-pro` 1175 satır, `hermesagent` 189; sunucuda `~/.hermes/state.db` yok |
 | Tasarım oturum başına yalnızca **ilk cevabı** değerlendiriyor | 116 oturum → en fazla 116 örnek; 41 oturumda ≥2 tamamlanmış tur var, onlar boşa gidiyor |

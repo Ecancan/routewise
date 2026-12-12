@@ -2,16 +2,17 @@
 // Supported API: https://opencode.ai/v2/docs/build/plugins/server
 import { Plugin } from "@opencode/plugin"
 import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 
-// Repo checkout: <root>/src/routewise; installed: whatever is on sys.path.
-const routerDir = fileURLToPath(new URL("../../src", import.meta.url))
+// The checkout's binary (scripts/install.sh builds it); ROUTEWISE_BIN overrides, PATH is the fallback.
+const checkoutBin = fileURLToPath(new URL("../../bin/routewise", import.meta.url))
+const routerBin = process.env.ROUTEWISE_BIN || (existsSync(checkoutBin) ? checkoutBin : "routewise")
 
 function classify(sessionID, text) {
   return new Promise((resolve, reject) => {
-    const child = spawn("python3", ["-m", "routewise", "route", "--prompt-file", "-", "--session", sessionID, "--harness", "opencode"], {
+    const child = spawn(routerBin, ["route", "--prompt-file", "-", "--session", sessionID, "--harness", "opencode"], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, PYTHONPATH: [routerDir, process.env.PYTHONPATH].filter(Boolean).join(":") },
     })
     const timer = setTimeout(() => child.kill(), 20000)
     child.stdin.end(text)

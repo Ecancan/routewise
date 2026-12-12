@@ -8,7 +8,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ARTIFACTS_DIR = path.resolve(HERE, '..', '..', '..', 'artifacts', 'e2e', 'screenshots')
 fs.mkdirSync(ARTIFACTS_DIR, { recursive: true })
 
-// run_server.py wipes the fixture home, so the router seeds this default account.
+// run_server.mjs wipes the fixture home, so the router seeds this default account.
 const EMAIL = 'admin@routewise.local'
 const PASSWORD = 'routewise'
 

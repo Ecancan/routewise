@@ -1,25 +1,23 @@
-# --- Python -----------------------------------------------------------------
+# --- Rust build --------------------------------------------------------------
+/target/
+# scripts/install.sh output: the binary the service runs, its rollback copy, build stamp.
+/bin/
+
+# --- Left behind by pre-0.4 (Python) installs; scripts/install.sh cleans them -
 __pycache__/
 *.py[cod]
 *.egg-info/
-build/
-dist/
 .venv/
-venv/
 .pytest_cache/
-.coverage
-htmlcov/
-.mypy_cache/
-.ruff_cache/
+/rust/
 
-# --- Node (OpenCode plugin) -------------------------------------------------
+# --- Node (dashboard, OpenCode plugin) ---------------------------------------
 node_modules/
 package-lock.json.tmp
 
 # --- Machine-specific / generated (never commit) ----------------------------
 # var/ holds this machine's routing policy, dashboard label, capability matrix
-# and any backups: it is state, not source. The tracked defaults live in
-# src/routewise/data/.
+# and any backups: it is state, not source. The tracked defaults live in data/.
 var/
 routes.json
 dashboard-host.json

@@ -3,9 +3,8 @@
 > Route every prompt from your AI coding agents to the subscription you already pay for — **ChatGPT Codex**, **Claude Code** or **OpenCode Go** — behind one OpenAI-compatible model called `auto`, with automatic failover to **OpenRouter** when a plan hits its limit. Hermes Agent and OpenCode see a single endpoint; Routewise decides where each turn runs.
 
 [![GitHub](https://img.shields.io/badge/GitHub-Ecancan/routewise-black?logo=github)](https://github.com/Ecancan/routewise)
-[![PyPI](https://img.shields.io/badge/PyPI-routewise-blue?logo=pypi)](https://pypi.org/project/routewise/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Python 3.9+](https://img.shields.io/badge/Python-3.9+-yellow.svg)](https://www.python.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.80+-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Tailscale](https://img.shields.io/badge/Private%20access-Tailscale-blue?logo=tailscale)](https://tailscale.com/)
 
 ---
@@ -46,7 +45,8 @@ tailscale serve :443  ──►  Routewise 127.0.0.1:8766
 |---|---|---|
 | OS | Debian 12/13 or Ubuntu 22.04+ | Any systemd Linux works; a small VM or LXC is enough |
 | CPU / RAM / disk | 2 vCPU, 2 GiB RAM, 20 GiB | Claude Code worker tasks need the RAM |
-| Python | 3.9+ | Standard library only at runtime |
+| Rust toolchain | 1.80+ | Build only; `scripts/install.sh` installs it with rustup when missing. The service is one native binary |
+| C compiler | any | Build only, for the bundled SQLite (`build-essential` / Xcode Command Line Tools) |
 | Node.js | 22+ | For the vendor CLIs (Codex, Claude Code, OpenCode Console) |
 | Network | Outbound HTTPS | No inbound ports are opened |
 | Tailscale | Installed and logged in | Used for private HTTPS access over your tailnet |
@@ -68,13 +68,13 @@ At least one subscription is recommended; without any, Routewise still works on 
 
 ```bash
 git clone https://github.com/Ecancan/routewise.git && cd routewise
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
-mkdir -p var && cp src/routewise/data/routes.example.json var/routes.json
-.venv/bin/python -m routewise.setup_token
+scripts/install.sh                      # builds bin/routewise (installs Rust via rustup if needed)
+mkdir -p var && cp data/routes.example.json var/routes.json
+bin/routewise setup-token
 OPENROUTER_API_KEY=sk-or-... scripts/serve.sh   # http://127.0.0.1:8766/health
 ```
 
-> Install from Git. The unrelated `routewise` package on PyPI is **not** this project — do not `pip install routewise` from the index.
+> Install from Git. The unrelated `routewise` package on PyPI is **not** this project. Already running a 0.3 (Python) install? See [Upgrading](#upgrading).
 
 Test it:
 
@@ -96,7 +96,7 @@ This guide installs Routewise on one Linux server, connects every subscription o
 
 ```bash
 sudo apt update
-sudo apt install -y git python3 python3-venv curl sqlite3 ca-certificates
+sudo apt install -y git build-essential curl sqlite3 ca-certificates
 sudo useradd --create-home --shell /bin/bash routewise
 ```
 
@@ -125,19 +125,17 @@ sudo mkdir -p /opt/routewise && sudo chown routewise: /opt/routewise
 sudo -iu routewise
 git clone https://github.com/Ecancan/routewise.git /opt/routewise
 cd /opt/routewise
-python3 -m venv .venv
-.venv/bin/pip install --upgrade pip
-.venv/bin/pip install -e '.[dev]'
-.venv/bin/python -m pytest -q          # the test suite must pass before you continue
+scripts/install.sh --no-restart        # Rust toolchain (rustup, if missing) + release build into bin/
+cargo test --locked                     # optional: the unit tests
 ```
 
-**Check:** the test run ends with `passed` and no failures.
+**Check:** `bin/routewise version` prints the version (`routewise 0.4.0` or newer). `scripts/install.sh` also links `~/.local/bin/routewise`, so `routewise` works from any directory once `~/.local/bin` is on `PATH`.
 
 ### Step 3 — Create the routing config
 
 ```bash
 mkdir -p var
-cp src/routewise/data/routes.example.json var/routes.json
+cp data/routes.example.json var/routes.json
 ```
 
 Edit `var/routes.json`. The settings that matter for a server install:
@@ -166,7 +164,7 @@ Edit `var/routes.json`. The settings that matter for a server install:
 Create the bearer token that clients will use (stored with mode `0600`, value never printed):
 
 ```bash
-.venv/bin/python -m routewise.setup_token
+bin/routewise setup-token
 ```
 
 **Check:** `ls -l ~/.config/routewise/` shows `routewise-token` with `-rw-------`.
@@ -290,13 +288,15 @@ curl -s http://127.0.0.1:8766/health
 
 **Check:** `/health` returns `{"status": "ok", ...}` and `systemctl is-active routewise` prints `active`.
 
+`scripts/serve.sh` runs `bin/routewise`; if the binary is missing or older than the checkout it rebuilds it first, so the unit never needs to change across upgrades.
+
 ### Step 9 — Publish privately with Tailscale
 
 Routewise always listens on `127.0.0.1` and accepts remote requests only on an allow-listed **HTTPS DNS name on port 443**. Tailscale provides exactly that, without opening a port:
 
 ```bash
 sudo -iu routewise tailscale serve --bg --https=443 http://127.0.0.1:8766
-tailscale status --self --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'
+tailscale status --self --json | jq -r '.Self.DNSName | rtrimstr(".")'   # or read "DNSName" from: tailscale status --self --json
 ```
 
 Put that DNS name in `allowed_hosts` in `var/routes.json`, then restart:
@@ -412,13 +412,15 @@ Routewise reads its machine state from `var/` (git-ignored, created on first run
 | File | Origin | Committed? |
 |---|---|---|
 | `var/routes.json` | copy of `routes.example.json`, then edited | no |
-| `var/capability_matrix.{json,md}` | `scripts/build_matrix.py` | no |
+| `var/capability_matrix.{json,md}` | `routewise build-matrix` (also refreshed on demand by the server) | no |
 | `var/dashboard-host.json` | hand-written machine label | no |
 
-Environment overrides (read in `src/routewise/paths.py`):
+Environment overrides (read in `src/paths.rs`):
 
 - `ROUTEWISE_VAR_DIR` — relocates `var/`
 - `ROUTEWISE_CONFIG`, `ROUTEWISE_MATRIX`, `ROUTEWISE_STATE`, `HERMES_HOME` — override individual paths
+- `ROUTEWISE_ROOT` — checkout to read `data/` from when the binary runs from elsewhere
+- `ROUTEWISE_BIN` — binary the OpenCode plugin and the dashboard E2E fixture run (default: `bin/routewise`)
 
 **Backwards compatibility:** old `JEV_ROUTER_*` / `JEV_AUTO_API_KEY` environment variables, `~/.config/jev-router`, `jev-auto-token`, `jev-auto-usage.sqlite3` and the `X-Jev-Session` / `X-Jev-Turn` headers are read when the new names are absent.
 
@@ -426,7 +428,7 @@ Environment overrides (read in `src/routewise/paths.py`):
 
 ## Usage dashboard
 
-The React + TypeScript + Vite dashboard lives in `dashboard/` — a separate frontend project that is never a runtime dependency of the Python package; only its build output is shipped. It shows routing decisions, reasons, tokens and reported spend per provider.
+The React + TypeScript + Vite dashboard lives in `dashboard/` — a separate frontend project that is never a runtime dependency of the server; only its build output is shipped. It shows routing decisions, reasons, tokens and reported spend per provider.
 
 ```bash
 cd dashboard
@@ -435,55 +437,61 @@ npm run typecheck && npm run lint && npm test && npm run build
 npm run test:e2e        # Playwright, starts its own isolated server
 ```
 
-`npm run build` writes `index.html` and hashed `assets/` into `src/routewise/data/dashboard/`; commit that output with the source change, since `pip install -e .` ships it via `package-data` and never runs Node. See [docs/README-dashboard.md](docs/README-dashboard.md) for the full command reference, serving/fallback behavior, and the API contract.
+`npm run build` writes `index.html` and hashed `assets/` into `data/dashboard/`; commit that output with the source change. The Rust binary serves those files, so installs never run Node. See [docs/README-dashboard.md](docs/README-dashboard.md) for the full command reference, serving/fallback behavior, and the API contract.
 
 ---
 
 ## Development
 
 ```bash
-pip install -e '.[dev]'
-pytest                                   # unit tests (python)
-node --test tests/test_plugin.mjs        # OpenCode plugin (needs npm install)
-python scripts/build_matrix.py --no-probe
+cargo test --locked                      # unit tests
+cargo build --release && cp target/release/routewise bin/   # or: scripts/install.sh --no-restart
+(cd integrations/opencode && npm ci) && node --test tests/test_plugin.mjs   # OpenCode plugin
+bin/routewise build-matrix --no-probe
 ```
-
-Two proxy tests import Hermes's own `agent` package; run them inside Hermes's interpreter (`scripts/serve.sh --print-python`) with `~/.hermes/hermes-agent` on `PYTHONPATH`.
 
 Available CLI commands:
 
 ```bash
-routewise            # serve the loopback provider (default)
-routewise route      # route one turn via Jev
-routewise install    # register the provider with Hermes and/or OpenCode
+routewise                  # serve the loopback provider (default; --port N)
+routewise route            # route one turn via Jev
+routewise install          # register the provider with Hermes and/or OpenCode
 routewise dashboard-user   # list dashboard accounts or set a password
+routewise build-matrix     # rebuild the capability matrix
+routewise setup-token      # create or reuse the loopback bearer token
+routewise import-outcomes  # offline, opt-in import of Hermes sessions into evolution outcomes
+routewise version
 ```
 
 Layout:
 
 ```
-src/routewise/          the package (single source of truth for behaviour)
-  paths.py              every on-disk location, in one place
-  router.py             Jev decision core (stdlib only)
-  proxy.py              loopback HTTP server, transport per route
-  pool.py               subscription-pool scoring
-  catalog.py            OpenRouter model catalog + benchmarks
-  ledger.py             SQLite usage ledger
-  auth_health.py        credential exhaustion tracking
-  management.py         authenticated dashboard API
-  install.py            provider registration
-  setup_token.py        loopback bearer token
-  cli.py                routewise {serve,route,install,dashboard-user}
-  data/                 tracked defaults: routes.example.json, dashboard/ (React build)
-  data/dashboard/       committed React dashboard build
+src/                    the Rust server (single source of truth for behaviour)
+  main.rs               CLI entry point
+  paths.rs              every on-disk location, in one place
+  router.rs             Jev decision core
+  server.rs, proxy.rs   loopback HTTP server, transport per route
+  pool.rs               subscription-pool scoring
+  catalog.rs            OpenRouter model catalog + benchmarks
+  ledger.rs             SQLite usage ledger
+  auth_health.rs        credential exhaustion tracking
+  management.rs         authenticated dashboard API
+  codex.rs, go.rs       Codex app-server and OpenCode Go transports
+  claude_worker.rs      Claude Code worker; skill_bridge.rs hands it the client's skills
+  evolution/            live answer labeling, metrics, offline importer
+  install.rs            provider registration + loopback token
+data/                   tracked defaults: routes.example.json, dashboard/ (committed React build)
 dashboard/              React + TypeScript + Vite source (own package.json)
-scripts/                serve.sh, build_matrix, smoke tests
-tests/                  unit tests + OpenCode plugin test
-deploy/                 LaunchAgent plist template, systemd unit
-integrations/           Hermes provider plugin, OpenCode plugin
-docs/                   dashboard and operational notes
+scripts/                install.sh (install/upgrade/migrate), serve.sh (supervisor entry point)
+tests/                  OpenCode plugin test, recorded HTTP cases (app-cases/)
+deploy/                 LaunchAgent plist template, systemd units
+integrations/           Hermes plugins (Python, loaded by Hermes itself), OpenCode plugin
+docs/                   upgrading, dashboard and operational notes
+bin/, target/           build output, git-ignored
 var/                    machine state, git-ignored
 ```
+
+`integrations/hermes/` stays Python because Hermes loads its plugins into its own Python process; the router itself contains no Python.
 
 ---
 
@@ -512,10 +520,23 @@ var/                    machine state, git-ignored
 | Claude worker reports `status 401` | Claude Code login expired | `claude` → log in again |
 | Agent drops long Claude tasks | Non-streaming client | Use streaming (default in Hermes/OpenCode) or raise the client timeout |
 | Every answer comes from a `:free` model | All subscriptions failing | Check the ledger `status='error'` rows per provider |
+| Service log: `no binary at …/bin/routewise` | Checkout updated but never built, and cargo is not on the service user's `PATH` | Run `scripts/install.sh` as the user that owns the checkout |
+| `install.sh`: `no C compiler` | Missing build tools | `sudo apt install build-essential` (Linux) or `xcode-select --install` (macOS) |
 
 ---
 
-## Upgrading from "Jev Auto"
+## Upgrading
+
+One command upgrades any install, including the move from 0.3 (Python) to 0.4+ (Rust):
+
+```bash
+cd /opt/routewise        # your checkout
+scripts/install.sh --pull
+```
+
+It pulls, builds `bin/routewise`, moves state the Python service kept next to its modules into `var/`, removes the old `.venv`/`__pycache__`/pip launcher, restarts the systemd unit or LaunchAgent, waits for `/health` and rolls back to the previous binary if the new one is not healthy. Your `var/`, token, ledger, dashboard accounts and vendor logins are reused as they are. Details, manual steps and the way back to Python: [docs/upgrading.md](docs/upgrading.md).
+
+### From "Jev Auto"
 
 Old names keep working — `JEV_ROUTER_*`/`JEV_AUTO_API_KEY` environment variables, `~/.config/jev-router`, `jev-auto-token`, `jev-auto-usage.sqlite3` and the `X-Jev-Session` / `X-Jev-Turn` headers are read when the new ones are absent.
 
