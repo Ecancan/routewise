@@ -619,10 +619,16 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
         let code = code.unwrap_or(502);
         crate::handoff::note_progress(sid, &progress_digest(&out.stdout));
         let detail = failure_summary(out.code, &data, &out.stderr, code, limits.as_ref());
-        return Err(
-            worker_error(format!("claude worker failed (status {})", code), code)
-                .with_detail(detail),
-        );
+        let mut err =
+            worker_error(format!("claude worker failed (status {})", code), code).with_detail(detail);
+        if code == 429 {
+            // Bench the plan until Claude's own reset, not a fixed default.
+            let text = format!("{} {}", result_s, out.stderr);
+            if let Some(secs) = reset_after(limits.as_ref(), &text, util::now()) {
+                err.retry_after = Some((secs as u64).to_string());
+            }
+        }
+        return Err(err);
     }
     let session = util::get_str(&data, "session_id")
         .filter(|s| !s.is_empty())
@@ -864,6 +870,57 @@ pub fn parse_stream(text: &str) -> (Value, Option<Value>) {
     (result, limits)
 }
 
+/// Seconds until the Claude limit that rejected a run resets (plus a short grace),
+/// if known. Prefers the stream's own `resetsAt`; falls back to Claude's
+/// "resets 6:50pm (Zone)" text, read in the host's local time.
+pub fn reset_after(limits: Option<&Value>, text: &str, now: f64) -> Option<f64> {
+    let epoch = |v: &Value| util::num(v).map(|n| if n > 1e12 { n / 1000.0 } else { n });
+    let mut best: Option<f64> = None;
+    let mut take = |t: Option<f64>| {
+        if let Some(t) = t.filter(|t| *t > now) {
+            best = Some(best.map_or(t, |b| b.max(t)));
+        }
+    };
+    if let Some(l) = limits {
+        if util::get_str(l, "status") == Some("rejected") {
+            take(epoch(util::get(l, "resetsAt")));
+        }
+        for win in util::get(l, "unifiedWindows").as_object().into_iter().flatten().map(|(_, w)| w) {
+            if util::get_str(win, "status") == Some("rejected") {
+                take(epoch(util::get(win, "resetsAt")));
+            }
+        }
+    }
+    let secs = match best {
+        Some(t) => t - now,
+        None => clock_reset_after(text, chrono::Local::now())?,
+    };
+    Some(secs.min(8.0 * 86400.0) + 30.0)
+}
+
+fn clock_reset_after<Tz: chrono::TimeZone>(text: &str, now: chrono::DateTime<Tz>) -> Option<f64> {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b").expect("regex")
+    });
+    let c = re.captures(text)?;
+    let hour: u32 = c[1].parse().ok()?;
+    let minute: u32 = match c.get(2) {
+        Some(m) => m.as_str().parse().ok()?,
+        None => 0,
+    };
+    if hour == 0 || hour > 12 || minute > 59 {
+        return None;
+    }
+    let hour = hour % 12 + if c[3].eq_ignore_ascii_case("pm") { 12 } else { 0 };
+    let local = now.naive_local();
+    let mut at = local.date().and_time(chrono::NaiveTime::from_hms_opt(hour, minute, 0)?);
+    if at <= local {
+        at += chrono::Duration::days(1);
+    }
+    Some((at - local).num_seconds() as f64)
+}
+
 fn limits_file() -> PathBuf {
     paths::var_dir().join("claude_limits.json")
 }
@@ -925,6 +982,33 @@ pub fn last_limits() -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reset_after_prefers_stream_reset_time() {
+        let now = 1_000_000.0;
+        let l = json!({"status": "rejected", "unifiedWindows": {
+            "five_hour": {"status": "rejected", "resetsAt": 1_003_600, "utilization": 1.0},
+            "seven_day": {"status": "allowed", "resetsAt": 1_500_000, "utilization": 0.8}}});
+        assert_eq!(reset_after(Some(&l), "resets 6:50pm (Europe/Istanbul)", now), Some(3630.0));
+        // Millisecond epochs are accepted too.
+        let ms = json!({"status": "rejected", "resetsAt": 1_797_000_600_000u64});
+        assert_eq!(reset_after(Some(&ms), "", 1_797_000_000.0), Some(630.0));
+        // Unknown everywhere: caller keeps its default backoff.
+        assert_eq!(reset_after(Some(&json!({"status": "rejected"})), "boom", now), None);
+    }
+
+    #[test]
+    fn reset_after_reads_claude_clock_text() {
+        use chrono::TimeZone;
+        let tz = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        let now = tz.with_ymd_and_hms(2026, 12, 13, 18, 46, 0).unwrap();
+        let t = "You've hit your 5-hour limit \u{b7} resets 6:50pm (Europe/Istanbul)";
+        assert_eq!(clock_reset_after(t, now), Some(240.0));
+        // Already past today: next day.
+        assert_eq!(clock_reset_after("resets 4am (Europe/Istanbul)", now), Some((9 * 3600 + 14 * 60) as f64));
+        assert_eq!(clock_reset_after("resets 12am", now), Some((5 * 3600 + 14 * 60) as f64));
+        assert_eq!(clock_reset_after("no reset here", now), None);
+    }
+
     use super::*;
 
     #[test]
