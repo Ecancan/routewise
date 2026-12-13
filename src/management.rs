@@ -337,7 +337,10 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
             if sid.is_empty() {
                 return Err(Failure::value("missing session"));
             }
-            sink.send_json(200, &live_events::read(sid, after));
+            // Workers journal under the same session hash used by proxy::chat.
+            let key = util::take_chars(sid, 200);
+            let hash = util::sha256_hex(key.as_bytes());
+            sink.send_json(200, &live_events::read(&hash[..12], after));
         },
 
             p => match device_provider(p) {

@@ -1142,7 +1142,7 @@ fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T
         scope.spawn(move || {
             let mut seen = 0u64;
             let mut last_write = Instant::now();
-            let mut drain = |seen: &mut u64, last_write: &mut Instant| -> bool {
+            let drain = |seen: &mut u64, last_write: &mut Instant| -> bool {
                 if !relay {
                     return true;
                 }
@@ -1798,10 +1798,10 @@ mod tests {
             // A concurrent turn on the same session must not leak into this stream.
             let other = sid.clone();
             std::thread::spawn(move || live_events::with_turn(Some("other-turn".into()), || {
-                live_events::claude(&other, "stream", json!({"parts": [{"type": "thinking", "text_head": "foreign"}]}))
+                live_events::claude(&other, "stream", json!({"parts": [{"type": "tool_call", "name": "Read"}]}))
             })).join().unwrap();
             std::thread::sleep(Duration::from_millis(900));
-            live_events::claude(&sid, "stream", json!({"parts": [{"type": "thinking", "text_head": "late event"}]}));
+            live_events::claude(&sid, "stream", json!({"parts": [{"type": "tool_call", "name": "Edit"}]}));
             7
         });
         assert_eq!(out, 7);
@@ -1814,9 +1814,9 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(live_events::file_for(&sid));
-        assert!(text.contains("checking the repo") && text.contains("▸ Bash ls"), "got {text:?}");
-        assert!(text.contains("late event"), "final drain missing: {text:?}");
-        assert!(!text.contains("foreign"), "other turn leaked: {text:?}");
+        assert!(!text.contains("checking the repo") && text.contains("▸ Bash\n"), "got {text:?}");
+        assert!(text.contains("▸ Edit"), "final drain missing: {text:?}");
+        assert!(!text.contains("▸ Read"), "other turn leaked: {text:?}");
     }
 
     use super::*;
