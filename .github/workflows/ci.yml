@@ -56,6 +56,8 @@ jobs:
           test "$(code /api/config)" = 401
           bin/routewise import-outcomes --reset
           kill %1
+      - name: Standalone API-key integration tests (no CLIs)
+        run: ROUTEWISE_BIN=bin/routewise node --test tests/standalone_smoke.mjs
       - name: OpenCode plugin
         run: |
           (cd integrations/opencode && npm ci --no-audit --no-fund)

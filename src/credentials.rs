@@ -74,7 +74,7 @@ impl Api {
     /// Environment variable names, most specific first.
     pub fn env_names(self) -> &'static [&'static str] {
         match self {
-            Api::OpenRouter => &["OPENROUTER_API_KEY"],
+            Api::OpenRouter => &["ROUTEWISE_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"],
             Api::OpenAi => &["ROUTEWISE_OPENAI_API_KEY", "OPENAI_API_KEY"],
             Api::Anthropic => &["ROUTEWISE_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"],
         }
@@ -180,11 +180,21 @@ pub fn has(api: Api) -> bool {
 
 /// Persist `key` (empty string = explicit disconnect), keeping the other entries.
 pub fn save(api: Api, key: &str) -> std::io::Result<()> {
-    let mut store = read_store().unwrap_or_else(|| json!({}));
+    let store = updated_store(read_store(), api, key);
+    util::atomic_json(&crate::paths::credentials_store(), &store)
+}
+
+fn updated_store(store: Option<Value>, api: Api, key: &str) -> Value {
+    // Existing `{}` means OpenRouter was disconnected; a missing store does not.
+    let legacy_disconnect = store.as_ref().and_then(Value::as_object).is_some_and(Map::is_empty);
+    let mut store = store.unwrap_or_else(|| json!({}));
+    if legacy_disconnect {
+        store[Api::OpenRouter.field()] = json!("");
+    }
     if let Some(obj) = store.as_object_mut() {
         obj.insert(api.field().into(), json!(key));
     }
-    util::atomic_json(&crate::paths::credentials_store(), &store)
+    store
 }
 
 pub fn remove(api: Api) -> std::io::Result<()> {
@@ -251,11 +261,60 @@ mod tests {
     }
 
     #[test]
+    fn legacy_disconnect_survives_other_provider_updates() {
+        let env = |_: &str| Some("environment-test-key".to_string());
+        for api in [Api::OpenAi, Api::Anthropic] {
+            for key in ["saved-test-key", ""] {
+                let store = updated_store(Some(json!({})), api, key);
+                assert_eq!(
+                    resolve_with(Api::OpenRouter, Some(&store), &env, "OPENROUTER_API_KEY=file-test-key"),
+                    (String::new(), Source::None),
+                    "legacy disconnect lost updating {api:?}, removing={}", key.is_empty()
+                );
+                assert_eq!(store.get("openrouter"), Some(&json!("")));
+                assert_eq!(store.get(api.field()), Some(&json!(key)));
+            }
+        }
+    }
+
+    #[test]
+    fn credential_updates_preserve_nonlegacy_semantics() {
+        let env = |_: &str| Some("environment-test-key".to_string());
+        for original in [None, Some(json!({"anthropic": "existing-test-key"}))] {
+            let store = updated_store(original, Api::OpenAi, "saved-test-key");
+            assert!(store.get("openrouter").is_none());
+            assert_eq!(resolve_with(Api::OpenRouter, Some(&store), &env, "").1, Source::Env);
+        }
+        let store = updated_store(Some(json!({})), Api::OpenRouter, "reconnected-test-key");
+        assert_eq!(store, json!({"openrouter": "reconnected-test-key"}));
+        let store = updated_store(
+            Some(json!({"openrouter": "existing-test-key", "anthropic": "preserved-test-key"})),
+            Api::OpenAi,
+            "",
+        );
+        assert_eq!(store, json!({"openrouter": "existing-test-key", "anthropic": "preserved-test-key", "openai": ""}));
+    }
+
+    #[test]
     fn env_file_parsing_handles_quotes_and_export() {
         let text = "# c\nFOO=1\nexport OPENROUTER_API_KEY=\"sk-or-quoted\"\n";
         assert_eq!(env_file_value(text, "OPENROUTER_API_KEY").as_deref(), Some("sk-or-quoted"));
         assert_eq!(env_file_value("OPENROUTER_API_KEY_X=1\n", "OPENROUTER_API_KEY"), None);
         assert_eq!(env_file_value("OPENROUTER_API_KEY=\n", "OPENROUTER_API_KEY"), None);
+    }
+
+    #[test]
+    fn scoped_openrouter_env_wins() {
+        let env = |n: &str| match n {
+            "ROUTEWISE_OPENROUTER_API_KEY" => Some("routewise-test-key".to_string()),
+            "OPENROUTER_API_KEY" => Some("shared-test-key".to_string()),
+            _ => None,
+        };
+        assert_eq!(resolve_with(Api::OpenRouter, None, &env, "").0, "routewise-test-key");
+        assert_eq!(
+            resolve_with(Api::OpenRouter, None, &no_env, "ROUTEWISE_OPENROUTER_API_KEY=file-test-key").0,
+            "file-test-key"
+        );
     }
 
     #[test]

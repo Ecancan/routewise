@@ -261,6 +261,7 @@ pub fn pick_subscription(
     for c in list {
         let cred =
             util::get_str(c, "credential").unwrap_or_else(|| util::str_or(c, "provider", ""));
+        let cred = crate::providers::effective(util::str_or(c, "provider", "")).unwrap_or(cred);
         if auth_health::is_available(cred, health) {
             return Ok((c.clone(), true));
         }

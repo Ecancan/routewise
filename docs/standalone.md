@@ -18,6 +18,12 @@ vendor tools for the subscriptions you want to use, or API keys.
 
 **API keys are metered.** A CLI transport is always preferred; the key is only used when the
 CLI is unavailable. Use `routewise doctor` to see which transport each seat resolves to.
+Decision backends named `anthropic` do not repurpose an available Claude Code login
+as a Messages API credential: use `anthropic-api` explicitly for metered decision calls,
+or another chat backend such as OpenCode Go. The Claude subscription runs only through
+the configured Claude Code worker.
+API-backed inference is labeled `api` in the ledger, and decision rows identify the
+actual backend provider/model even when a decision response cannot be parsed.
 Keep model ids valid for the API that will serve them (a Codex-only model id will 404 on the
 OpenAI API; the request then fails over to the next candidate).
 
@@ -29,7 +35,7 @@ dashboard) > environment > env file (`$HERMES_HOME/.env` if that layout is in us
 
 | Provider | Environment variables |
 |---|---|
-| OpenRouter | `OPENROUTER_API_KEY` |
+| OpenRouter | `ROUTEWISE_OPENROUTER_API_KEY`, `OPENROUTER_API_KEY` |
 | OpenAI API | `ROUTEWISE_OPENAI_API_KEY`, `OPENAI_API_KEY` |
 | Anthropic API | `ROUTEWISE_ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEY` |
 
