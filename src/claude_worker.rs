@@ -923,7 +923,6 @@ mod tests {
         assert_eq!(r["result"], "ok");
         assert_eq!(l.unwrap()["status"], "allowed");
     }
-    use super::*;
 
     #[test]
     fn assistant_tool_use_becomes_live_event() {
