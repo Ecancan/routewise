@@ -7,13 +7,15 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-pub const ROUTED_PROVIDERS: [&str; 6] = [
+pub const ROUTED_PROVIDERS: [&str; 8] = [
     "openrouter",
     "openai-codex",
     "anthropic",
     "opencode-console",
     "opencode-go",
     "claude-code",
+    "openai-api",
+    "anthropic-api",
 ];
 pub const MAX_ALLOWED_HOSTS: usize = 20;
 const WORKER_PERMISSION_MODES: [&str; 4] = ["default", "acceptEdits", "plan", "bypassPermissions"];
@@ -71,10 +73,10 @@ fn is_gpt(model: &str) -> bool {
 }
 
 fn check_family(provider: &str, model: &str) -> R {
-    if !matches!(provider, "anthropic" | "claude-code") && is_claude(model) {
+    if !matches!(provider, "anthropic" | "claude-code" | "anthropic-api") && is_claude(model) {
         return err(format!("Claude models must use anthropic: {}", model));
     }
-    if provider != "openai-codex" && is_gpt(model) {
+    if !matches!(provider, "openai-codex" | "openai-api") && is_gpt(model) {
         return err(format!("GPT models must use openai-codex: {}", model));
     }
     Ok(())

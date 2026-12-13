@@ -3,8 +3,10 @@
 use crate::evolution::{live, metrics, store};
 use crate::http::{Failure, Request};
 use crate::server::{App, Req, Sink};
+use crate::credentials::{self, Api};
 use crate::{
-    catalog, dashboard_users as users, device_login, go, live_events, matrix, paths, proc, util, validate,
+    apikey, catalog, dashboard_users as users, device_login, go, live_events, matrix, paths, proc,
+    providers, util, validate,
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -31,12 +33,6 @@ const EDITABLE: [&str; 16] = [
     "matrix_refresh",
     "evolution",
 ];
-
-pub fn stored_key() -> String {
-    util::read_json(&paths::credentials_store())
-        .and_then(|v| util::get_str(&v, "openrouter").map(str::to_string))
-        .unwrap_or_default()
-}
 
 /// Parse a Host header like `urlsplit('scheme://' + host)`: (lowercased hostname, port).
 /// `Err` when the port is not a valid number (Python raises ValueError).
@@ -156,36 +152,6 @@ fn re(p: &str) -> Regex {
     Regex::new(p).expect("regex")
 }
 
-fn codex_signed_in() -> bool {
-    if let Some(r) = run(&["codex", "login", "status"]) {
-        let text = format!("{}{}", r.stdout, r.stderr);
-        if r.success()
-            && re(r"(?i)logged in").is_match(&text)
-            && !re(r"(?i)not logged in").is_match(&text)
-        {
-            return true;
-        }
-    }
-    run(&["hermes", "auth", "status", "openai-codex"])
-        .map(|h| h.success() && re(r"(?im)^\s*openai-codex:? logged in\s*$").is_match(&h.stdout))
-        .unwrap_or(false)
-}
-
-fn claude_has_auth_command() -> bool {
-    run(&["claude", "--help"])
-        .map(|h| h.success() && re(r"(?m)^\s+auth(?:\s|$)").is_match(&h.stdout))
-        .unwrap_or(false)
-}
-
-fn claude_signed_in() -> Option<bool> {
-    if !claude_has_auth_command() {
-        return None;
-    }
-    let r = run(&["claude", "auth", "status"])?;
-    let v: Value = serde_json::from_str(&r.stdout).ok()?;
-    Some(v.get("loggedIn") == Some(&Value::Bool(true)))
-}
-
 /// Per-provider sign-in state. CLI text, account identifiers and tokens never leave here.
 pub fn status(app: &App) -> Value {
     let key = app.key();
@@ -199,9 +165,9 @@ pub fn status(app: &App) -> Value {
             .unwrap_or(0.0)
     };
     let verified = util::now() - verified_at < 300.0;
-    let codex = codex_signed_in();
+    let codex = providers::codex_signed_in();
     let go_labels: Vec<String> = go::go_credentials().into_iter().map(|(l, _)| l).collect();
-    let claude = claude_signed_in();
+    let claude = providers::claude_signed_in();
     let or_state = if verified {
         "key_verified"
     } else if !key.is_empty() {
@@ -223,11 +189,21 @@ pub fn status(app: &App) -> Value {
                         "signed_in": !go_labels.is_empty(), "credentials": go_labels,
                         "device_login": device_login::available("opencode-go"),
                         "note": "Go API key or OpenCode Console sign-in, tried in that order"},
+        "openai-api": api_entry(Api::OpenAi, "OpenAI API key. Serves the Codex seat when the Codex CLI is missing or signed out; billed per token"),
+        "anthropic-api": api_entry(Api::Anthropic, "Anthropic API key. Serves the Claude seat when the Claude Code CLI is missing or signed out; billed per token"),
         "claude-code": {"label": "Claude Code", "access_mode": "subscription",
                         "state": match claude { Some(true) => "signed_in", Some(false) => "signed_out", None => "cli_missing" },
                         "signed_in": claude == Some(true), "device_login": false,
                         "note": "Used by the Claude Code worker; sign in on the host with the Claude CLI"},
     })
+}
+
+/// Dashboard card for a key-based provider; the key itself never leaves `credentials`.
+fn api_entry(api: Api, note: &str) -> Value {
+    let (key, source) = credentials::resolve(api);
+    json!({"label": api.label(), "access_mode": "api",
+           "state": if key.is_empty() { "missing" } else { "configured" },
+           "signed_in": !key.is_empty(), "source": source.label(), "note": note})
 }
 
 pub fn machine_label() -> Option<String> {
@@ -613,9 +589,7 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
         "/api/integrations/openrouter" => {
             if util::get(body, "remove") == &Value::Bool(true) {
                 let _g = app.lock.lock();
-                util::atomic_json(&paths::credentials_store(), &json!({})).map_err(|e| {
-                    Failure::new("OSError", crate::http::Kind::Other, e.to_string())
-                })?;
+                credentials::remove(Api::OpenRouter).map_err(io_failure)?;
                 if let Ok(mut k) = app.key.write() {
                     k.clear();
                 }
@@ -623,18 +597,13 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
                 sink.send_json(200, &json!({"status": "removed", "note": "Runtime key disabled; external environment unchanged."}));
                 return Ok(true);
             }
-            static K: OnceLock<Regex> = OnceLock::new();
-            let key = util::get_str(body, "api_key").filter(|k| {
-                K.get_or_init(|| re(r"^sk-or-[A-Za-z0-9_-]{16,240}$"))
-                    .is_match(k)
-            });
+            let key = util::get_str(body, "api_key").filter(|k| Api::OpenRouter.format_ok(k));
             let Some(key) = key else {
                 return Err(Failure::value("invalid OpenRouter key format"));
             };
             verify_key(app, key)?;
             let _g = app.lock.lock();
-            util::atomic_json(&paths::credentials_store(), &json!({"openrouter": key}))
-                .map_err(|e| Failure::new("OSError", crate::http::Kind::Other, e.to_string()))?;
+            credentials::save(Api::OpenRouter, key).map_err(io_failure)?;
             if let Ok(mut k) = app.key.write() {
                 *k = key.to_string();
             }
@@ -645,18 +614,43 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             verify_key(app, &app.key())?;
             sink.send_json(200, &json!({"verified": true}));
         }
+        "/api/integrations/openai-api" | "/api/integrations/anthropic-api" => {
+            let api = key_api(path).ok_or_else(|| Failure::value("unknown provider"))?;
+            if util::get(body, "remove") == &Value::Bool(true) {
+                let _g = app.lock.lock();
+                credentials::remove(api).map_err(io_failure)?;
+                clear_cache(app);
+                sink.send_json(200, &json!({"status": "removed", "note": "Stored key disabled; external environment unchanged."}));
+                return Ok(true);
+            }
+            let key = util::get_str(body, "api_key").filter(|k| api.format_ok(k));
+            let Some(key) = key else {
+                return Err(Failure::value(format!("invalid {} key format", api.label())));
+            };
+            apikey::verify(api, key)?;
+            let _g = app.lock.lock();
+            credentials::save(api, key).map_err(io_failure)?;
+            clear_cache(app);
+            sink.send_json(200, &json!({"status": "saved", "verified": true}));
+        }
+        "/api/integrations/openai-api/verify" | "/api/integrations/anthropic-api/verify" => {
+            let api = key_api(path.trim_end_matches("/verify"))
+                .ok_or_else(|| Failure::value("unknown provider"))?;
+            apikey::verify(api, &credentials::key(api))?;
+            sink.send_json(200, &json!({"verified": true}));
+        }
 
         "/api/integrations/openai-codex/connect"
         | "/api/integrations/claude-subscription/connect" => {
             let args: Vec<&str> = if path.contains("openai-codex") {
-                vec!["hermes", "auth", "add", "openai-codex"]
+                vec!["codex", "login"]
             } else {
                 vec!["claude", "auth", "login"]
             };
             let Some(exe) = util::which(args[0]) else {
                 return Err(Failure::value("Required native CLI is not installed"));
             };
-            if args[0] == "claude" && !claude_has_auth_command() {
+            if args[0] == "claude" && !providers::claude_has_auth_command() {
                 return Err(Failure::value("Native Claude CLI is incompatible or too old for auth login; update Claude Code first"));
             }
             // The Python service opened Terminal.app through osascript (macOS only).
@@ -691,6 +685,14 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
         },
     }
     Ok(true)
+}
+
+fn key_api(path: &str) -> Option<Api> {
+    Api::from_provider(path.strip_prefix("/api/integrations/")?)
+}
+
+fn io_failure(e: std::io::Error) -> Failure {
+    Failure::new("OSError", crate::http::Kind::Other, e.to_string())
 }
 
 fn shell_quote(s: &str) -> String {

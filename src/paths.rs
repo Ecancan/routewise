@@ -160,7 +160,9 @@ pub fn token_file() -> PathBuf {
     prefer(s.join("routewise-token"), s.join("jev-auto-token"))
 }
 
-pub fn hermes_env_file() -> PathBuf {
+/// Env file holding `ROUTEWISE_API_KEY` (and optionally API keys): `$HERMES_HOME/.env` when
+/// that layout is in use, otherwise `<config dir>/env`. Routewise never needs Hermes to read it.
+pub fn env_file() -> PathBuf {
     let s = state_dir();
     let name = if s == hermes_home() { ".env" } else { "env" };
     s.join(name)

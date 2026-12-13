@@ -1,7 +1,7 @@
 //! Jev-backed provider/model routing core.
 
 use crate::http::{Failure, Kind, Request};
-use crate::{auth_health, paths, util};
+use crate::{auth_health, credentials, paths, util};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -653,22 +653,6 @@ pub fn command_for(
     }
 }
 
-/// OpenRouter key from the environment or the Hermes env file.
-pub fn env_openrouter_key(env_file: &Path) -> String {
-    let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-    if !key.is_empty() {
-        return key;
-    }
-    if let Ok(text) = std::fs::read_to_string(env_file) {
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("OPENROUTER_API_KEY=") {
-                return v.trim().trim_matches('"').trim_matches('\'').to_string();
-            }
-        }
-    }
-    String::new()
-}
-
 /// `routewise route`: route a turn via Jev, then optionally launch a harness.
 pub fn main(argv: &[String]) -> i32 {
     let usage = "usage: routewise route [prompt] [--prompt-file FILE|-] --session ID [--harness hermes|opencode] [--run] [--config PATH] [--state PATH]";
@@ -739,7 +723,7 @@ pub fn main(argv: &[String]) -> i32 {
         }
     };
     let mut state = load_state(&state_path);
-    let key = env_openrouter_key(&paths::hermes_env_file());
+    let key = credentials::key(credentials::Api::OpenRouter);
     let credits: &dyn Fn(&str) -> Result<f64, Failure> = &openrouter_balance;
     let result = match resolve(
         &prompt,

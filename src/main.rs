@@ -12,13 +12,16 @@
 )]
 
 mod auth_health;
+mod apikey;
 mod catalog;
 mod claude_usage;
 mod claude_worker;
 mod clients;
+mod credentials;
 mod codex;
 mod dashboard_users;
 mod device_login;
+mod doctor;
 mod evolution;
 mod go;
 mod http;
@@ -30,6 +33,7 @@ mod matrix;
 mod paths;
 mod pool;
 mod proc;
+mod providers;
 mod proxy;
 mod router;
 mod server;
@@ -39,12 +43,12 @@ mod validate;
 
 use std::sync::Arc;
 
-const COMMANDS: [(&str, &str); 8] = [
+const COMMANDS: [(&str, &str); 9] = [
     ("serve", "Run the loopback provider (default)"),
     ("route", "Route one turn via Jev"),
     (
         "install",
-        "Register the provider with Hermes and/or OpenCode",
+        "Optional: register the provider with Hermes and/or OpenCode",
     ),
     (
         "dashboard-user",
@@ -52,12 +56,13 @@ const COMMANDS: [(&str, &str); 8] = [
     ),
     ("build-matrix", "Rebuild the capability matrix"),
     ("setup-token", "Create or reuse the local proxy token"),
+    ("doctor", "Show which providers can serve requests here (no secrets)"),
     ("import-outcomes", "Offline import of Hermes sessions into outcomes"),
     ("version", "Print the version"),
 ];
 
 fn usage() {
-    println!("usage: routewise [-h] {{serve,route,install,dashboard-user,build-matrix,setup-token,import-outcomes,version}} ...\n");
+    println!("usage: routewise [-h] {{serve,route,install,dashboard-user,build-matrix,setup-token,doctor,import-outcomes,version}} ...\n");
     println!("Routewise — loopback OpenAI-compatible router\n\npositional arguments:");
     for (name, help) in COMMANDS {
         println!("    {:<16}{}", name, help);
@@ -154,6 +159,7 @@ fn main() {
                 1
             }
         },
+        "doctor" => doctor::main(rest),
         "import-outcomes" => evolution::importer::cli(rest),
         "version" => {
             println!("routewise {}", env!("CARGO_PKG_VERSION"));

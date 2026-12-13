@@ -18,7 +18,7 @@ fn env_value(text: &str, prefix: &str) -> String {
 
 /// Mirror of `setup_token.main`: one token shared by the Hermes .env and the token file.
 pub fn setup_token() -> Result<(), String> {
-    let env_file = paths::hermes_env_file();
+    let env_file = paths::env_file();
     let token_file = paths::token_file();
     let io = |e: std::io::Error| e.to_string();
     if let Some(parent) = env_file.parent() {
