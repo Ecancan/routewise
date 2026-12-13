@@ -1,0 +1,270 @@
+//! API-key credentials for the key-based providers (OpenRouter, OpenAI, Anthropic).
+//!
+//! One resolver for all of them, so the proxy, the `route` command, the dashboard
+//! and `routewise doctor` agree on which key is in effect and where it came from.
+//! Nothing here needs Hermes: the sources are Routewise's own credential store, the
+//! process environment and (optionally) the env file next to the local token.
+//!
+//! Order per provider: credential store (`credentials.json`) > environment > env file.
+//! A store entry that is present but empty is an explicit "disconnected": the
+//! environment is then ignored for that provider (the dashboard's Remove button).
+
+use crate::util;
+use serde_json::{json, Map, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Api {
+    OpenRouter,
+    OpenAi,
+    Anthropic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Store,
+    Env,
+    EnvFile,
+    None,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Store => "credential_store",
+            Source::Env => "environment",
+            Source::EnvFile => "env_file",
+            Source::None => "none",
+        }
+    }
+}
+
+impl Api {
+    pub const ALL: [Api; 3] = [Api::OpenRouter, Api::OpenAi, Api::Anthropic];
+
+    /// Routewise provider id this key serves.
+    pub fn provider(self) -> &'static str {
+        match self {
+            Api::OpenRouter => "openrouter",
+            Api::OpenAi => "openai-api",
+            Api::Anthropic => "anthropic-api",
+        }
+    }
+
+    pub fn from_provider(provider: &str) -> Option<Api> {
+        Api::ALL.into_iter().find(|a| a.provider() == provider)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Api::OpenRouter => "OpenRouter",
+            Api::OpenAi => "OpenAI API",
+            Api::Anthropic => "Anthropic API",
+        }
+    }
+
+    /// Field name inside `credentials.json`.
+    pub fn field(self) -> &'static str {
+        match self {
+            Api::OpenRouter => "openrouter",
+            Api::OpenAi => "openai",
+            Api::Anthropic => "anthropic",
+        }
+    }
+
+    /// Environment variable names, most specific first.
+    pub fn env_names(self) -> &'static [&'static str] {
+        match self {
+            Api::OpenRouter => &["OPENROUTER_API_KEY"],
+            Api::OpenAi => &["ROUTEWISE_OPENAI_API_KEY", "OPENAI_API_KEY"],
+            Api::Anthropic => &["ROUTEWISE_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"],
+        }
+    }
+
+    /// Cheap shape check used before a key is stored or sent anywhere.
+    pub fn format_ok(self, key: &str) -> bool {
+        let body_ok = |rest: &str, min: usize| {
+            rest.len() >= min
+                && rest.len() <= 300
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        match self {
+            Api::OpenRouter => key.strip_prefix("sk-or-").map(|r| body_ok(r, 16)),
+            Api::Anthropic => key.strip_prefix("sk-ant-").map(|r| body_ok(r, 16)),
+            Api::OpenAi => key.strip_prefix("sk-").map(|r| body_ok(r, 16)),
+        }
+        .unwrap_or(false)
+    }
+}
+
+fn clean(v: &str) -> String {
+    v.trim().trim_matches('"').trim_matches('\'').trim().to_string()
+}
+
+/// `NAME=value` (optionally `export NAME=value`) from env-file text.
+pub fn env_file_value(text: &str, name: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim_start();
+        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        if let Some(v) = line.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+            let v = clean(v);
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Pure resolution over explicit inputs (the unit-tested core).
+pub fn resolve_with(
+    api: Api,
+    store: Option<&Value>,
+    env: &dyn Fn(&str) -> Option<String>,
+    env_file: &str,
+) -> (String, Source) {
+    if let Some(store) = store {
+        match store.get(api.field()).and_then(Value::as_str) {
+            Some(k) => {
+                let k = clean(k);
+                let source = if k.is_empty() { Source::None } else { Source::Store };
+                return (k, source);
+            }
+            // The pre-0.5 "remove" wrote `{}`: still a disconnect for OpenRouter.
+            None if api == Api::OpenRouter && store.as_object().is_some_and(Map::is_empty) => {
+                return (String::new(), Source::None);
+            }
+            None => {}
+        }
+    }
+    for name in api.env_names() {
+        if let Some(v) = env(name).map(|v| clean(&v)).filter(|v| !v.is_empty()) {
+            return (v, Source::Env);
+        }
+    }
+    for name in api.env_names() {
+        if let Some(v) = env_file_value(env_file, name) {
+            return (v, Source::EnvFile);
+        }
+    }
+    (String::new(), Source::None)
+}
+
+fn read_store() -> Option<Value> {
+    let path = crate::paths::credentials_store();
+    if !path.exists() {
+        return None;
+    }
+    Some(
+        util::read_json(&path)
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({})),
+    )
+}
+
+/// The key in effect for `api` and where it came from.
+pub fn resolve(api: Api) -> (String, Source) {
+    let store = read_store();
+    let file = std::fs::read_to_string(crate::paths::env_file()).unwrap_or_default();
+    resolve_with(api, store.as_ref(), &|n| std::env::var(n).ok(), &file)
+}
+
+pub fn key(api: Api) -> String {
+    resolve(api).0
+}
+
+pub fn has(api: Api) -> bool {
+    !key(api).is_empty()
+}
+
+/// Persist `key` (empty string = explicit disconnect), keeping the other entries.
+pub fn save(api: Api, key: &str) -> std::io::Result<()> {
+    let mut store = read_store().unwrap_or_else(|| json!({}));
+    if let Some(obj) = store.as_object_mut() {
+        obj.insert(api.field().into(), json!(key));
+    }
+    util::atomic_json(&crate::paths::credentials_store(), &store)
+}
+
+pub fn remove(api: Api) -> std::io::Result<()> {
+    save(api, "")
+}
+
+/// Endpoint override for gateways and tests; the default is the vendor's API.
+pub fn base_url(api: Api) -> String {
+    let (var, default) = match api {
+        Api::OpenAi => ("ROUTEWISE_OPENAI_BASE_URL", "https://api.openai.com/v1"),
+        Api::Anthropic => ("ROUTEWISE_ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
+        Api::OpenRouter => ("ROUTEWISE_OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+    };
+    std::env::var(var)
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+        .unwrap_or_else(|| default.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn store_beats_env_beats_file() {
+        let store = json!({"openai": "sk-store-aaaaaaaaaaaaaaaa"});
+        let env = |n: &str| (n == "OPENAI_API_KEY").then(|| "sk-env".to_string());
+        let file = "OPENAI_API_KEY=sk-file\n";
+        let (k, s) = resolve_with(Api::OpenAi, Some(&store), &env, file);
+        assert_eq!((k.as_str(), s), ("sk-store-aaaaaaaaaaaaaaaa", Source::Store));
+        let (k, s) = resolve_with(Api::OpenAi, None, &env, file);
+        assert_eq!((k.as_str(), s), ("sk-env", Source::Env));
+        let (k, s) = resolve_with(Api::OpenAi, None, &no_env, file);
+        assert_eq!((k.as_str(), s), ("sk-file", Source::EnvFile));
+        assert_eq!(resolve_with(Api::OpenAi, None, &no_env, "").1, Source::None);
+    }
+
+    #[test]
+    fn specific_env_name_wins() {
+        let env = |n: &str| match n {
+            "ROUTEWISE_ANTHROPIC_API_KEY" => Some("sk-ant-routewise".to_string()),
+            "ANTHROPIC_API_KEY" => Some("sk-ant-generic".to_string()),
+            _ => None,
+        };
+        assert_eq!(resolve_with(Api::Anthropic, None, &env, "").0, "sk-ant-routewise");
+    }
+
+    #[test]
+    fn empty_store_entry_is_a_disconnect() {
+        let env = |_: &str| Some("sk-or-from-env".to_string());
+        let removed = json!({"openrouter": ""});
+        assert_eq!(resolve_with(Api::OpenRouter, Some(&removed), &env, "").1, Source::None);
+        // Another provider's entry does not disconnect OpenRouter...
+        let other = json!({"openai": "sk-aaaaaaaaaaaaaaaaaaaa"});
+        assert_eq!(resolve_with(Api::OpenRouter, Some(&other), &env, "").1, Source::Env);
+        // ...but the legacy `{}` marker still does.
+        assert_eq!(resolve_with(Api::OpenRouter, Some(&json!({})), &env, "").1, Source::None);
+        assert_eq!(resolve_with(Api::OpenAi, Some(&json!({})), &env, "").1, Source::Env);
+    }
+
+    #[test]
+    fn env_file_parsing_handles_quotes_and_export() {
+        let text = "# c\nFOO=1\nexport OPENROUTER_API_KEY=\"sk-or-quoted\"\n";
+        assert_eq!(env_file_value(text, "OPENROUTER_API_KEY").as_deref(), Some("sk-or-quoted"));
+        assert_eq!(env_file_value("OPENROUTER_API_KEY_X=1\n", "OPENROUTER_API_KEY"), None);
+        assert_eq!(env_file_value("OPENROUTER_API_KEY=\n", "OPENROUTER_API_KEY"), None);
+    }
+
+    #[test]
+    fn key_shapes() {
+        assert!(Api::OpenRouter.format_ok("sk-or-v1-abcdefghijklmnop"));
+        assert!(Api::Anthropic.format_ok("sk-ant-api03-abcdefghijklmnop"));
+        assert!(Api::OpenAi.format_ok("sk-proj-abcdefghijklmnop"));
+        assert!(!Api::OpenAi.format_ok("sk-short"));
+        assert!(!Api::OpenAi.format_ok("sk-abc def ghijklmnopqrstu"));
+        assert!(!Api::Anthropic.format_ok("sk-proj-abcdefghijklmnop"));
+    }
+}

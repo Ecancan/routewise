@@ -1,7 +1,9 @@
-//! Subscription credential health, parsed from `hermes auth list`.
+//! Subscription credential health.
 //!
-//! Skips a candidate that is rate-limited (429) or failing auth (401) until
-//! Hermes reports it usable again or a backoff elapses. Fails open.
+//! Skips a candidate that is rate-limited (429) or failing auth (401) until a backoff
+//! elapses. Routewise records those failures itself (`record_failure`), so it works with no
+//! other tool installed. When the Hermes CLI happens to be present its `auth list` view is
+//! merged in as an extra, optional source and wins over the recorded backoff. Fails open.
 
 use crate::{paths, util};
 use regex::Regex;
@@ -18,17 +20,28 @@ fn cache_path() -> PathBuf {
     paths::auth_health_cache()
 }
 
-fn hermes_executable() -> String {
+/// The Hermes CLI, if one is installed (never required).
+fn hermes_executable() -> Option<String> {
     if let Some(found) = util::which("hermes") {
-        return found;
+        return Some(found);
     }
     let home = paths::home();
-    for c in [home.join(".local/bin/hermes"), home.join("bin/hermes")] {
-        if c.is_file() {
-            return c.to_string_lossy().into_owned();
-        }
-    }
-    "hermes".into()
+    [home.join(".local/bin/hermes"), home.join("bin/hermes")]
+        .into_iter()
+        .find(|c| c.is_file())
+        .map(|c| c.to_string_lossy().into_owned())
+}
+
+/// Backoffs Routewise recorded itself that have not expired yet.
+fn live_failures(previous: &Health, now: f64) -> Health {
+    previous
+        .iter()
+        .filter(|(_, info)| {
+            util::get_str(info, "detail") == Some("runtime_quota_error")
+                && util::num(util::get(info, "retry_after")).is_some_and(|t| t > now)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 struct Res {
@@ -98,11 +111,20 @@ fn write_cache(providers: &Health) {
     let _ = util::replace_write(&path, payload.to_string().as_bytes(), None);
 }
 
+fn read_cached() -> Health {
+    util::read_json(&cache_path())
+        .and_then(|p| p.get("providers").and_then(Value::as_object).cloned())
+        .unwrap_or_default()
+}
+
 pub fn refresh() -> Health {
-    let exe = hermes_executable();
-    let providers = crate::proc::quick(&exe, &["auth", "list"], 15.0)
-        .map(|o| parse_auth_list(&o.stdout))
-        .unwrap_or_default();
+    let providers = match hermes_executable() {
+        Some(exe) => crate::proc::quick(&exe, &["auth", "list"], 15.0)
+            .map(|o| parse_auth_list(&o.stdout))
+            .unwrap_or_default(),
+        // Standalone: our own recorded backoffs are the only health signal.
+        None => live_failures(&read_cached(), util::now()),
+    };
     write_cache(&providers);
     providers
 }
@@ -145,6 +167,19 @@ pub fn record_failure(credential: &str, backoff: f64) -> Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_keeps_unexpired_runtime_failures_only() {
+        let now = util::now();
+        let mut prev = Health::new();
+        prev.insert("a".into(), json!({"ok": false, "retry_after": now + 500.0, "detail": "runtime_quota_error"}));
+        prev.insert("b".into(), json!({"ok": false, "retry_after": now - 100.0, "detail": "runtime_quota_error"}));
+        prev.insert("c".into(), json!({"ok": false, "retry_after": now + 1000.0, "detail": "id=x auth failed"}));
+        let kept = live_failures(&prev, now);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), vec!["a"]);
+        assert!(!is_available("a", &kept));
+        assert!(is_available("b", &kept));
+    }
 
     #[test]
     fn parses_hermes_auth_list() {

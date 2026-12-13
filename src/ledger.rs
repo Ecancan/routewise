@@ -256,7 +256,7 @@ fn event(mut row: Value) -> Value {
     let provider = util::str_or(&row, "provider", "").to_string();
     let mode = if SUBSCRIPTION_PROVIDERS.contains(&provider.as_str()) {
         "subscription"
-    } else if provider == "openrouter" {
+    } else if matches!(provider.as_str(), "openrouter" | "openai-api" | "anthropic-api") {
         "api"
     } else {
         "unknown"

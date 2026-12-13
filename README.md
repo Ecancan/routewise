@@ -455,7 +455,8 @@ Available CLI commands:
 ```bash
 routewise                  # serve the loopback provider (default; --port N)
 routewise route            # route one turn via Jev
-routewise install          # register the provider with Hermes and/or OpenCode
+routewise doctor           # which upstreams are usable here (CLI or API key); no secrets printed
+routewise install          # optional: register the provider with Hermes and/or OpenCode
 routewise dashboard-user   # list dashboard accounts or set a password
 routewise build-matrix     # rebuild the capability matrix
 routewise setup-token      # create or reuse the loopback bearer token

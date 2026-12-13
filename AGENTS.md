@@ -7,7 +7,7 @@ These instructions are for an AI coding agent or an operator installing Routewis
 1. Read `README.md`, `Cargo.toml`, `src/paths.rs`, `src/install.rs`, `src/proxy.rs`, `scripts/install.sh` and `data/routes.example.json`.
 2. Inspect `git status --short`. Do not overwrite unrelated user changes.
 3. Confirm Git, `curl` and a C compiler are available (`cc --version`; Debian/Ubuntu `build-essential`, macOS `xcode-select --install`). Rust 1.80+ is needed to build; `scripts/install.sh` installs it with rustup when `cargo` is missing. Ask before letting it install a toolchain on a machine you do not own (`--no-rustup` refuses instead).
-4. For the default routing policy, install Hermes Agent and authenticate the upstream providers using `hermes auth add <provider>`. The subscription route needs at least one configured subscription credential; OpenRouter's Jev Decisions API needs an OpenRouter key. Do not assume that a checked-in route is a credential.
+4. Routewise runs on its own; no Hermes or OpenCode install is needed. Authenticate the upstream providers you want with their own CLIs (`codex login`, `claude auth login`, OpenCode Console) and/or give API keys (`OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`). Run `routewise doctor` to see what is usable. See `docs/standalone.md`. The subscription route needs at least one usable upstream; OpenRouter's Jev Decisions API needs an OpenRouter key (or a `decision_backends` chat model). Do not assume that a checked-in route is a credential.
 5. Get permission before editing a real Hermes/OpenCode configuration or replacing a running service. Test first with an isolated `HERMES_HOME` and `ROUTEWISE_VAR_DIR`.
 
 **Never print, commit, copy, or expose credentials, OAuth tokens, bearer tokens, `.env`, or machine-specific routing policy.** `routewise setup-token` creates `$HERMES_HOME/routewise-token` with mode 0600. Pass secrets through the existing secret store or environment; do not insert a token into a shell command, prompt, or documentation.
@@ -32,7 +32,7 @@ mkdir -p var
 cp data/routes.example.json var/routes.json
 ```
 
-Review this file before serving. Its defaults enable the `subscription_pool` routing mode, not just the simple three-route selector. Keep `premium_enabled: false` unless the user explicitly permits premium spending. Configure only providers actually present in `hermes auth list`.
+Review this file before serving. Its defaults enable the `subscription_pool` routing mode, not just the simple three-route selector. Keep `premium_enabled: false` unless the user explicitly permits premium spending. Configure only providers that `routewise doctor` reports as ready.
 
 ## 3. Upgrading an existing install (including 0.3 Python → Rust)
 

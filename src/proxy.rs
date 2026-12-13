@@ -1,4 +1,5 @@
-//! Loopback-only OpenAI Chat Completions provider for Hermes and OpenCode.
+//! Loopback-only OpenAI Chat Completions provider for any OpenAI-compatible client
+//! (Hermes, OpenCode, curl, SDKs).
 //!
 //! The visible model stays `auto`; Jev selects an upstream per user turn.
 
@@ -6,8 +7,8 @@ use crate::evolution::live;
 use crate::http::{Failure, Kind, Request};
 use crate::server::{App, Req, Sink};
 use crate::{
-    auth_health, catalog, claude_usage, claude_worker, clients, codex, go, info, ledger, live_events,
-    management, matrix, paths, pool, router, util, warn,
+    auth_health, catalog, claude_usage, claude_worker, clients, codex, credentials, go, info, ledger,
+    live_events, management, matrix, paths, pool, providers, router, util, warn,
 };
 use axum::http::HeaderMap;
 use regex::Regex;
@@ -20,7 +21,6 @@ use std::time::{Duration, Instant, SystemTime};
 const LOG: &str = "routewise.proxy";
 /// Statuses that mean "this credential is exhausted/broken right now".
 const QUOTA_STATUS_CODES: [u16; 4] = [401, 402, 403, 429];
-const OPENCODE_PROVIDERS: [&str; 2] = ["opencode-console", "opencode-go"];
 pub const CLAUDE_POOL_PROVIDER: &str = "anthropic";
 const HEARTBEAT_SECONDS: u64 = 15;
 const LIVE_POLL_MS: u64 = 400;
@@ -218,10 +218,7 @@ fn record_inference(
 // ------------------------------------------------------------------ request helpers
 
 pub fn openrouter_key() -> String {
-    if paths::credentials_store().exists() {
-        return management::stored_key(); // Empty store is an explicit runtime disconnect.
-    }
-    router::env_openrouter_key(&paths::hermes_env_file())
+    credentials::key(credentials::Api::OpenRouter)
 }
 
 pub fn user_text(message: &Value) -> String {
@@ -469,7 +466,8 @@ pub fn claude_pool_ok(cfg: &Value, decision: &Value, tools: bool) -> bool {
         return true;
     }
     if !claude_worker_ready(cfg) {
-        return false;
+        // No Claude Code worker: the Anthropic API key can still serve the Claude seat.
+        return credentials::has(credentials::Api::Anthropic);
     }
     if !tools || util::truthy(util::get(&claude_worker::config(cfg), "pool_with_tools")) {
         return true;
@@ -497,10 +495,12 @@ pub fn via_worker(entry: Value, cfg: &Value) -> Value {
 
 /// Ledger provider -> pool subscription it consumes.
 pub fn pool_provider(provider: &str) -> &str {
-    if provider == claude_worker::PROVIDER {
-        CLAUDE_POOL_PROVIDER
-    } else {
-        provider
+    match provider {
+        p if p == claude_worker::PROVIDER => CLAUDE_POOL_PROVIDER,
+        // API keys stand in for a missing CLI: their usage counts toward the same seat.
+        "anthropic-api" => CLAUDE_POOL_PROVIDER,
+        "openai-api" => "openai-codex",
+        other => other,
     }
 }
 
@@ -1038,21 +1038,11 @@ pub fn subscription_completion(
     sid: Option<&str>,
 ) -> Result<Value, Failure> {
     let body = util::merged(body, vec![("stream", json!(false))]);
-    match provider {
-        p if OPENCODE_PROVIDERS.contains(&p) => go::complete(&body, model),
-        "anthropic" => Err(Failure::new(
-            "ClaudeSubscriptionUnsupportedError",
-            Kind::Other,
-            "Claude subscription inference is unsupported in Routewise's standalone OpenAI-compatible proxy. \
-             Anthropic does not permit third-party subscription credential routing. Use the unmodified Claude Code \
-             binary with your own Anthropic sign-in (the Claude Code worker). No tokens are read or reused; no metered \
-             fallback is performed. See https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use .",
-        )),
-        "openai-codex" => {
-                        let sid = sid.unwrap_or("unknown");
-                        codex::complete(&body, model, sid)
-                    },
-        _ => Err(Failure::value(format!("Unsupported subscription provider: {}", provider))),
+    // The vendor CLI is preferred; an API key takes over when it is missing or signed out.
+    let provider = providers::effective(provider).unwrap_or(provider);
+    match providers::get(provider) {
+        Some(p) => p.complete(&body, model, sid.unwrap_or("unknown")),
+        None => Err(Failure::value(format!("Unsupported subscription provider: {}", provider))),
     }
 }
 
@@ -1211,6 +1201,12 @@ impl Exec<'_> {
             {
                 decision["provider"] = json!(claude_worker::PROVIDER);
             }
+            // Vendor CLI missing or signed out: an API key for the same vendor serves the seat.
+            let seat = s(&decision, "provider").to_string();
+            if let Some(api) = providers::effective(&seat) {
+                decision["provider"] = json!(api);
+                decision["model_reason"] = json!(format!("api_key_for_{}", seat));
+            }
             let provider = s(&decision, "provider").to_string();
             let model = s(&decision, "model").to_string();
             let started = Instant::now();
@@ -1226,7 +1222,7 @@ impl Exec<'_> {
                     with_heartbeat(self.body, self.sink, &self.turn.sid, || {
                         claude_worker::complete(self.body, &model, &self.turn.sid, cfg)
                     })?
-                } else if provider == "openai-codex" {
+                } else if matches!(provider.as_str(), "openai-codex" | "openai-api" | "anthropic-api") {
                     with_heartbeat(self.body, self.sink, &self.turn.sid, || {
                         subscription_completion(&provider, &model, self.body, Some(&self.turn.sid))
                     })?
@@ -1255,6 +1251,9 @@ impl Exec<'_> {
                 Err(e) => e,
             };
             tried.push(provider.clone());
+            // Candidates are named by seat, not by the API stand-in that served them.
+            tried.push(seat.clone());
+            tried.push(pool_provider(&provider).to_string());
             if pool_provider(&provider) == CLAUDE_POOL_PROVIDER {
                 tried.push(CLAUDE_POOL_PROVIDER.into());
                 tried.push(claude_worker::PROVIDER.into());
