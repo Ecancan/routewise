@@ -21,6 +21,7 @@ mod dashboard_users;
 mod device_login;
 mod evolution;
 mod go;
+mod handoff;
 mod http;
 mod install;
 mod ledger;

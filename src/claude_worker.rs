@@ -617,6 +617,7 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
             code = Some(429);
         }
         let code = code.unwrap_or(502);
+        crate::handoff::note_progress(sid, &progress_digest(&out.stdout));
         let detail = failure_summary(out.code, &data, &out.stderr, code, limits.as_ref());
         return Err(
             worker_error(format!("claude worker failed (status {})", code), code)
@@ -808,6 +809,31 @@ fn live_event_from_line(line: &str) -> Option<Value> {
     }
 }
 
+
+/// What the worker did before it stopped: assistant notes and tool calls, newest last.
+pub fn progress_digest(stdout: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        let Some(ev) = live_event_from_line(line) else { continue };
+        for p in ev["parts"].as_array().into_iter().flatten() {
+            match p["type"].as_str() {
+                Some("text") => lines.push(format!("- said: {}", clip(p["text_head"].as_str().unwrap_or(""), 600))),
+                Some("tool_call") => lines.push(format!(
+                    "- ran {}({})",
+                    p["name"].as_str().unwrap_or("?"),
+                    p["args_head"].as_str().unwrap_or("")
+                )),
+                _ => {}
+            }
+        }
+        for r in ev["tool_results"].as_array().into_iter().flatten() {
+            let tag = if r["is_error"] == true { "error" } else { "result" };
+            lines.push(format!("  {}: {}", tag, r["tool_result_head"].as_str().unwrap_or("")));
+        }
+    }
+    let keep = lines.len().saturating_sub(60);
+    clip(&lines[keep..].join("\n"), 8000)
+}
 
 /// (final result event, latest rate-limit info) from `stream-json` output.
 pub fn parse_stream(text: &str) -> (Value, Option<Value>) {

@@ -6,7 +6,7 @@ use crate::evolution::live;
 use crate::http::{Failure, Kind, Request};
 use crate::server::{App, Req, Sink};
 use crate::{
-    auth_health, catalog, claude_usage, claude_worker, clients, codex, go, info, ledger, live_events,
+    auth_health, catalog, claude_usage, claude_worker, clients, codex, go, handoff, info, ledger, live_events,
     management, matrix, paths, pool, router, util, warn,
 };
 use axum::http::HeaderMap;
@@ -1204,7 +1204,10 @@ impl Exec<'_> {
         };
         let candidates: Vec<Value> = raw.as_array().cloned().unwrap_or_else(|| vec![raw.clone()]);
         let mut tried: Vec<String> = Vec::new();
+        // After a failover the next model gets a compressed handoff instead of a cold start.
+        let mut handoff_body: Option<Value> = None;
         loop {
+            let body: &Value = handoff_body.as_ref().unwrap_or(self.body);
             if s(&decision, "provider") == CLAUDE_POOL_PROVIDER
                 && !anthropic_direct(cfg)
                 && claude_worker_ready(cfg)
@@ -1223,15 +1226,15 @@ impl Exec<'_> {
                     ));
                 }
                 let completion = if provider == claude_worker::PROVIDER {
-                    with_heartbeat(self.body, self.sink, &self.turn.sid, || {
-                        claude_worker::complete(self.body, &model, &self.turn.sid, cfg)
+                    with_heartbeat(body, self.sink, &self.turn.sid, || {
+                        claude_worker::complete(body, &model, &self.turn.sid, cfg)
                     })?
                 } else if provider == "openai-codex" {
-                    with_heartbeat(self.body, self.sink, &self.turn.sid, || {
-                        subscription_completion(&provider, &model, self.body, Some(&self.turn.sid))
+                    with_heartbeat(body, self.sink, &self.turn.sid, || {
+                        subscription_completion(&provider, &model, body, Some(&self.turn.sid))
                     })?
                 } else {
-                    subscription_completion(&provider, &model, self.body, Some(&self.turn.sid))?
+                    subscription_completion(&provider, &model, body, Some(&self.turn.sid))?
                 };
                 subscription_payload(completion)
             })();
@@ -1318,6 +1321,19 @@ impl Exec<'_> {
                         ("model_reason", json!(format!("failover_from_{}", provider))),
                     ],
                 );
+                let (np, nm) = (s(next, "provider").to_string(), s(next, "model").to_string());
+                let np = if np == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) { claude_worker::PROVIDER.to_string() } else { np };
+                let prepared = if util::truthy(util::get(body, "stream")) {
+                    with_heartbeat(body, self.sink, &self.turn.sid, || {
+                        handoff::prepare(cfg, body, &self.turn.sid, &provider, &np, &nm)
+                    })
+                } else {
+                    handoff::prepare(cfg, body, &self.turn.sid, &provider, &np, &nm)
+                };
+                if let Some(b) = prepared {
+                    info!(LOG, "handoff: compressed context for {} -> {}", provider, np);
+                    handoff_body = Some(b);
+                }
                 continue;
             }
             warn!(
@@ -1327,7 +1343,7 @@ impl Exec<'_> {
                 code
             );
             decision = if free_only {
-                free_fallback(self.body, &decision, cfg, self.key, &mut |_| {})?
+                free_fallback(body, &decision, cfg, self.key, &mut |_| {})?
             } else {
                 util::merged(
                     &decision,
@@ -1351,7 +1367,8 @@ impl Exec<'_> {
                     ],
                 )
             };
-            self.openrouter(decision)?;
+            let degraded = Exec { cfg: self.cfg, key: self.key, body, turn: self.turn, sink: self.sink };
+            degraded.openrouter(decision)?;
             return Ok(None);
         }
     }
