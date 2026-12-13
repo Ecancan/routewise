@@ -313,7 +313,7 @@ pub fn complete(body: &Value, model: &str, sid: &str) -> Result<Value, Failure> 
                 "mcp_servers": {}
             },
             "dynamicTools": tools_from_body(body),
-            "baseInstructions": system_messages_from_body(body),
+            "baseInstructions": base_instructions(body),
         }),
     )?;
     let thread_id = thread
@@ -482,6 +482,23 @@ pub fn content_text(content: &Value) -> String {
 
 fn role(m: &Value) -> &str {
     util::str_or(m, "role", "")
+}
+
+/// Codex's own sandbox is read-only with its shell disabled because it only acts as the model here.
+/// Without this note the model reads `sandbox_mode: read-only` from its environment context and
+/// wrongly refuses to use the client's tools, which run on the client with the client's permissions.
+const CLIENT_TOOLS_NOTE: &str = "Execution note: the read-only sandbox and disabled shell in your environment context apply only to Codex's own built-in tools, which are not used here. The tools provided in this request are executed by the client application on its own machine with the user's permissions; they are not limited by that sandbox. Use them for file edits, commands and SSH as the task requires, and judge their limits only from their actual results.";
+
+fn base_instructions(body: &Value) -> String {
+    let sys = system_messages_from_body(body);
+    if tools_from_body(body).as_array().map_or(true, |a| a.is_empty()) {
+        return sys;
+    }
+    if sys.is_empty() {
+        CLIENT_TOOLS_NOTE.to_string()
+    } else {
+        format!("{}\n\n{}", sys, CLIENT_TOOLS_NOTE)
+    }
 }
 
 fn system_messages_from_body(body: &Value) -> String {
@@ -708,6 +725,16 @@ pub fn fetch_rate_limits() -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn client_tools_note_only_with_tools() {
+        let plain = serde_json::json!({"messages":[{"role":"system","content":"S"}]});
+        assert_eq!(super::base_instructions(&plain), "S");
+        let tooled = serde_json::json!({"messages":[{"role":"system","content":"S"}],
+            "tools":[{"type":"function","function":{"name":"terminal","parameters":{"type":"object"}}}]});
+        let out = super::base_instructions(&tooled);
+        assert!(out.starts_with("S\n\n") && out.contains("executed by the client"), "{out}");
+    }
+
     use super::*;
 
     #[test]
