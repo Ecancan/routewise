@@ -6,7 +6,7 @@ use crate::evolution::live;
 use crate::http::{Failure, Kind, Request};
 use crate::server::{App, Req, Sink};
 use crate::{
-    auth_health, catalog, claude_usage, claude_worker, clients, codex, go, info, ledger,
+    auth_health, catalog, claude_usage, claude_worker, clients, codex, go, info, ledger, live_events,
     management, matrix, paths, pool, router, util, warn,
 };
 use axum::http::HeaderMap;
@@ -23,6 +23,7 @@ const QUOTA_STATUS_CODES: [u16; 4] = [401, 402, 403, 429];
 const OPENCODE_PROVIDERS: [&str; 2] = ["opencode-console", "opencode-go"];
 pub const CLAUDE_POOL_PROVIDER: &str = "anthropic";
 const HEARTBEAT_SECONDS: u64 = 15;
+const LIVE_POLL_MS: u64 = 400;
 const POOL_INSTRUCTIONS: &str = "Choose one model from this pre-ranked shortlist for this exact task. Balance (1) solving it reliably and (2) preserving flat-rate subscription quota: when quality is comparable prefer the cheaper model and the subscription with the lower recent share. The first option is the router's recommendation; choose another only for a clear task-specific reason. Do not invent benchmarks.";
 
 /// Per-request context (the Python handler's sid / turn id / client / eval ctx).
@@ -1117,29 +1118,67 @@ fn sse_line(v: &Value) -> Vec<u8> {
     format!("data: {}\n\n", v).into_bytes()
 }
 
-/// While a long worker turn runs, keep a streaming client alive with empty-delta chunks.
-fn with_heartbeat<T>(body: &Value, sink: &Sink, f: impl FnOnce() -> T) -> T {
+/// While a long worker turn runs, keep a streaming client alive and relay the CLI's own progress
+/// (thinking text, tool lifecycle) from the live journal as `reasoning_content` deltas.
+/// Nothing is executed or re-executed: this only forwards events the worker already emitted.
+fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T) -> T {
     if !util::truthy(util::get(body, "stream")) {
         return f();
     }
     sink.open_sse(200);
-    let chunk = json!({"id": format!("chatcmpl-rw-{}", util::uuid_hex()), "object": "chat.completion.chunk",
-                       "created": util::now_i(), "model": "auto",
-                       "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]});
-    let data = sse_line(&chunk);
+    let id = format!("chatcmpl-rw-{}", util::uuid_hex());
+    let created = util::now_i();
+    let chunk = |delta: Value| {
+        sse_line(&json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": "auto",
+                         "choices": [{"index": 0, "delta": delta, "finish_reason": null}]}))
+    };
+    let beat = chunk(json!({"role": "assistant", "content": ""}));
+    let relay = std::env::var("ROUTEWISE_LIVE_STREAM").map(|v| v != "0").unwrap_or(true);
+    let turn = format!("stream-{}", util::uuid_hex());
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
         let beat_sink = sink.clone();
+        let turn_r = turn.as_str();
         scope.spawn(move || {
-            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                stop_rx.recv_timeout(Duration::from_secs(HEARTBEAT_SECONDS))
-            {
-                if beat_sink.write(data.clone()).is_err() {
-                    return;
+            let mut seen = 0u64;
+            let mut last_write = Instant::now();
+            let mut drain = |seen: &mut u64, last_write: &mut Instant| -> bool {
+                if !relay {
+                    return true;
+                }
+                let events = live_events::since(sid, turn_r, *seen);
+                if let Some(max) = events.iter().filter_map(|e| e["seq"].as_u64()).max() {
+                    *seen = max;
+                }
+                for text in events.iter().filter_map(live_events::render) {
+                    if beat_sink.write(chunk(json!({"reasoning_content": text}))).is_err() {
+                        return false;
+                    }
+                    *last_write = Instant::now();
+                }
+                true
+            };
+            loop {
+                match stop_rx.recv_timeout(Duration::from_millis(LIVE_POLL_MS)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if !drain(&mut seen, &mut last_write) {
+                            return;
+                        }
+                        if last_write.elapsed() >= Duration::from_secs(HEARTBEAT_SECONDS) {
+                            if beat_sink.write(beat.clone()).is_err() {
+                                return;
+                            }
+                            last_write = Instant::now();
+                        }
+                    }
+                    _ => {
+                        drain(&mut seen, &mut last_write);
+                        return;
+                    }
                 }
             }
         });
-        let out = f();
+        let out = live_events::with_turn(Some(turn.clone()), f);
         drop(stop_tx);
         out
     })
@@ -1184,8 +1223,12 @@ impl Exec<'_> {
                     ));
                 }
                 let completion = if provider == claude_worker::PROVIDER {
-                    with_heartbeat(self.body, self.sink, || {
+                    with_heartbeat(self.body, self.sink, &self.turn.sid, || {
                         claude_worker::complete(self.body, &model, &self.turn.sid, cfg)
+                    })?
+                } else if provider == "openai-codex" {
+                    with_heartbeat(self.body, self.sink, &self.turn.sid, || {
+                        subscription_completion(&provider, &model, self.body, Some(&self.turn.sid))
                     })?
                 } else {
                     subscription_completion(&provider, &model, self.body, Some(&self.turn.sid))?
@@ -1743,6 +1786,39 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn heartbeat_relays_journal_as_reasoning_content() {
+        let sid = format!("relay-{}", util::uuid_hex());
+        let (sink, mut rx) = crate::server::Sink::new();
+        let body = json!({"stream": true});
+        let out = with_heartbeat(&body, &sink, &sid, || {
+            live_events::claude(&sid, "stream", json!({"parts": [
+                {"type": "thinking", "text_head": "checking the repo"},
+                {"type": "tool_call", "name": "Bash", "args_head": "ls"}]}));
+            // A concurrent turn on the same session must not leak into this stream.
+            let other = sid.clone();
+            std::thread::spawn(move || live_events::with_turn(Some("other-turn".into()), || {
+                live_events::claude(&other, "stream", json!({"parts": [{"type": "thinking", "text_head": "foreign"}]}))
+            })).join().unwrap();
+            std::thread::sleep(Duration::from_millis(900));
+            live_events::claude(&sid, "stream", json!({"parts": [{"type": "thinking", "text_head": "late event"}]}));
+            7
+        });
+        assert_eq!(out, 7);
+        let mut text = String::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let crate::server::Msg::Data(d) = msg {
+                let line = String::from_utf8(d).unwrap();
+                let v: Value = serde_json::from_str(line.trim_start_matches("data: ").trim()).unwrap();
+                text.push_str(v["choices"][0]["delta"]["reasoning_content"].as_str().unwrap_or(""));
+            }
+        }
+        let _ = std::fs::remove_file(live_events::file_for(&sid));
+        assert!(text.contains("checking the repo") && text.contains("▸ Bash ls"), "got {text:?}");
+        assert!(text.contains("late event"), "final drain missing: {text:?}");
+        assert!(!text.contains("foreign"), "other turn leaked: {text:?}");
+    }
+
     use super::*;
 
     #[test]

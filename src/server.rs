@@ -148,7 +148,7 @@ mod stream_tests {
 }
 
 impl Sink {
-    fn new() -> (Sink, Receiver<Msg>) {
+    pub(crate) fn new() -> (Sink, Receiver<Msg>) {
         // Bound queued chunks so slow SSE clients backpressure the producer.
         let (tx, rx) = channel(16);
         (
