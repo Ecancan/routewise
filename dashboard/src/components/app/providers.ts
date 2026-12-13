@@ -12,11 +12,22 @@ export const PROVIDER_LABELS: Record<string, string> = {
   openrouter: 'OpenRouter',
 }
 
+/** Display name for any provider id; custom APIs show their configured name when known. */
+export function providerLabel(provider: string, customLabels?: Record<string, string>): string {
+  if (PROVIDER_LABELS[provider]) return PROVIDER_LABELS[provider]
+  if (customLabels?.[provider]) return customLabels[provider]
+  return provider.startsWith('custom-') ? provider.slice('custom-'.length) : provider
+}
+
+export const isCustomProvider = (provider: string) => provider.startsWith('custom-')
+
 export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$/
 
 /** Mirrors management.validate(): Claude ids only via anthropic/claude-code, GPT ids only via openai-codex. */
 export function modelProblem(provider: string, model: string): string | null {
   if (!MODEL_RE.test(model)) return 'Letters, numbers and . _ : / + - only'
+  // Custom gateways may serve any vendor's models.
+  if (isCustomProvider(provider)) return null
   const low = model.toLowerCase()
   const bare = low.split('/').pop() ?? low
   if (low.includes('claude') && provider !== 'anthropic' && provider !== 'claude-code') return 'Claude models need the anthropic provider'

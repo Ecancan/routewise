@@ -6,7 +6,7 @@
 //! (the `--no-probe` behaviour the service refresh already used).
 
 use crate::http::Failure;
-use crate::{catalog, codex, paths, util, warn};
+use crate::{catalog, codex, custom, paths, util, warn};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -303,6 +303,12 @@ pub fn build(key: &str) -> Result<Value, Failure> {
     let mut pricing: HashMap<String, f64> = HashMap::new();
     let mut free_ids: BTreeSet<String> = BTreeSet::new();
     let models = catalog::fetch("https://openrouter.ai/api/v1/models", key)?;
+    let openrouter_ids: Vec<String> = util::get(&models, "data")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| util::get_str(m, "id").map(str::to_string))
+        .collect();
     for model in util::get(&models, "data").as_array().into_iter().flatten() {
         let (p, c) = catalog::price(model);
         if p.is_finite() && p >= 0.0 && c >= 0.0 {
@@ -347,6 +353,18 @@ pub fn build(key: &str) -> Result<Value, Failure> {
             }
         }
     }
+    // Dashboard-defined custom APIs: their models, benchmark slugs and explicit prices.
+    let routes_cfg = util::read_json(&paths::routes_file()).unwrap_or(Value::Null);
+    let mut custom_price: HashMap<(String, String), f64> = HashMap::new();
+    for (provider, model, slugs, price) in custom::matrix_models(&routes_cfg, &openrouter_ids) {
+        if let Some(p) = price {
+            custom_price.insert((provider.clone(), model.clone()), p);
+        }
+        match subs.iter().position(|(p, _)| *p == provider) {
+            Some(i) => subs[i].1.push((model, slugs)),
+            None => subs.push((provider, vec![(model, slugs)])),
+        }
+    }
     let mut rows: Vec<Value> = Vec::new();
     for (provider, models) in &subs {
         for (model, slugs) in models {
@@ -379,9 +397,10 @@ pub fn build(key: &str) -> Result<Value, Failure> {
                     imputed.push(w);
                 }
             }
-            let price = slugs
-                .iter()
-                .find_map(|s| pricing.get(&catalog::strip_date(s)).copied());
+            let price = custom_price
+                .get(&(provider.clone(), model.clone()))
+                .copied()
+                .or_else(|| slugs.iter().find_map(|s| pricing.get(&catalog::strip_date(s)).copied()));
             let prev = previous.get(&(provider.clone(), model.clone()));
             let ok = prev
                 .and_then(|p| p.get("available"))
@@ -413,10 +432,17 @@ pub fn build(key: &str) -> Result<Value, Failure> {
     for r in rows.iter_mut() {
         let is_free =
             r["provider"] == "openrouter" && free_ids.contains(r["model"].as_str().unwrap_or(""));
+        // A custom model priced at 0 (e.g. a local server) burns no quota.
+        let zero_cost = !is_free
+            && custom::is_custom_id(r["provider"].as_str().unwrap_or(""))
+            && util::num(&r["blended_usd_per_m"]) == Some(0.0);
         let blended = util::num(&r["blended_usd_per_m"]).filter(|p| *p != 0.0);
         let m = r.as_object_mut().expect("row object");
         m.insert("free".into(), json!(is_free));
-        if is_free {
+        if zero_cost {
+            m.insert("quota_cost".into(), json!(0.0));
+            m.insert("cost_imputed".into(), json!(false));
+        } else if is_free {
             m.insert("quota_cost".into(), json!(0.0));
             m.insert("cost_imputed".into(), json!(false));
         } else {
@@ -482,6 +508,7 @@ pub fn render_md(matrix: &Value) -> String {
         "anthropic" => "Claude",
         "opencode-console" | "opencode-go" => "OpenCode",
         "openrouter" => "OpenRouter",
+        _ if custom::is_custom_id(p) => "Custom",
         _ => "?",
     };
     let mut rows: Vec<&Value> = matrix["models"].as_array().into_iter().flatten().collect();

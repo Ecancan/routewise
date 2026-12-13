@@ -8,7 +8,8 @@ import { Field } from '@/components/app/Field'
 import { NumberInput } from '@/components/app/NumberInput'
 import { PageHeader } from '@/components/app/PageHeader'
 import { Panel } from '@/components/app/Panel'
-import { PROVIDER_LABELS } from '@/components/app/providers'
+import { providerLabel } from '@/components/app/providers'
+import { useConfig } from '@/state/config-context'
 import { SaveBar } from '@/components/app/SaveBar'
 import { useConfigEditor } from '@/state/config-context'
 
@@ -48,6 +49,7 @@ const TUNING: { key: keyof typeof DEFAULTS; label: string; hint: string; integer
 export function PoolPage() {
   const editor = useConfigEditor(KEYS)
   const draft = editor.draft
+  const customProviders = useConfig().config?.custom_providers
   if (!draft) {
     return (
       <>
@@ -62,6 +64,13 @@ export function PoolPage() {
   const setPool = (patch: Partial<PoolSettings>) => editor.update((prev) => ({ ...prev, pool: { ...prev.pool, ...patch } }))
   const subs = pool.subscriptions ?? []
   const shares = pool.target_share ?? {}
+  // Custom APIs are added on their own page; here they can be re-weighted like any plan.
+  const customLabels = Object.fromEntries((customProviders ?? []).map((c) => [c.id, c.label]))
+  const poolOptions: RoutedProvider[] = [
+    ...POOL_PROVIDERS,
+    ...(customProviders ?? []).map((c) => c.id as RoutedProvider),
+    ...subs.map((s) => s.provider).filter((p) => p.startsWith('custom-') && !(customProviders ?? []).some((c) => c.id === p)),
+  ]
   const shareSum = Object.values(shares).reduce((sum, v) => sum + v, 0)
   const maxAge = draft.matrix_refresh?.max_age_seconds ?? 86400
 
@@ -114,9 +123,9 @@ export function PoolPage() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {POOL_PROVIDERS.map((p) => (
+                    {poolOptions.map((p) => (
                       <SelectItem key={p} value={p}>
-                        {PROVIDER_LABELS[p]}
+                        {providerLabel(p, customLabels)}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -146,9 +155,9 @@ export function PoolPage() {
                 variant="ghost"
                 size="sm"
                 className="text-subtle"
-                disabled={subs.length >= POOL_PROVIDERS.length}
+                disabled={subs.length >= poolOptions.length}
                 onClick={() => {
-                  const free = POOL_PROVIDERS.find((p) => !subs.some((s) => s.provider === p)) ?? 'openai-codex'
+                  const free = poolOptions.find((p) => !subs.some((s) => s.provider === p)) ?? 'openai-codex'
                   setSubs([...subs, { provider: free, credential: free }])
                 }}
               >

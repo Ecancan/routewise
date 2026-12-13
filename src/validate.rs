@@ -72,7 +72,16 @@ fn is_gpt(model: &str) -> bool {
         || low.contains("chatgpt")
 }
 
+/// A built-in routed provider, or a custom provider defined in this configuration.
+fn routed(cfg: &Value, provider: &str) -> bool {
+    ROUTED_PROVIDERS.contains(&provider) || crate::custom::known(cfg, provider)
+}
+
 fn check_family(provider: &str, model: &str) -> R {
+    // Custom gateways may legitimately serve any vendor's models.
+    if crate::custom::is_custom_id(provider) {
+        return Ok(());
+    }
     if !matches!(provider, "anthropic" | "claude-code" | "anthropic-api") && is_claude(model) {
         return err(format!("Claude models must use anthropic: {}", model));
     }
@@ -134,6 +143,9 @@ pub fn validate(cfg: &Value) -> R {
     if !model_ok(util::get(cfg, "decision_model")) {
         return err("invalid decision model");
     }
+    if let Some(list) = cfg.get("custom_providers") {
+        crate::custom::validate(list)?;
+    }
     for (name, route) in routes {
         let candidates: Vec<&Value> = match route {
             Value::Array(a) => a.iter().collect(),
@@ -144,7 +156,7 @@ pub fn validate(cfg: &Value) -> R {
         }
         for c in candidates {
             let provider = util::get_str(c, "provider").unwrap_or("");
-            if !c.is_object() || !ROUTED_PROVIDERS.contains(&provider) {
+            if !c.is_object() || !routed(cfg, provider) {
                 return err(format!("unsupported provider in route {}", name));
             }
             if !model_ok(util::get(c, "model")) {
@@ -255,7 +267,7 @@ pub fn validate(cfg: &Value) -> R {
         }
     }
     if let Some(pool) = cfg.get("pool") {
-        validate_pool(pool)?;
+        validate_pool(pool, cfg)?;
     }
     if let Some(worker) = cfg.get("claude_worker") {
         validate_claude_worker(worker)?;
@@ -303,7 +315,7 @@ const POOL_INTS: [(&str, f64, f64); 3] = [
     ("recency_window", 0.0, 200.0),
 ];
 
-fn validate_pool(pool: &Value) -> R {
+fn validate_pool(pool: &Value, cfg: &Value) -> R {
     if !pool.is_object() {
         return err("pool must be an object");
     }
@@ -327,12 +339,11 @@ fn validate_pool(pool: &Value) -> R {
         .get("subscriptions")
         .cloned()
         .unwrap_or(Value::Array(vec![]));
-    let Some(subs) = subs.as_array().filter(|s| s.len() <= 10) else {
+    let Some(subs) = subs.as_array().filter(|s| s.len() <= 20) else {
         return err("pool.subscriptions must be a list");
     };
     for s in subs {
-        if !s.is_object() || !ROUTED_PROVIDERS.contains(&util::get_str(s, "provider").unwrap_or(""))
-        {
+        if !s.is_object() || !routed(cfg, util::get_str(s, "provider").unwrap_or("")) {
             return err("unsupported provider in pool.subscriptions");
         }
         if let Some(c) = s.get("credential") {
@@ -354,7 +365,7 @@ fn validate_pool(pool: &Value) -> R {
     };
     let mut total = 0.0;
     for (provider, value) in share {
-        if !ROUTED_PROVIDERS.contains(&provider.as_str()) {
+        if !routed(cfg, provider) {
             return err("unsupported provider in pool.target_share");
         }
         number(value, "target share", 0.0, Some(1.0), false)?;

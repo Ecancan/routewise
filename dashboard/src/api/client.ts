@@ -3,6 +3,10 @@ import type {
   ActivityResponse,
   ConfigPatch,
   ConfigUpdateResponse,
+  CustomProvidersResponse,
+  CustomSaveInput,
+  CustomSaveResponse,
+  DiscoverResponse,
   DashboardUser,
   DeviceLogin,
   EvolutionResponse,
@@ -132,6 +136,20 @@ export const api = {
   },
   verifyOpenRouterKey(): Promise<{ verified: boolean }> {
     return call('/api/integrations/openrouter/verify', {})
+  },
+  customProviders(): Promise<CustomProvidersResponse> {
+    return call('/api/custom-providers')
+  },
+  /** Lists the endpoint's models. Without `apiKey`, an existing provider's saved key is used. */
+  discoverCustomModels(baseUrl: string, apiKey?: string, id?: string): Promise<DiscoverResponse> {
+    return call('/api/custom-providers', { action: 'discover', base_url: baseUrl, api_key: apiKey || undefined, id })
+  },
+  /** `apiKey`: undefined keeps the saved key, '' removes it, a value replaces it. */
+  saveCustomProvider(provider: CustomSaveInput, apiKey: string | undefined, targetShare?: number): Promise<CustomSaveResponse> {
+    return call('/api/custom-providers', { action: 'save', provider, api_key: apiKey, target_share: targetShare })
+  },
+  deleteCustomProvider(id: string): Promise<CustomSaveResponse> {
+    return call('/api/custom-providers', { action: 'delete', id })
   },
 }
 

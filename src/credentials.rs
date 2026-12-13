@@ -201,6 +201,36 @@ pub fn remove(api: Api) -> std::io::Result<()> {
     save(api, "")
 }
 
+/// API key of a dashboard-defined custom provider (`custom.<id>` in the store); empty when
+/// none is saved (keyless local servers are allowed).
+pub fn custom_key(id: &str) -> String {
+    read_store()
+        .and_then(|s| s.get("custom")?.get(id)?.as_str().map(clean))
+        .unwrap_or_default()
+}
+
+/// Save (`Some`) or forget (`None`) a custom provider's key, keeping everything else.
+pub fn save_custom(id: &str, key: Option<&str>) -> std::io::Result<()> {
+    let mut store = read_store().unwrap_or_else(|| json!({}));
+    if let Some(obj) = store.as_object_mut() {
+        let custom = obj.entry("custom").or_insert_with(|| json!({}));
+        if !custom.is_object() {
+            *custom = json!({});
+        }
+        if let Some(c) = custom.as_object_mut() {
+            match key.map(clean).filter(|k| !k.is_empty()) {
+                Some(k) => {
+                    c.insert(id.to_string(), json!(k));
+                }
+                None => {
+                    c.remove(id);
+                }
+            }
+        }
+    }
+    util::atomic_json(&crate::paths::credentials_store(), &store)
+}
+
 /// Endpoint override for gateways and tests; the default is the vendor's API.
 pub fn base_url(api: Api) -> String {
     let (var, default) = match api {

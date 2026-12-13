@@ -18,6 +18,7 @@ mod claude_usage;
 mod claude_worker;
 mod clients;
 mod credentials;
+mod custom;
 mod codex;
 mod dashboard_users;
 mod device_login;

@@ -235,6 +235,10 @@ pub fn window_pressure(windows: Option<&Value>, now: f64) -> (f64, f64) {
 }
 
 fn pool_family_ok(provider: &str, model: &str) -> bool {
+    // A custom gateway serves whatever its operator configured, any vendor included.
+    if crate::custom::is_custom_id(provider) {
+        return true;
+    }
     let low = model.to_lowercase();
     let bare = low.split_once('/').map(|(_, b)| b).unwrap_or(&low);
     if low.contains("claude") && provider != "anthropic" {

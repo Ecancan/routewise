@@ -7,7 +7,7 @@ use crate::evolution::live;
 use crate::http::{Failure, Kind, Request};
 use crate::server::{App, Req, Sink};
 use crate::{
-    auth_health, catalog, claude_usage, claude_worker, clients, codex, credentials, go, handoff, info,
+    auth_health, catalog, claude_usage, claude_worker, clients, codex, credentials, custom, go, handoff, info,
     ledger, live_events, management, matrix, paths, pool, providers, router, util, warn,
 };
 use axum::http::HeaderMap;
@@ -1250,6 +1250,10 @@ impl Exec<'_> {
                 } else if matches!(provider.as_str(), "openai-codex" | "openai-api" | "anthropic-api") {
                     with_heartbeat(body, self.sink, &self.turn.sid, || {
                         subscription_completion(&provider, &model, body, Some(&self.turn.sid))
+                    })?
+                } else if custom::is_custom_id(&provider) {
+                    with_heartbeat(body, self.sink, &self.turn.sid, || {
+                        custom::complete(cfg, &provider, &model, body)
                     })?
                 } else {
                     subscription_completion(&provider, &model, body, Some(&self.turn.sid))?

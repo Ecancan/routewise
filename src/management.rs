@@ -5,8 +5,8 @@ use crate::http::{Failure, Request};
 use crate::server::{App, Req, Sink};
 use crate::credentials::{self, Api};
 use crate::{
-    apikey, catalog, dashboard_users as users, device_login, go, live_events, matrix, paths, proc,
-    providers, util, validate,
+    apikey, catalog, custom, dashboard_users as users, device_login, go, live_events, matrix, paths,
+    proc, providers, util, validate,
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 pub const SESSION_SECONDS: i64 = 12 * 3600;
 pub const PUBLIC_READS: [&str; 2] = ["/api/stats", "/api/activity"];
 pub const UNAUTHENTICATED_POSTS: [&str; 2] = ["/api/session", "/api/logout"];
-const EDITABLE: [&str; 16] = [
+const EDITABLE: [&str; 17] = [
     "routes",
     "model_selection",
     "decision_model",
@@ -32,6 +32,7 @@ const EDITABLE: [&str; 16] = [
     "anthropic_direct",
     "matrix_refresh",
     "evolution",
+    "custom_providers",
 ];
 
 /// Parse a Host header like `urlsplit('scheme://' + host)`: (lowercased hostname, port).
@@ -289,6 +290,12 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
             "/api/users" => sink.send_json(200, &json!({"users": users::list_users()})),
             "/api/system" => sink.send_json(200, &system_info(app)),
             "/api/integrations/status" => sink.send_json(200, &status(app)),
+            "/api/custom-providers" => sink.send_json(
+                200,
+                &json!({"providers": custom::public_view(&app.cfg()),
+                        "max_providers": custom::MAX_PROVIDERS, "max_models": custom::MAX_MODELS,
+                        "default_share": custom::DEFAULT_SHARE}),
+            ),
             "/api/evolution" => sink.send_json(200, &evolution_report(req)?),
             "/api/evolution/live" => {
                 let hours = req
@@ -610,6 +617,7 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             clear_cache(app);
             sink.send_json(200, &json!({"status": "saved", "verified": true}));
         }
+        "/api/custom-providers" => custom_providers_post(app, body, sink)?,
         "/api/integrations/openrouter/verify" => {
             verify_key(app, &app.key())?;
             sink.send_json(200, &json!({"verified": true}));
@@ -685,6 +693,186 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
         },
     }
     Ok(true)
+}
+
+/// Upstream/transport failures of a custom endpoint carry no secrets; show them as 400s.
+fn visible(f: Failure) -> Failure {
+    if f.is_value() {
+        f
+    } else {
+        Failure::value(f.message)
+    }
+}
+
+/// Only the model fields the configuration accepts (the dashboard may send extras).
+fn clean_models(input: &Value) -> Vec<Value> {
+    util::get(input, "models")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = util::get_str(m, "id")?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let mut out = Map::new();
+            out.insert("id".into(), json!(id));
+            let slugs: Vec<Value> = util::get(m, "benchmark_slugs")
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| json!(s)))
+                .collect();
+            if !slugs.is_empty() {
+                out.insert("benchmark_slugs".into(), Value::Array(slugs));
+            }
+            for field in ["input_usd_per_m", "output_usd_per_m"] {
+                if let Some(v) = m.get(field).filter(|v| v.is_number()) {
+                    out.insert(field.into(), v.clone());
+                }
+            }
+            Some(Value::Object(out))
+        })
+        .collect()
+}
+
+fn write_config(app: &App, cfg: &Value) -> Result<(), Failure> {
+    validate::validate(cfg).map_err(Failure::value)?;
+    util::atomic_json(&app.config_path, cfg).map_err(io_failure)?;
+    if let Ok(mut c) = app.cfg.write() {
+        *c = cfg.clone();
+    }
+    clear_cache(app);
+    Ok(())
+}
+
+/// `POST /api/custom-providers`: `discover` (list an endpoint's models), `save`, `delete`.
+/// Saving or deleting rebuilds the capability matrix in the background.
+fn custom_providers_post(app: &App, body: &Value, sink: &Sink) -> Result<(), Failure> {
+    let typed_key = || {
+        util::get_str(body, "api_key")
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+    };
+    match util::get_str(body, "action") {
+        Some("discover") => {
+            let key = match (typed_key(), util::get_str(body, "id")) {
+                (Some(k), _) => k,
+                (None, Some(id)) if custom::is_custom_id(id) => credentials::custom_key(id),
+                _ => String::new(),
+            };
+            let models = custom::list_models(util::str_or(body, "base_url", ""), &key).map_err(visible)?;
+            let openrouter_ids: Vec<String> = catalog::cached("https://openrouter.ai/api/v1/models", &app.key())
+                .map(|p| {
+                    util::get(&p, "data")
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| util::get_str(m, "id").map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let rows: Vec<Value> = models
+                .iter()
+                .map(|m| json!({"id": m, "suggested_slugs": custom::suggest_slugs(m, &openrouter_ids)}))
+                .collect();
+            sink.send_json(200, &json!({"models": rows, "benchmarks_available": !openrouter_ids.is_empty()}));
+        }
+        Some("save") => {
+            let input = util::get(body, "provider");
+            if !input.is_object() {
+                return Err(Failure::value("provider must be an object"));
+            }
+            let label = util::str_or(input, "label", "").trim().to_string();
+            let cfg = app.cfg();
+            let id = match util::get_str(input, "id").filter(|s| !s.is_empty()) {
+                Some(id) if custom::known(&cfg, id) => id.to_string(),
+                Some(_) => return Err(Failure::value("unknown custom provider")),
+                None => {
+                    let id = custom::slugify(&label)
+                        .ok_or_else(|| Failure::value("Name needs at least one letter or digit"))?;
+                    if custom::find(&cfg, &id).is_some() {
+                        return Err(Failure::value(format!("{} already exists; pick another name", id)));
+                    }
+                    if custom::entries(&cfg).len() >= custom::MAX_PROVIDERS {
+                        return Err(Failure::value(format!("At most {} custom APIs", custom::MAX_PROVIDERS)));
+                    }
+                    id
+                }
+            };
+            let base_url = custom::clean_base_url(util::str_or(input, "base_url", "")).ok_or_else(|| {
+                Failure::value("Base URL must be an http(s) URL such as https://api.example.com/v1")
+            })?;
+            let enabled = input.get("enabled").map(util::truthy).unwrap_or(true);
+            let billing = match util::get_str(input, "billing") {
+                Some("subscription") => "subscription",
+                _ => "per_token",
+            };
+            // api_key: absent keeps the stored key, "" forgets it, a value replaces it.
+            let key_change: Option<Option<String>> = match body.get("api_key") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(_)) => Some(typed_key()),
+                Some(_) => return Err(Failure::value("api_key must be a string")),
+            };
+            let share = match body.get("target_share") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_f64()
+                        .filter(|s| (0.0..=0.9).contains(s))
+                        .ok_or_else(|| Failure::value("Pool share must be between 0% and 90%"))?,
+                ),
+            };
+            let entry = json!({"id": id, "label": label, "base_url": base_url, "billing": billing,
+                               "enabled": enabled, "models": clean_models(input)});
+            custom::validate(&json!([entry])).map_err(Failure::value)?;
+            // Prove the URL and key before anything is stored (outside the config lock).
+            if enabled {
+                let key = match &key_change {
+                    Some(k) => k.clone().unwrap_or_default(),
+                    None => credentials::custom_key(&id),
+                };
+                custom::list_models(&base_url, &key).map_err(visible)?;
+            }
+            let next = {
+                let _g = app.lock.lock();
+                let next = custom::upsert(&app.cfg(), entry, share);
+                write_config(app, &next)?;
+                if let Some(k) = &key_change {
+                    credentials::save_custom(&id, k.as_deref()).map_err(io_failure)?;
+                }
+                next
+            };
+            let started = matrix::force_refresh(&app.key());
+            sink.send_json(
+                200,
+                &json!({"status": "saved", "id": id, "providers": custom::public_view(&next),
+                        "matrix_refresh_started": started}),
+            );
+        }
+        Some("delete") => {
+            let id = util::str_or(body, "id", "").to_string();
+            let next = {
+                let _g = app.lock.lock();
+                let cfg = app.cfg();
+                if !custom::known(&cfg, &id) {
+                    return Err(Failure::value("unknown custom provider"));
+                }
+                let next = custom::remove(&cfg, &id).map_err(Failure::value)?;
+                write_config(app, &next)?;
+                credentials::save_custom(&id, None).map_err(io_failure)?;
+                next
+            };
+            let started = matrix::force_refresh(&app.key());
+            sink.send_json(
+                200,
+                &json!({"status": "deleted", "id": id, "providers": custom::public_view(&next),
+                        "matrix_refresh_started": started}),
+            );
+        }
+        _ => return Err(Failure::value("action must be discover, save or delete")),
+    }
+    Ok(())
 }
 
 fn key_api(path: &str) -> Option<Api> {

@@ -128,6 +128,7 @@ export type RoutedProvider =
   | 'anthropic'
   | 'opencode-console'
   | 'opencode-go'
+  | `custom-${string}`
 
 export interface RouteCandidate {
   provider: RoutedProvider
@@ -210,6 +211,67 @@ export interface RouterConfig {
   // Claude rows use the direct Anthropic transport instead of Claude Code (off by default).
   anthropic_direct?: boolean
   matrix_refresh?: { max_age_seconds?: number }
+  custom_providers?: CustomProviderConfig[]
+}
+
+// ---- Custom APIs (user-defined OpenAI-compatible providers)
+
+export type CustomBilling = 'per_token' | 'subscription'
+
+export interface CustomModel {
+  id: string
+  /** OpenRouter model slugs whose benchmark scores this model inherits. */
+  benchmark_slugs?: string[]
+  input_usd_per_m?: number
+  output_usd_per_m?: number
+}
+
+export interface CustomProviderConfig {
+  id: string
+  label: string
+  base_url: string
+  billing: CustomBilling
+  enabled: boolean
+  models: CustomModel[]
+}
+
+export interface CustomProvider extends CustomProviderConfig {
+  key_configured: boolean
+  in_pool: boolean
+  target_share: number
+}
+
+export interface CustomProvidersResponse {
+  providers: CustomProvider[]
+  max_providers: number
+  max_models: number
+  default_share: number
+}
+
+export interface DiscoveredModel {
+  id: string
+  suggested_slugs: string[]
+}
+
+export interface DiscoverResponse {
+  models: DiscoveredModel[]
+  benchmarks_available: boolean
+}
+
+export interface CustomSaveInput {
+  id?: string
+  label: string
+  base_url: string
+  billing: CustomBilling
+  enabled: boolean
+  models: CustomModel[]
+}
+
+export interface CustomSaveResponse {
+  status: 'saved' | 'deleted'
+  id: string
+  providers: CustomProvider[]
+  matrix_refresh_started: boolean
 }
 
 export type ConfigPatch = Partial<Omit<RouterConfig, never>>

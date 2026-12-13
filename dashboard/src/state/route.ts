@@ -10,6 +10,7 @@ export const PAGES = [
   'matrix',
   'worker',
   'integrations',
+  'custom',
   'access',
   'system',
   'account',
