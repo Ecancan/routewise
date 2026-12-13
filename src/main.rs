@@ -24,6 +24,7 @@ mod device_login;
 mod doctor;
 mod evolution;
 mod go;
+mod handoff;
 mod http;
 mod install;
 mod ledger;

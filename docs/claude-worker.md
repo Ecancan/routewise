@@ -66,3 +66,16 @@ finished answer immediately, without re-running Claude. Errors are not cached.
 The proxy cannot push into a harness session by itself (requests carry no harness
 session id and `hermes send` only targets messaging platforms), so retry-delivery
 is the mechanism.
+
+## Context handoff on failover
+
+When a provider hits its limit and the chain moves to the next model, the harness only
+holds final assistant messages, so the new model used to start nearly cold. `src/handoff.rs`
+now compresses the earlier conversation into one system "handoff briefing" and keeps the
+current task (from the last user message on) verbatim, with old tool results clipped.
+The interrupted Claude worker's partial progress (tool calls, notes) is included.
+Codex/OpenCode targets get an LLM-written summary (extractive excerpt if that call fails);
+a Claude worker target gets the excerpt, since it keeps its own session.
+Triggers when earlier context exceeds `handoff.min_chars` (default 30000) or a worker was
+interrupted. Config (`var/routes.json`, all optional): `"handoff": {"enabled": true,
+"min_chars": 30000, "transcript_chars": 120000, "tail_tool_chars": 4000}`.
