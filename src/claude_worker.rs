@@ -739,13 +739,13 @@ fn live_event_from_line(line: &str) -> Option<Value> {
                         "text" => {
                             let t = util::str_or(block, "text", "");
                             if !t.trim().is_empty() {
-                                parts.push(json!({"type": "text", "text_head": util::take_chars(t, 200)}));
+                                parts.push(json!({"type": "text", "text_head": util::take_chars(t, 1500)}));
                             }
                         }
                         "thinking" => {
                             let t = util::str_or(block, "thinking", "");
                             if !t.trim().is_empty() {
-                                parts.push(json!({"type": "thinking", "text_head": util::take_chars(t, 200)}));
+                                parts.push(json!({"type": "thinking", "text_head": util::take_chars(t, 1500)}));
                             }
                         }
                         "tool_use" => {

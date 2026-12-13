@@ -104,6 +104,74 @@ pub fn read(sid: &str, after: usize) -> Value {
     json!({"session": sid, "events": events, "done": done})
 }
 
+
+/// Events recorded at or after `start_ts`, skipping the first `seen` of them.
+/// Timestamp-based so the 200-line trim (which only drops the oldest lines) cannot shift the cursor.
+pub fn since(sid: &str, start_ts: f64, seen: usize) -> Vec<Value> {
+    let Ok(text) = fs::read_to_string(file_for(sid)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| util::num(util::get(e, "ts")).unwrap_or(0.0) >= start_ts)
+        .skip(seen)
+        .collect()
+}
+
+/// Human-readable progress text for one journal event, shown as the client's reasoning stream.
+/// Only what the CLI itself emitted; `None` for noise (system/rate-limit labels, final answer text).
+pub fn render(ev: &Value) -> Option<String> {
+    let detail = util::get(ev, "detail");
+    match util::get_str(ev, "source").unwrap_or("") {
+        "claude-code" => {
+            let mut out = String::new();
+            for part in util::get(detail, "parts").as_array().into_iter().flatten() {
+                match util::get_str(part, "type").unwrap_or("") {
+                    "thinking" => out.push_str(&format!("{}\n", util::str_or(part, "text_head", ""))),
+                    "text" => out.push_str(&format!("{}\n", util::str_or(part, "text_head", ""))),
+                    "tool_call" => out.push_str(&format!(
+                        "▸ {} {}\n",
+                        util::str_or(part, "name", "tool"),
+                        util::str_or(part, "args_head", "")
+                    )),
+                    _ => {}
+                }
+            }
+            for r in util::get(detail, "tool_results").as_array().into_iter().flatten() {
+                out.push_str(&format!("  ↳ {}\n", sanitize(util::str_or(r, "tool_result_head", ""))));
+            }
+            (!out.trim().is_empty()).then_some(out)
+        }
+        "codex" => {
+            let method = util::get_str(ev, "kind").unwrap_or("");
+            if method.contains("reasoning") && method.to_lowercase().contains("delta") {
+                let d = util::str_or(detail, "delta", "");
+                return (!d.is_empty()).then(|| d.to_string());
+            }
+            let item = util::get(detail, "item");
+            match (method, util::get_str(item, "type").unwrap_or("")) {
+                ("item/started", "commandExecution") => Some(format!(
+                    "▸ {}\n",
+                    sanitize(util::str_or(item, "command", "command"))
+                )),
+                ("item/started", "mcpToolCall") | ("item/started", "dynamicToolCall") => Some(format!(
+                    "▸ {}\n",
+                    util::str_or(item, "tool", "tool")
+                )),
+                ("item/completed", "reasoning") => {
+                    let t = util::get(item, "summary")
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n"))
+                        .unwrap_or_default();
+                    (!t.trim().is_empty()).then(|| format!("{}\n", t))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Convenience wrappers used by the adapters.
 pub fn claude(sid: &str, kind: &str, detail: Value) {
     emit(sid, "claude-code", kind, detail);
@@ -153,6 +221,29 @@ mod tests {
     #[test]
     fn sanitize_strips_newlines() {
         assert_eq!(sanitize("a\nb"), "a b");
+    }
+
+
+    #[test]
+    fn render_claude_parts() {
+        let ev = json!({"source":"claude-code","kind":"stream","detail":{"parts":[
+            {"type":"thinking","text_head":"planning"},
+            {"type":"tool_call","name":"Bash","args_head":"{\"command\":\"ls\"}"}]}});
+        let t = render(&ev).unwrap();
+        assert!(t.contains("planning") && t.contains("▸ Bash"));
+        assert!(render(&json!({"source":"claude-code","kind":"stream","detail":{"label":"system init"}})).is_none());
+    }
+
+    #[test]
+    fn since_filters_by_timestamp() {
+        let sid = format!("test-{}", util::uuid_hex());
+        claude(&sid, "stream", json!({"label":"old"}));
+        let start = util::now() + 0.001;
+        std::thread::sleep(Duration::from_millis(5));
+        claude(&sid, "stream", json!({"label":"new"}));
+        assert_eq!(since(&sid, start, 0).len(), 1);
+        assert_eq!(since(&sid, start, 1).len(), 0);
+        let _ = fs::remove_file(file_for(&sid));
     }
 
     #[test]
