@@ -573,8 +573,10 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
     };
     // The line callback runs on a reader thread; carry the caller's turn tag across.
     let turn = live_events::current_turn();
+    let mut pending = std::collections::HashMap::new();
     let out = match proc::run_live(spec, &mut |line| {
-        if let Some(ev) = live_event_from_line(line) {
+        if let Some(mut ev) = live_event_from_line(line) {
+            pair_tools(&mut ev, &mut pending);
             live_events::with_turn(turn.clone(), || live_events::claude(sid, "stream", ev));
         }
     }) {
@@ -718,6 +720,22 @@ fn window_label(key: &str) -> String {
 }
 
 /// Map one `stream-json` line to a live event (or None to skip).
+fn pair_tools(ev: &mut Value, pending: &mut std::collections::HashMap<String, String>) {
+    // Private to one CLI invocation. Results may arrive out of order.
+    for part in ev["parts"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(name)) = (part["id"].as_str(), part["name"].as_str()) {
+            if !id.is_empty() { pending.insert(id.to_owned(), name.to_owned()); }
+        }
+    }
+    if let Some(results) = ev.get_mut("tool_results").and_then(Value::as_array_mut) {
+        for result in results {
+            if let Some(name) = result["id"].as_str().and_then(|id| pending.remove(id)) {
+                result["name"] = Value::String(name);
+            }
+        }
+    }
+}
+
 fn live_event_from_line(line: &str) -> Option<Value> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
@@ -755,6 +773,7 @@ fn live_event_from_line(line: &str) -> Option<Value> {
                             let args = util::py_dumps(util::get(block, "input"), false, false);
                             parts.push(json!({
                                 "type": "tool_call",
+                                "id": block["id"],
                                 "name": name,
                                 "args_head": util::take_chars(&args, 160),
                             }));
@@ -777,7 +796,8 @@ fn live_event_from_line(line: &str) -> Option<Value> {
                             Value::String(s) => s.clone(),
                             v => util::py_dumps(v, false, false),
                         };
-                        heads.push(json!({"tool_result_head": util::take_chars(&text, 160)}));
+                        heads.push(json!({"id":block["tool_use_id"], "is_error":block["is_error"] == true,
+                            "tool_result_head": util::take_chars(&text, 160)}));
                     }
                 }
             }
@@ -922,6 +942,22 @@ mod tests {
         let (r, l) = parse_stream(text);
         assert_eq!(r["result"], "ok");
         assert_eq!(l.unwrap()["status"], "allowed");
+    }
+
+    #[test]
+    fn named_progress_claude() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Skill"},{"type":"tool_use","id":"b","name":"Bash"}]}}"#;
+        let ev = live_event_from_line(line).unwrap();
+        let mut pending = std::collections::HashMap::new();
+        pair_tools(&mut ev.clone(), &mut pending);
+        let mut results = live_event_from_line(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","is_error":true},{"type":"tool_result","tool_use_id":"a"}]}}"#).unwrap();
+        pair_tools(&mut results, &mut pending);
+        let sid = util::uuid_hex();
+        live_events::claude(&sid, "stream", results);
+        let page = live_events::read(&sid, 0);
+        assert_eq!(live_events::render(&page["events"][0]).unwrap(), "  ↳ Bash · failed\n  ↳ Skill · finished\n");
+        assert!(pending.is_empty());
+        let _ = std::fs::remove_file(live_events::file_for(&sid));
     }
 
     #[test]
