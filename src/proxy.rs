@@ -989,7 +989,17 @@ pub fn free_fallback(
 
 /// Hand a prompt to the Claude Code worker when policy asks for it.
 pub fn delegate_to_claude_worker(decision: Value, cfg: &Value) -> Value {
+    delegate_with_health(decision, cfg, &auth_health::load())
+}
+
+/// Like [`delegate_to_claude_worker`], against a given credential health snapshot.
+/// A worker that just hit its limit (429) stays benched until its reset: forcing
+/// every turn back into it would fail again and pay a context handoff each time.
+fn delegate_with_health(decision: Value, cfg: &Value, health: &auth_health::Health) -> Value {
     if !claude_worker::wants(cfg, &decision) {
+        return decision;
+    }
+    if !auth_health::is_available(&pool_credential(cfg, claude_worker::PROVIDER), health) {
         return decision;
     }
     let mut chain: Vec<Value> = util::get(&decision, "alternatives")
@@ -1889,5 +1899,36 @@ mod tests {
         let d = json!({"route": "subscription", "provider": "openai-codex", "model": "gpt"});
         // Worker disabled by default: decision unchanged.
         assert_eq!(delegate_to_claude_worker(d.clone(), &cfg), d);
+    }
+
+    #[test]
+    fn delegate_skips_benched_worker() {
+        let cfg = json!({
+            "routes": {"subscription": [{"provider": "openai-codex", "model": "gpt"}]},
+            "claude_worker": {"enabled": true, "workloads": ["agentic"], "min_difficulty": "simple"}
+        });
+        let d = json!({"route": "subscription", "provider": "openai-codex", "model": "gpt",
+                       "workload": "agentic", "difficulty": "moderate"});
+        let cred = pool_credential(&cfg, claude_worker::PROVIDER);
+        let healthy = auth_health::Health::new();
+        assert_eq!(
+            delegate_with_health(d.clone(), &cfg, &healthy)["provider"],
+            claude_worker::PROVIDER
+        );
+        let mut benched = auth_health::Health::new();
+        benched.insert(
+            cred.clone(),
+            json!({"ok": false, "retry_after": util::now() + 600.0, "detail": "runtime_quota_error"}),
+        );
+        assert_eq!(delegate_with_health(d.clone(), &cfg, &benched), d);
+        let mut expired = auth_health::Health::new();
+        expired.insert(
+            cred,
+            json!({"ok": false, "retry_after": util::now() - 1.0, "detail": "runtime_quota_error"}),
+        );
+        assert_eq!(
+            delegate_with_health(d, &cfg, &expired)["provider"],
+            claude_worker::PROVIDER
+        );
     }
 }
