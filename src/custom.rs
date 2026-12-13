@@ -257,6 +257,20 @@ pub fn list_models(base_url: &str, key: &str) -> Result<Vec<String>, Failure> {
     Ok(models)
 }
 
+/// One tiny completion with `model`: proves the key is accepted (a public `/models` list
+/// does not) and the model is served. A 429 still proves the key, so it passes.
+pub fn probe(base_url: &str, key: &str, model: &str) -> Result<(), Failure> {
+    let base = clean_base_url(base_url).ok_or_else(|| Failure::value("base URL must be http(s)"))?;
+    let url = format!("{}/chat/completions", base);
+    let body = json!({"model": model, "stream": false, "max_tokens": 16,
+                      "messages": [{"role": "user", "content": "Reply with OK."}]});
+    match request(&url, LIST_TIMEOUT * 3.0, key).post_json(&body) {
+        Ok(_) => Ok(()),
+        Err(f) if f.kind == Kind::Http && f.status == Some(429) => Ok(()),
+        Err(f) => Err(upstream_error(&format!("Test request to {}", model), f)),
+    }
+}
+
 /// Buffered Chat Completions round trip through a custom provider.
 pub fn complete(cfg: &Value, id: &str, model: &str, body: &Value) -> Result<Value, Failure> {
     let entry = find(cfg, id)
@@ -714,6 +728,21 @@ mod tests {
             seen
         });
         (url, handle)
+    }
+
+    #[test]
+    fn probe_rejects_bad_keys_but_accepts_rate_limits() {
+        let (url, h) = serve("401 Unauthorized", r#"{"error":{"message":"bad key sk-x"}}"#, 1);
+        let e = probe(&url, "sk-wrong", "m").unwrap_err();
+        let seen = h.join().unwrap();
+        assert_eq!(e.status, Some(401));
+        assert!(e.message.contains("Test request to m") && !e.message.contains("sk-x"));
+        assert!(seen[0].starts_with("POST /v1/chat/completions"));
+        assert!(seen[0].to_lowercase().contains("authorization: bearer sk-wrong"));
+        assert!(seen[0].contains("\"max_tokens\":16"));
+        let (url, h) = serve("429 Too Many Requests", "{}", 1);
+        assert!(probe(&url, "k", "m").is_ok());
+        h.join().unwrap();
     }
 
     #[test]

@@ -22,7 +22,10 @@ restart is involved.
    A price of 0, for example for a local server, means no quota cost. *Flat-rate plan*: the
    cost only steers which of the plan's models is used. **Pool share** is the fraction of
    daily traffic the API should carry. The other plans keep their proportions of the rest.
-5. **Save** — the key is checked once more. The provider is written to `routes.json` as
+5. **Save** — Routewise checks the URL again and sends a one-line test request to the
+   first selected model. This proves the key works, which a public model list does not.
+   A rejected key or model blocks the save, while a 429 counts as a valid key. The provider
+   is written to `routes.json` as
    `custom_providers` with id `custom-<name>`, added to `pool.subscriptions` and
    `pool.target_share`, and the capability matrix is rebuilt in the background. Rebuilding
    needs the OpenRouter key, because benchmarks and prices come from OpenRouter.

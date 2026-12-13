@@ -826,13 +826,20 @@ fn custom_providers_post(app: &App, body: &Value, sink: &Sink) -> Result<(), Fai
             let entry = json!({"id": id, "label": label, "base_url": base_url, "billing": billing,
                                "enabled": enabled, "models": clean_models(input)});
             custom::validate(&json!([entry])).map_err(Failure::value)?;
-            // Prove the URL and key before anything is stored (outside the config lock).
+            // Prove the URL, the key and one model before anything is stored (outside the
+            // config lock): the model list may be public, a completion is not.
             if enabled {
                 let key = match &key_change {
                     Some(k) => k.clone().unwrap_or_default(),
                     None => credentials::custom_key(&id),
                 };
                 custom::list_models(&base_url, &key).map_err(visible)?;
+                let first = util::get(&entry, "models")
+                    .get(0)
+                    .and_then(|m| util::get_str(m, "id"))
+                    .unwrap_or("")
+                    .to_string();
+                custom::probe(&base_url, &key, &first).map_err(visible)?;
             }
             let next = {
                 let _g = app.lock.lock();

@@ -572,6 +572,8 @@ pub const DEFAULT_MAX_AGE_SECONDS: i64 = 24 * 3600;
 const FAILURE_COOLDOWN_SECONDS: f64 = 300.0;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// A rebuild was requested while one was running: run again with the newer config.
+static PENDING: AtomicBool = AtomicBool::new(false);
 
 fn last_attempt() -> &'static Mutex<f64> {
     static L: OnceLock<Mutex<f64>> = OnceLock::new();
@@ -616,7 +618,7 @@ pub fn needs_refresh(cfg: &Value) -> bool {
 }
 
 fn spawn_build(key: String) {
-    std::thread::spawn(move || {
+    std::thread::spawn(move || loop {
         match build(&key) {
             Ok(_) => record_build(),
             Err(e) => warn!(
@@ -624,7 +626,15 @@ fn spawn_build(key: String) {
                 "matrix refresh failed ({}); stale matrix keeps serving", e.type_name
             ),
         }
+        if PENDING.swap(false, Ordering::SeqCst) {
+            continue;
+        }
         RUNNING.store(false, Ordering::SeqCst);
+        // A request that slipped in between the two checks above still gets its rebuild.
+        if PENDING.swap(false, Ordering::SeqCst) && !RUNNING.swap(true, Ordering::SeqCst) {
+            continue;
+        }
+        break;
     });
 }
 
@@ -648,13 +658,17 @@ pub fn maybe_refresh(cfg: &Value, key: &str) -> bool {
     true
 }
 
-/// Operator-requested rebuild: ignores age and cooldown, still single-flight.
+/// Operator-requested rebuild: ignores age and cooldown, still single-flight. When one is
+/// already running another run is queued, so the result always reflects the current
+/// configuration (e.g. a custom API saved mid-build). Returns false only when the
+/// request could not be registered at all.
 pub fn force_refresh(key: &str) -> bool {
     let Ok(mut last) = last_attempt().lock() else {
         return false;
     };
     if RUNNING.load(Ordering::SeqCst) {
-        return false;
+        PENDING.store(true, Ordering::SeqCst);
+        return true;
     }
     *last = util::now();
     RUNNING.store(true, Ordering::SeqCst);
