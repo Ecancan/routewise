@@ -1927,7 +1927,8 @@ mod tests {
     fn delegate_skips_benched_worker() {
         let cfg = json!({
             "routes": {"subscription": [{"provider": "openai-codex", "model": "gpt"}]},
-            "claude_worker": {"enabled": true, "workloads": ["agentic"], "min_difficulty": "simple"}
+            "claude_worker": {"enabled": true, "workloads": ["agentic"], "min_difficulty": "simple",
+                "binary": std::env::current_exe().unwrap().to_string_lossy()}
         });
         let d = json!({"route": "subscription", "provider": "openai-codex", "model": "gpt",
                        "workload": "agentic", "difficulty": "moderate"});
