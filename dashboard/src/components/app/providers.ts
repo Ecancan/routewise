@@ -1,4 +1,5 @@
 import type { RouteCandidate, RoutedProvider } from '@/api/types'
+import { useConfig } from '@/state/config-context'
 
 export const ROUTED_PROVIDERS: RoutedProvider[] = ['openai-codex', 'anthropic', 'opencode-go', 'opencode-console', 'openrouter']
 export const ALL_PROVIDERS = [...ROUTED_PROVIDERS, 'claude-code'] as const
@@ -17,6 +18,13 @@ export function providerLabel(provider: string, customLabels?: Record<string, st
   if (PROVIDER_LABELS[provider]) return PROVIDER_LABELS[provider]
   if (customLabels?.[provider]) return customLabels[provider]
   return provider.startsWith('custom-') ? provider.slice('custom-'.length) : provider
+}
+
+/** `providerLabel` that knows the configured custom API names (when the config is loaded). */
+export function useProviderLabel(): (provider: string) => string {
+  const config = useConfig().config
+  const custom = Object.fromEntries((config?.custom_providers ?? []).map((c) => [c.id, c.label]))
+  return (provider) => providerLabel(provider, custom)
 }
 
 export const isCustomProvider = (provider: string) => provider.startsWith('custom-')

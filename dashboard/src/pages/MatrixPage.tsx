@@ -8,7 +8,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Empty } from '@/components/app/Empty'
 import { PageHeader } from '@/components/app/PageHeader'
 import { Panel } from '@/components/app/Panel'
-import { PROVIDER_LABELS } from '@/components/app/providers'
+import { useProviderLabel } from '@/components/app/providers'
 import { StatusDot } from '@/components/app/StatusDot'
 import { formatRelative, plural } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -36,6 +36,7 @@ export function MatrixPage() {
   const fetchMatrix = useCallback(() => api.matrix(), [])
   const matrix = usePolling<MatrixResponse>(fetchMatrix, 60_000, false, session.expire)
   const [provider, setProvider] = useState('all')
+  const label = useProviderLabel()
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'general', desc: true })
 
   const data = matrix.data
@@ -115,7 +116,7 @@ export function MatrixPage() {
                 </ToggleGroupItem>
                 {providers.map((p) => (
                   <ToggleGroupItem key={p} value={p} className="px-3 text-[13px]">
-                    {PROVIDER_LABELS[p] ?? p}
+                    {label(p)}
                   </ToggleGroupItem>
                 ))}
               </ToggleGroup>
@@ -149,7 +150,7 @@ export function MatrixPage() {
                         <div className="min-w-0 truncate font-mono text-[13px]" title={m.model}>
                           {m.model}
                         </div>
-                        <div className="text-[12px] text-muted-foreground">{PROVIDER_LABELS[m.provider] ?? m.provider}</div>
+                        <div className="text-[12px] text-muted-foreground">{label(m.provider)}</div>
                       </TableCell>
                       {workloads.map((w) => (
                         <ScoreCell key={w} value={m.quality[w]} estimated={m.imputed?.includes(w) ?? false} active={sort.key === w} />

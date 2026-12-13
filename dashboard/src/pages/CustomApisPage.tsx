@@ -126,11 +126,15 @@ function ProviderCard({ provider, onEdit, onChanged }: { provider: CustomProvide
   return (
     <Panel
       title={provider.label}
-      description={<span className="font-mono text-[12px] break-all">{provider.base_url}</span>}
+      description={
+        <span className="grid gap-0.5 font-mono text-[12px]">
+          <span>{provider.id}</span>
+          <span className="break-all">{provider.base_url}</span>
+        </span>
+      }
       actions={<StatusDot tone={provider.enabled ? 'live' : 'off'} label={provider.enabled ? 'In use' : 'Disabled'} />}
     >
-      <dl className="grid grid-cols-2 gap-x-6 gap-y-2 text-[13px] sm:grid-cols-4">
-        <Fact term="Id" value={<span className="font-mono">{provider.id}</span>} />
+      <dl className="grid grid-cols-3 gap-x-6 gap-y-2 text-[13px]">
         <Fact term="Billing" value={BILLING_LABEL[provider.billing]} />
         <Fact term="Pool share" value={provider.in_pool ? percent(provider.target_share) : 'Not in pool'} />
         <Fact term="API key" value={provider.key_configured ? 'Saved' : 'None'} />
