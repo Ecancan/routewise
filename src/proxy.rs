@@ -1134,19 +1134,22 @@ fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T
     };
     let beat = chunk(json!({"role": "assistant", "content": ""}));
     let relay = std::env::var("ROUTEWISE_LIVE_STREAM").map(|v| v != "0").unwrap_or(true);
-    let start_ts = util::now();
+    let turn = format!("stream-{}", util::uuid_hex());
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
         let beat_sink = sink.clone();
+        let turn_r = turn.as_str();
         scope.spawn(move || {
-            let mut seen = 0usize;
+            let mut seen = 0u64;
             let mut last_write = Instant::now();
-            let mut drain = |seen: &mut usize, last_write: &mut Instant| -> bool {
+            let mut drain = |seen: &mut u64, last_write: &mut Instant| -> bool {
                 if !relay {
                     return true;
                 }
-                let events = live_events::since(sid, start_ts, *seen);
-                *seen += events.len();
+                let events = live_events::since(sid, turn_r, *seen);
+                if let Some(max) = events.iter().filter_map(|e| e["seq"].as_u64()).max() {
+                    *seen = max;
+                }
                 for text in events.iter().filter_map(live_events::render) {
                     if beat_sink.write(chunk(json!({"reasoning_content": text}))).is_err() {
                         return false;
@@ -1175,7 +1178,7 @@ fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T
                 }
             }
         });
-        let out = f();
+        let out = live_events::with_turn(Some(turn.clone()), f);
         drop(stop_tx);
         out
     })
@@ -1792,6 +1795,11 @@ mod tests {
             live_events::claude(&sid, "stream", json!({"parts": [
                 {"type": "thinking", "text_head": "checking the repo"},
                 {"type": "tool_call", "name": "Bash", "args_head": "ls"}]}));
+            // A concurrent turn on the same session must not leak into this stream.
+            let other = sid.clone();
+            std::thread::spawn(move || live_events::with_turn(Some("other-turn".into()), || {
+                live_events::claude(&other, "stream", json!({"parts": [{"type": "thinking", "text_head": "foreign"}]}))
+            })).join().unwrap();
             std::thread::sleep(Duration::from_millis(900));
             live_events::claude(&sid, "stream", json!({"parts": [{"type": "thinking", "text_head": "late event"}]}));
             7
@@ -1808,6 +1816,7 @@ mod tests {
         let _ = std::fs::remove_file(live_events::file_for(&sid));
         assert!(text.contains("checking the repo") && text.contains("▸ Bash ls"), "got {text:?}");
         assert!(text.contains("late event"), "final drain missing: {text:?}");
+        assert!(!text.contains("foreign"), "other turn leaked: {text:?}");
     }
 
     use super::*;

@@ -10,8 +10,43 @@ use crate::util;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Process-wide event sequence. Seeded from the clock so it keeps increasing across restarts;
+/// stream readers use it as their cursor, so trimming old lines never shifts what is "new".
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static TURN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn next_seq() -> u64 {
+    let floor = (util::now() * 1_000_000.0) as u64;
+    let mut cur = SEQ.load(Ordering::Relaxed);
+    loop {
+        let next = cur.max(floor) + 1;
+        match SEQ.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+/// Turn tag of events emitted from this thread (set by the streaming relay around a worker call).
+pub fn current_turn() -> Option<String> {
+    TURN.with(|t| t.borrow().clone())
+}
+
+/// Run `f` with every event emitted on this thread tagged as belonging to `turn`.
+pub fn with_turn<T>(turn: Option<String>, f: impl FnOnce() -> T) -> T {
+    let prev = TURN.with(|t| t.replace(turn));
+    let out = f();
+    TURN.with(|t| *t.borrow_mut() = prev);
+    out
+}
 
 const MAX_EVENTS: usize = 200;
 const MAX_AGE_SECS: f64 = 6.0 * 3600.0;
@@ -37,12 +72,16 @@ pub fn emit(sid: &str, source: &str, kind: &str, detail: Value) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let event = json!({
+    let mut event = json!({
         "ts": util::now(),
+        "seq": next_seq(),
         "source": source,
         "kind": kind,
         "detail": detail,
     });
+    if let Some(turn) = current_turn() {
+        event["turn"] = json!(turn);
+    }
     let line = format!("{}\n", event);
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(line.as_bytes());
@@ -105,16 +144,16 @@ pub fn read(sid: &str, after: usize) -> Value {
 }
 
 
-/// Events recorded at or after `start_ts`, skipping the first `seen` of them.
-/// Timestamp-based so the 200-line trim (which only drops the oldest lines) cannot shift the cursor.
-pub fn since(sid: &str, start_ts: f64, seen: usize) -> Vec<Value> {
+/// Events of one streaming turn with `seq` greater than `after_seq`. Filtering by turn keeps
+/// concurrent requests on the same session apart; the seq cursor survives the line-count trim.
+pub fn since(sid: &str, turn: &str, after_seq: u64) -> Vec<Value> {
     let Ok(text) = fs::read_to_string(file_for(sid)) else {
         return Vec::new();
     };
     text.lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|e| util::num(util::get(e, "ts")).unwrap_or(0.0) >= start_ts)
-        .skip(seen)
+        .filter(|e| util::get_str(e, "turn") == Some(turn))
+        .filter(|e| util::get(e, "seq").as_u64().unwrap_or(0) > after_seq)
         .collect()
 }
 
@@ -235,14 +274,27 @@ mod tests {
     }
 
     #[test]
-    fn since_filters_by_timestamp() {
+    fn since_is_per_turn_and_survives_trim() {
         let sid = format!("test-{}", util::uuid_hex());
-        claude(&sid, "stream", json!({"label":"old"}));
-        let start = util::now() + 0.001;
-        std::thread::sleep(Duration::from_millis(5));
-        claude(&sid, "stream", json!({"label":"new"}));
-        assert_eq!(since(&sid, start, 0).len(), 1);
-        assert_eq!(since(&sid, start, 1).len(), 0);
+        claude(&sid, "stream", json!({"label":"untagged"}));
+        with_turn(Some("other".into()), || claude(&sid, "stream", json!({"label":"other"})));
+        let mine = with_turn(Some("mine".into()), || {
+            claude(&sid, "stream", json!({"label":"a"}));
+            current_turn()
+        });
+        assert_eq!(mine.as_deref(), Some("mine"));
+        assert_eq!(current_turn(), None);
+        let got = since(&sid, "mine", 0);
+        assert_eq!(got.len(), 1);
+        let cursor = got[0]["seq"].as_u64().unwrap();
+        // Push the first events out of the trimmed window; the cursor must still see new ones.
+        for _ in 0..MAX_EVENTS + 5 {
+            with_turn(Some("other".into()), || claude(&sid, "stream", json!({"label":"noise"})));
+        }
+        with_turn(Some("mine".into()), || claude(&sid, "stream", json!({"label":"b"})));
+        let got = since(&sid, "mine", cursor);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["detail"]["label"], "b");
         let _ = fs::remove_file(file_for(&sid));
     }
 

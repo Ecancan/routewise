@@ -571,9 +571,11 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
         env: Some(env),
         timeout: Duration::from_secs_f64(timeout),
     };
+    // The line callback runs on a reader thread; carry the caller's turn tag across.
+    let turn = live_events::current_turn();
     let out = match proc::run_live(spec, &mut |line| {
         if let Some(ev) = live_event_from_line(line) {
-            let _ = live_events::claude(sid, "stream", ev);
+            live_events::with_turn(turn.clone(), || live_events::claude(sid, "stream", ev));
         }
     }) {
         Ok(o) => o,
