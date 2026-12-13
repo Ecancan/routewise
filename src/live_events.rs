@@ -57,7 +57,16 @@ pub fn file_for(sid: &str) -> PathBuf {
 fn tool_name(name: &str) -> &str {
     match name {
         "Bash" | "Read" | "Write" | "Edit" | "Glob" | "Grep" | "Agent" | "WebFetch"
-        | "WebSearch" | "terminal" | "read_file" | "write_file" | "patch" | "command" => name,
+        | "WebSearch" | "terminal" | "read_file" | "write_file" | "patch" | "command"
+        | "Skill" | "ToolSearch" | "TodoWrite" | "Task" | "TaskCreate" | "TaskUpdate"
+        | "TaskList" | "TaskGet" | "TaskOutput" | "NotebookEdit" | "AskUserQuestion"
+        | "EnterPlanMode" | "ExitPlanMode" | "MultiEdit" | "search_files" | "execute_code"
+        | "skill_view" | "skills_list" | "skill_manage" | "web_search" | "web_extract"
+        | "browser_exec" | "delegate_task" | "process_manage" | "todo_list" | "memory"
+        | "clarify" | "hermes_tool_search" | "tool_call" | "tool_describe" | "vision_analyze"
+        | "bash" | "read" | "write" | "edit" | "glob" | "grep" | "skill" | "task" | "ssh"
+        | "apply_patch" | "webfetch" | "websearch" | "todowrite" | "question" | "list"
+        | "fileChange" | "webSearch" | "imageView" | "collabAgentToolCall" => name,
         _ => "tool",
     }
 }
@@ -69,17 +78,24 @@ fn metadata(source: &str, kind: &str, detail: &Value) -> Option<Value> {
             let calls: Vec<_> = detail["parts"].as_array().into_iter().flatten()
                 .filter(|p| p["type"] == "tool_call")
                 .map(|p| tool_name(p["name"].as_str().unwrap_or(""))).collect();
-            let results = detail["tool_results"].as_array().map_or(0, Vec::len);
-            Some(json!({"calls":calls,"results":results}))
+            let finished: Vec<_> = detail["tool_results"].as_array().into_iter().flatten()
+                .map(|r| json!({"name":tool_name(r["name"].as_str().unwrap_or("")),
+                    "failed":r["is_error"] == true})).collect();
+            Some(json!({"calls":calls,"results":finished.len(),"finished":finished}))
         }
         ("codex", "item/started" | "item/completed") => {
             let item = &detail["item"];
             let name = match item["type"].as_str()? {
                 "commandExecution" => "command",
+                ty @ ("fileChange" | "webSearch" | "imageView" | "collabAgentToolCall") => ty,
                 "dynamicToolCall" | "mcpToolCall" => tool_name(item["tool"].as_str().unwrap_or("")),
                 _ => return None,
             };
-            Some(if kind == "item/started" { json!({"calls":[name]}) } else { json!({"results":1}) })
+            if kind == "item/started" { return Some(json!({"calls":[name]})); }
+            let failed = item["success"] == false || item["status"] == "failed"
+                || item["exitCode"].as_i64().is_some_and(|code| code != 0)
+                || !item["error"].is_null() || item["result"]["isError"] == true;
+            Some(json!({"results":1,"finished":[{"name":name,"failed":failed}]}))
         }
         (_, "turn_start" | "done" | "error" | "tool_call") => Some(json!({})),
         _ => None,
@@ -209,7 +225,15 @@ pub fn render(ev: &Value) -> Option<String> {
     for call in detail["calls"].as_array().into_iter().flatten() {
         out.push_str(&format!("▸ {}\n", tool_name(call.as_str().unwrap_or(""))));
     }
-    if detail["results"].as_u64().unwrap_or(0) > 0 { out.push_str("  ↳ tool result\n"); }
+    if let Some(finished) = detail["finished"].as_array() {
+        for result in finished {
+            let name = tool_name(result["name"].as_str().unwrap_or(""));
+            let status = if result["failed"] == true { "failed" } else { "finished" };
+            out.push_str(&format!("  ↳ {name} · {status}\n"));
+        }
+    } else if detail["results"].as_u64().unwrap_or(0) > 0 {
+        out.push_str("  ↳ tool result\n");
+    }
     (!out.is_empty()).then_some(out)
 }
 
@@ -255,6 +279,16 @@ mod tests {
         assert_eq!(rows.len(), 120);
         assert!(rows.windows(2).all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64()));
         fs::remove_file(file_for(&sid)).unwrap();
+    }
+
+    #[test]
+    fn named_progress() {
+        for (kind, expected) in [("item/started", "▸ search_files\n"), ("item/completed", "  ↳ search_files · failed\n")] {
+            let detail = metadata("codex", kind, &json!({"item":{"type":"dynamicToolCall","tool":"search_files","success":false,"arguments":"CANARY"}})).unwrap();
+            assert!(!detail.to_string().contains("CANARY"));
+            assert_eq!(render(&json!({"detail":detail})).as_deref(), Some(expected));
+        }
+        assert_eq!(tool_name("CANARY"), "tool");
     }
 
     #[test]
