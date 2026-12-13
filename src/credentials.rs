@@ -211,7 +211,17 @@ pub fn custom_key(id: &str) -> String {
 
 /// Save (`Some`) or forget (`None`) a custom provider's key, keeping everything else.
 pub fn save_custom(id: &str, key: Option<&str>) -> std::io::Result<()> {
-    let mut store = read_store().unwrap_or_else(|| json!({}));
+    let store = updated_custom_store(read_store(), id, key);
+    util::atomic_json(&crate::paths::credentials_store(), &store)
+}
+
+fn updated_custom_store(store: Option<Value>, id: &str, key: Option<&str>) -> Value {
+    // Keep a legacy `{}` OpenRouter disconnect explicit, as `updated_store` does.
+    let legacy_disconnect = store.as_ref().and_then(Value::as_object).is_some_and(Map::is_empty);
+    let mut store = store.unwrap_or_else(|| json!({}));
+    if legacy_disconnect {
+        store[Api::OpenRouter.field()] = json!("");
+    }
     if let Some(obj) = store.as_object_mut() {
         let custom = obj.entry("custom").or_insert_with(|| json!({}));
         if !custom.is_object() {
@@ -228,7 +238,7 @@ pub fn save_custom(id: &str, key: Option<&str>) -> std::io::Result<()> {
             }
         }
     }
-    util::atomic_json(&crate::paths::credentials_store(), &store)
+    store
 }
 
 /// Endpoint override for gateways and tests; the default is the vendor's API.
@@ -288,6 +298,19 @@ mod tests {
         // ...but the legacy `{}` marker still does.
         assert_eq!(resolve_with(Api::OpenRouter, Some(&json!({})), &env, "").1, Source::None);
         assert_eq!(resolve_with(Api::OpenAi, Some(&json!({})), &env, "").1, Source::Env);
+    }
+
+    #[test]
+    fn custom_keys_keep_other_entries_and_the_legacy_disconnect() {
+        let env = |_: &str| Some("environment-test-key".to_string());
+        let store = updated_custom_store(Some(json!({})), "custom-groq", Some("gsk-test"));
+        assert_eq!(store, json!({"openrouter": "", "custom": {"custom-groq": "gsk-test"}}));
+        assert_eq!(resolve_with(Api::OpenRouter, Some(&store), &env, "").1, Source::None);
+        let store = updated_custom_store(Some(json!({"openai": "o"})), "custom-groq", Some(" k "));
+        assert_eq!(store, json!({"openai": "o", "custom": {"custom-groq": "k"}}));
+        let store = updated_custom_store(Some(store), "custom-groq", None);
+        assert_eq!(store, json!({"openai": "o", "custom": {}}));
+        assert_eq!(resolve_with(Api::OpenRouter, Some(&store), &env, "").1, Source::Env);
     }
 
     #[test]
