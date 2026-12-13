@@ -164,10 +164,13 @@ pub fn render(ev: &Value) -> Option<String> {
     match util::get_str(ev, "source").unwrap_or("") {
         "claude-code" => {
             let mut out = String::new();
-            for part in util::get(detail, "parts").as_array().into_iter().flatten() {
+            let parts: Vec<&Value> = util::get(detail, "parts").as_array().into_iter().flatten().collect();
+            // Narration next to a tool call is progress; a text-only message is the answer itself.
+            let narrating = parts.iter().any(|p| util::get_str(p, "type") == Some("tool_call"));
+            for part in parts {
                 match util::get_str(part, "type").unwrap_or("") {
                     "thinking" => out.push_str(&format!("{}\n", util::str_or(part, "text_head", ""))),
-                    "text" => out.push_str(&format!("{}\n", util::str_or(part, "text_head", ""))),
+                    "text" if narrating => out.push_str(&format!("{}\n", util::str_or(part, "text_head", ""))),
                     "tool_call" => out.push_str(&format!(
                         "▸ {} {}\n",
                         util::str_or(part, "name", "tool"),
@@ -271,6 +274,8 @@ mod tests {
         let t = render(&ev).unwrap();
         assert!(t.contains("planning") && t.contains("▸ Bash"));
         assert!(render(&json!({"source":"claude-code","kind":"stream","detail":{"label":"system init"}})).is_none());
+        let answer = json!({"source":"claude-code","kind":"stream","detail":{"parts":[{"type":"text","text_head":"final answer"}]}});
+        assert!(render(&answer).is_none());
     }
 
     #[test]
