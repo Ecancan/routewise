@@ -239,20 +239,20 @@ impl Provider for AnthropicSeat {
         cli
     }
     fn complete(&self, body: &Value, model: &str, _sid: &str) -> Result<Value, Failure> {
-        apikey::anthropic_complete(body, model).map_err(|f| {
-            if credentials::has(Api::Anthropic) {
-                f
-            } else {
-                Failure::new(
-                    "ClaudeNotAvailable",
-                    Kind::Other,
-                    "Neither the Claude Code CLI nor an Anthropic API key is available. Sign in with \
-                     `claude auth login` or configure ANTHROPIC_API_KEY. Anthropic does not permit \
-                     routing subscription credentials through third parties; no tokens are read or reused.",
-                )
-            }
-        })
+        require_anthropic_api(effective(self.id()))?;
+        apikey::anthropic_complete(body, model)
     }
+}
+
+fn require_anthropic_api(fallback: Option<&str>) -> Result<(), Failure> {
+    if fallback == Some("anthropic-api") {
+        return Ok(());
+    }
+    Err(Failure::new(
+        "ClaudeWorkerRequired",
+        Kind::Other,
+        "The Claude seat requires the configured Claude Code worker; generic completion will not silently use a paid API. Configure the decision backend as anthropic-api explicitly or use Go, or configure the Claude worker.",
+    ))
 }
 
 struct ApiProvider(Api);
@@ -311,8 +311,16 @@ pub fn all() -> impl Iterator<Item = &'static dyn Provider> {
 /// `Some(api_provider_id)` when an API key takes over, `None` to use `provider` as is.
 pub fn effective(provider: &str) -> Option<&'static str> {
     match provider {
-        "openai-codex" if !codex_signed_in() && credentials::has(Api::OpenAi) => Some("openai-api"),
-        "anthropic" if credentials::has(Api::Anthropic) => Some("anthropic-api"),
+        "openai-codex" => effective_with_state(provider, codex_signed_in(), credentials::has(Api::OpenAi)),
+        "anthropic" => effective_with_state(provider, claude_signed_in() == Some(true), credentials::has(Api::Anthropic)),
+        _ => None,
+    }
+}
+
+fn effective_with_state(provider: &str, cli_ready: bool, api_key: bool) -> Option<&'static str> {
+    match provider {
+        "openai-codex" if !cli_ready && api_key => Some("openai-api"),
+        "anthropic" if !cli_ready && api_key => Some("anthropic-api"),
         _ => None,
     }
 }
@@ -321,26 +329,58 @@ pub fn effective(provider: &str) -> Option<&'static str> {
 pub fn report() -> Vec<Value> {
     all()
         .map(|p| {
-            let r = p.readiness();
-            let mut row = json!({
-                "provider": p.id(), "label": p.label(), "access": p.access().label(),
-                "ready": r.ready, "via": r.via, "detail": r.detail,
-            });
-            if !r.ready {
-                if let Some(api) = effective(p.id()) {
-                    row["fallback"] = json!(api);
-                    row["ready"] = json!(true);
-                    row["via"] = json!("api_key");
-                }
-            }
-            row
+            report_row(p, p.readiness(), effective(p.id()))
         })
         .collect()
+}
+
+fn report_row(p: &dyn Provider, r: Readiness, fallback: Option<&str>) -> Value {
+    let mut row = json!({
+        "provider": p.id(), "label": p.label(), "access": p.access().label(),
+        "ready": r.ready, "via": r.via, "detail": r.detail,
+    });
+    if let Some(api) = fallback {
+        row["fallback"] = json!(api);
+        row["access"] = json!(Access::Api.label());
+        row["ready"] = json!(true);
+        row["via"] = json!("api_key");
+    }
+    row
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_marks_ready_api_fallback_as_metered() {
+        for ready in [true, false] {
+            let row = report_row(&AnthropicSeat,
+                Readiness { ready, via: "api_key", detail: "API fallback".into() },
+                effective_with_state("anthropic", false, true));
+            assert_eq!(row["access"], "api");
+            assert_eq!(row["fallback"], "anthropic-api");
+            assert_eq!(row["ready"], true);
+        }
+        let row = report_row(&AnthropicSeat, Readiness::cli(true, "signed in"), None);
+        assert_eq!(row["access"], "subscription");
+        assert!(row.get("fallback").is_none());
+    }
+
+    #[test]
+    fn anthropic_generic_completion_requires_api_fallback() {
+        assert!(require_anthropic_api(effective_with_state("anthropic", true, true)).is_err());
+        assert!(require_anthropic_api(effective_with_state("anthropic", false, false)).is_err());
+        assert!(require_anthropic_api(effective_with_state("anthropic", false, true)).is_ok());
+    }
+
+    #[test]
+    fn anthropic_resolution_prefers_cli_over_api_key() {
+        assert_eq!(effective_with_state("anthropic", true, true), None);
+        assert_eq!(effective_with_state("anthropic", false, true), Some("anthropic-api"));
+        assert_eq!(effective_with_state("anthropic", false, false), None);
+        assert_eq!(effective_with_state("anthropic-api", true, true), None);
+    }
 
     #[test]
     fn registry_ids_are_unique_and_resolvable() {

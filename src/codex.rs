@@ -201,7 +201,7 @@ impl Server {
                 .get("method")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let _ = live_events::codex(sid, ev_method, recv.get("params").cloned().unwrap_or_else(|| json!({})));
+            live_events::codex(sid, ev_method, recv.get("params").cloned().unwrap_or_else(|| json!({})));
             let method = recv
                 .get("method")
                 .and_then(Value::as_str)

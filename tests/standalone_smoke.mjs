@@ -14,7 +14,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const BIN = process.env.ROUTEWISE_BIN || join(ROOT, 'target/release/routewise')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-function startMock() {
+function startMock({ failModel } = {}) {
   const seen = []
   const server = http.createServer((req, res) => {
     let raw = ''
@@ -23,6 +23,11 @@ function startMock() {
       const body = raw ? JSON.parse(raw) : null
       seen.push({ method: req.method, url: req.url, headers: req.headers, body })
       res.setHeader('content-type', 'application/json')
+      if (failModel && body?.model === failModel) {
+        res.statusCode = 429
+        res.end(JSON.stringify({ error: { message: 'test quota exceeded' } }))
+        return
+      }
       if (req.url === '/v1/chat/completions') {
         res.end(JSON.stringify({
           id: 'chatcmpl-mock', object: 'chat.completion', created: 1, model: body.model,
@@ -48,16 +53,22 @@ function startMock() {
   return new Promise((ok) => server.listen(0, '127.0.0.1', () => ok({ server, seen, port: server.address().port })))
 }
 
-async function boot({ route, env }) {
+async function boot({ route, env, pool = false }) {
   const dir = mkdtempSync(join(tmpdir(), 'rw-standalone-'))
   const home = join(dir, 'home')
   const xdg = join(dir, 'xdg')
   const vars = join(dir, 'var')
   for (const d of [home, xdg, vars]) mkdirSync(d, { recursive: true })
   const cfg = JSON.parse(readFileSync(join(ROOT, 'data/routes.example.json'), 'utf8'))
-  cfg.routing_mode = 'legacy'
+  cfg.routing_mode = pool ? 'subscription_pool' : 'legacy'
   cfg.routes.subscription = [route]
   cfg.claude_worker = { ...cfg.claude_worker, enabled: false }
+  if (pool) {
+    cfg.pool = { ...cfg.pool, subscriptions: [{ provider: route.provider, credential: route.provider }], target_share: { [route.provider]: 1 } }
+    writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: [
+      { provider: route.provider, model: route.model, quality: { general: 0.9 }, quota_cost: 0.5 },
+    ] }))
+  }
   writeFileSync(join(vars, 'routes.json'), JSON.stringify(cfg))
   // An empty PATH: no codex, no claude, no opencode, no hermes.
   const base = { HOME: home, XDG_CONFIG_HOME: xdg, ROUTEWISE_VAR_DIR: vars, ROUTEWISE_ROOT: ROOT, PATH: join(dir, 'empty-bin') }
@@ -76,7 +87,8 @@ async function boot({ route, env }) {
     body: JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'Say hi' }], ...extra }),
   })
   const stop = () => { child.kill(); rmSync(dir, { recursive: true, force: true }) }
-  return { ask, stop, env: full }
+  const activity = async () => (await fetch(`http://127.0.0.1:${port}/api/activity`)).json()
+  return { ask, stop, env: full, activity }
 }
 
 test('Codex seat is served by an OpenAI API key when no codex CLI exists', async () => {
@@ -95,6 +107,9 @@ test('Codex seat is served by an OpenAI API key when no codex CLI exists', async
     assert.equal(call.headers.authorization, 'Bearer sk-test-openai-aaaaaaaaaaaaaaaa')
     assert.equal(call.body.model, 'gpt-test')
     assert.equal(call.body.stream, false)
+    const event = (await rw.activity()).events.find((e) => e.kind === 'inference' && e.status === 'complete')
+    assert.equal(event.provider, 'openai-api')
+    assert.equal(event.cost_basis, 'api', 'metered API inference must not be labeled as subscription')
   } finally { rw.stop(); mock.server.close() }
 })
 
@@ -112,6 +127,10 @@ test('Claude seat is served by an Anthropic API key, including tool calls and st
     const first = mock.seen.find((r) => r.url === '/v1/messages' && r.body.model === 'claude-test')
     assert.ok(first, 'routed completion reached the Anthropic API')
     assert.ok(mock.seen.some((r) => r.url === '/v1/messages' && r.body.model !== 'claude-test'), 'decision used the API-key backend')
+    const decisions = (await rw.activity()).events.filter((e) => e.kind === 'decision')
+    assert.ok(decisions.length > 0)
+    assert.ok(decisions.every((e) => e.provider === 'anthropic-api'), 'decision ledger must identify the actual paid provider')
+    assert.ok(decisions.every((e) => e.model === 'claude-sonnet-5-5'))
     assert.equal(first.headers['x-api-key'], 'sk-ant-test-aaaaaaaaaaaaaaaa')
     assert.equal(first.headers['anthropic-version'], '2023-06-01')
     assert.equal(first.body.model, 'claude-test')
@@ -128,6 +147,38 @@ test('Claude seat is served by an Anthropic API key, including tool calls and st
     const text = await stream.text()
     assert.match(text, /anthropic-mock-ok/)
     assert.match(text, /\[DONE\]/)
+  } finally { rw.stop(); mock.server.close() }
+})
+
+test('pool serves an Anthropic API-only seat without a worker', async () => {
+  const mock = await startMock()
+  const rw = await boot({
+    pool: true,
+    route: { provider: 'anthropic', model: 'claude-test' },
+    env: { ROUTEWISE_ANTHROPIC_API_KEY: 'test-anthropic-key', ROUTEWISE_ANTHROPIC_BASE_URL: `http://127.0.0.1:${mock.port}` },
+  })
+  try {
+    const res = await rw.ask()
+    assert.equal(res.status, 200, await res.clone().text())
+    assert.equal((await res.json()).choices[0].message.content, 'anthropic-mock-ok')
+    const event = (await rw.activity()).events.find((e) => e.kind === 'inference' && e.status === 'complete')
+    assert.equal(event.provider, 'anthropic-api')
+    assert.equal(event.cost_basis, 'api')
+  } finally { rw.stop(); mock.server.close() }
+})
+
+test('pool honors the API stand-in cooldown on the next request', async () => {
+  const mock = await startMock({ failModel: 'claude-test' })
+  const rw = await boot({
+    pool: true,
+    route: { provider: 'anthropic', model: 'claude-test' },
+    env: { ROUTEWISE_ANTHROPIC_API_KEY: 'test-anthropic-key', ROUTEWISE_ANTHROPIC_BASE_URL: `http://127.0.0.1:${mock.port}` },
+  })
+  try {
+    await (await rw.ask()).text()
+    await (await rw.ask()).text()
+    assert.equal(mock.seen.filter((r) => r.body?.model === 'claude-test').length, 1,
+      'a cooling-down API key must not be retried under its subscription seat')
   } finally { rw.stop(); mock.server.close() }
 })
 

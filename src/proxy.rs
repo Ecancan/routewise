@@ -195,6 +195,7 @@ fn record_inference(
     latency: i64,
 ) {
     let (class, detail) = error.unwrap_or(("", String::new()));
+    let basis = if matches!(provider, "openai-api" | "anthropic-api") { "api" } else { basis };
     record(ledger::Event {
         session: &turn.sid,
         kind: "inference",
@@ -484,7 +485,7 @@ pub fn claude_pool_ok(cfg: &Value, decision: &Value, tools: bool) -> bool {
 
 /// Map an `anthropic` candidate onto the Claude Code worker transport.
 pub fn via_worker(entry: Value, cfg: &Value) -> Value {
-    if anthropic_direct(cfg) {
+    if anthropic_direct(cfg) || !claude_worker_ready(cfg) {
         return entry;
     }
     if util::get_str(&entry, "provider") == Some(CLAUDE_POOL_PROVIDER) {
@@ -582,6 +583,22 @@ pub fn real_limits(ttl: f64, providers: &[String]) -> Map<String, Value> {
     data
 }
 
+fn pool_available(p: &str, cfg: &Value, health: &auth_health::Health, claude_ok: bool, api_fallback: Option<&str>) -> bool {
+    let uses_worker = p == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) && claude_worker_ready(cfg);
+    if !uses_worker {
+        if let Some(api) = api_fallback {
+            return auth_health::is_available(api, health);
+        }
+    }
+    let own = auth_health::is_available(&pool_credential(cfg, p), health);
+    if p == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) {
+        return claude_ok
+            && auth_health::is_available(&pool_credential(cfg, claude_worker::PROVIDER), health)
+            && own;
+    }
+    own
+}
+
 type PoolPick = (pool::Candidate, String, Vec<Value>, String);
 
 /// Rank the whole pool, let Jev choose from a diverse shortlist.
@@ -608,17 +625,7 @@ fn pool_select(
     let health = auth_health::load();
     let claude_ok = claude_pool_ok(cfg, decision, tools);
     let available = |p: &str| -> bool {
-        let own = auth_health::is_available(&pool_credential(cfg, p), &health);
-        if p == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) {
-            // Served by the Claude Code worker: its own failures bench the Claude plan.
-            return claude_ok
-                && auth_health::is_available(
-                    &pool_credential(cfg, claude_worker::PROVIDER),
-                    &health,
-                )
-                && own;
-        }
-        own
+        pool_available(p, cfg, &health, claude_ok, providers::effective(p))
     };
     let wl = workload(decision);
     let limits = real_limits(120.0, &providers);
@@ -700,13 +707,15 @@ fn decision_chat_fn(
     model: &str,
     messages: Value,
 ) -> Result<(String, Value), Failure> {
+    let provider = providers::effective(provider).unwrap_or(provider);
     let result = subscription_completion(provider, model, &json!({"messages": messages}), None)?;
     let content = result
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    Ok((content, util::get(&result, "usage").clone()))
+    Ok((content, json!({"_routewise_provider": provider, "_routewise_model": model,
+        "usage": util::get(&result, "usage")})))
 }
 
 // ------------------------------------------------------------------ route decision
@@ -877,12 +886,15 @@ pub fn choose_route(
     });
     let decision = delegate_to_claude_worker(decision, cfg);
     // One ledger entry per real decision API response, including model selection.
-    for usage in &captured {
+    for captured in &captured {
+        let provider = util::get_str(captured, "_routewise_provider").unwrap_or("openrouter");
+        let model = util::get_str(captured, "_routewise_model").unwrap_or_else(|| s(cfg, "decision_model"));
+        let usage = if captured.get("_routewise_provider").is_some() { util::get(captured, "usage") } else { captured };
         record(ledger::Event {
             session: sid,
             kind: "decision",
-            provider: "openrouter",
-            model: s(cfg, "decision_model"),
+            provider,
+            model,
             workload: "routing",
             status: "complete",
             reason: s(&decision, "reason"),
@@ -1813,6 +1825,16 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
 #[cfg(test)]
 mod tests {
     #[test]
+    fn worker_cooldown_wins_over_an_unused_api_fallback() {
+        let cfg = json!({"claude_worker": {"enabled": true,
+            "binary": std::env::current_exe().unwrap().to_string_lossy()}});
+        assert!(claude_worker_ready(&cfg));
+        let mut health = auth_health::Health::new();
+        health.insert("claude-code".into(), json!({"ok": false, "retry_after": util::now() + 900.0}));
+        assert!(!pool_available("anthropic", &cfg, &health, true, Some("anthropic-api")));
+    }
+
+    #[test]
     fn heartbeat_relays_journal_as_reasoning_content() {
         let sid = format!("relay-{}", util::uuid_hex());
         let (sink, mut rx) = crate::server::Sink::new();
@@ -1905,7 +1927,8 @@ mod tests {
     fn delegate_skips_benched_worker() {
         let cfg = json!({
             "routes": {"subscription": [{"provider": "openai-codex", "model": "gpt"}]},
-            "claude_worker": {"enabled": true, "workloads": ["agentic"], "min_difficulty": "simple"}
+            "claude_worker": {"enabled": true, "workloads": ["agentic"], "min_difficulty": "simple",
+                "binary": std::env::current_exe().unwrap().to_string_lossy()}
         });
         let d = json!({"route": "subscription", "provider": "openai-codex", "model": "gpt",
                        "workload": "agentic", "difficulty": "moderate"});
