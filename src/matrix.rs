@@ -251,6 +251,28 @@ pub fn is_free_text_model(model: &Value) -> bool {
     })
 }
 
+// Resolve only exact Codex identities. Batch/free variants can share a
+// canonical slug with a differently priced endpoint.
+fn link_codex(subs: &mut Subs, catalog: &Value) {
+    let Some((_, rows)) = subs.iter_mut().find(|(p, _)| p == "openai-codex") else {
+        return;
+    };
+    for (name, slugs) in rows {
+        let id = format!("openai/{name}");
+        let entry = catalog["data"].as_array().into_iter().flatten()
+            .find(|m| m["id"] == id);
+        if let Some(m) = entry {
+            let slug = m["canonical_slug"].as_str()
+                .filter(|s| catalog::strip_date(s) == id).unwrap_or(&id);
+            *slugs = vec![slug.to_owned()];
+        }
+    }
+}
+
+fn exact_score(scores: &HashMap<String, f64>, slug: &str) -> Option<f64> {
+    scores.get(slug).or_else(|| scores.get(&catalog::strip_date(slug))).copied()
+}
+
 fn refresh_codex_models(subs: &mut Subs) {
     let Some(pos) = subs.iter().position(|(p, _)| p == "openai-codex") else {
         return;
@@ -366,6 +388,7 @@ pub fn build(key: &str) -> Result<Value, Failure> {
         .unwrap_or_default();
     let mut subs = pool_subscriptions();
     refresh_codex_models(&mut subs);
+    link_codex(&mut subs, &models);
     if !free_ids.is_empty() {
         let pos = match subs.iter().position(|(p, _)| p == "openrouter") {
             Some(p) => p,
@@ -403,7 +426,13 @@ pub fn build(key: &str) -> Result<Value, Failure> {
                     .collect();
                 let hits: Vec<f64> = slugs
                     .iter()
-                    .filter_map(|s| by_key.get(&catalog::normalize_model_key(s)).copied())
+                    .filter_map(|s| {
+                        if provider == "openai-codex" {
+                            exact_score(pct, s)
+                        } else {
+                            by_key.get(&catalog::normalize_model_key(s)).copied()
+                        }
+                    })
                     .collect();
                 if let Some(best) = hits.into_iter().reduce(f64::max) {
                     measured.push((workload, best));
@@ -746,6 +775,24 @@ pub fn cli(argv: &[String], key: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_codex_identity_uses_exact_live_catalog() {
+        let mut subs = vec![("openai-codex".into(), vec![("future".into(), vec![]), ("future-mini".into(), vec![])])];
+        let models = json!({"data":[
+            {"id":"openai/future:batch","canonical_slug":"openai/future-20260101"},
+            {"id":"other/future-mini"},
+            {"id":"openai/future","canonical_slug":"openai/future-20261201"}
+        ]});
+        link_codex(&mut subs, &models);
+        assert_eq!(subs[0].1[0].1, ["openai/future-20261201"]);
+        assert!(subs[0].1[1].1.is_empty());
+        let slug = &subs[0].1[0].1[0];
+        let mut scores = HashMap::from([("openai/future-20260101".into(), 0.5)]);
+        assert_eq!(exact_score(&scores, slug), None);
+        scores.insert(slug.clone(), 0.9);
+        assert_eq!(exact_score(&scores, slug), Some(0.9));
+    }
 
     #[test]
     fn vision_matches_catalog_identity_not_family() {
