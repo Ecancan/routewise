@@ -527,44 +527,42 @@ fn image_url(part: &Value) -> String {
     }
 }
 
-fn user_input(content: &Value) -> Vec<Value> {
-    let mut out = Vec::new();
-    let text = content_text(content);
-    if !text.is_empty() {
-        out.push(json!({"type": "text", "text": text, "text_elements": []}));
-    }
-    if let Value::Array(parts) = content {
-        for p in parts {
-            let url = image_url(p);
-            if !url.is_empty() {
-                out.push(json!({"type": "image", "url": url}));
-            }
+// Keep the same block order for turn/start and history replay.
+fn ordered_user_blocks(content: &Value, history: bool) -> Vec<Value> {
+    let parts = content.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(content));
+    parts.iter().filter_map(|part| {
+        if part["type"] == "image_url" {
+            let url = image_url(part);
+            if url.is_empty() { return None; }
+            return Some(if history {
+                json!({"type":"input_image", "image_url":url})
+            } else {
+                json!({"type":"image", "url":url})
+            });
         }
-    }
-    out
+        let text = part.as_str().or_else(|| part["text"].as_str())?;
+        if text.is_empty() { return None; }
+        Some(if history {
+            json!({"type":"input_text", "text":text})
+        } else {
+            json!({"type":"text", "text":text, "text_elements":[]})
+        })
+    }).collect()
+}
+
+fn user_input(content: &Value) -> Vec<Value> {
+    ordered_user_blocks(content, false)
 }
 
 fn message_item(role: &str, content: &Value) -> Option<Value> {
-    let mut parts = Vec::new();
-    let text = content_text(content);
-    if !text.is_empty() {
-        let kind = if role == "assistant" {
-            "output_text"
-        } else {
-            "input_text"
-        };
-        parts.push(json!({"type": kind, "text": text}));
-    }
-    if role == "user" {
-        if let Value::Array(items) = content {
-            for p in items {
-                let url = image_url(p);
-                if !url.is_empty() {
-                    parts.push(json!({"type": "input_image", "image_url": url}));
-                }
-            }
-        }
-    }
+    let parts = if role == "user" {
+        ordered_user_blocks(content, true)
+    } else {
+        let text = content_text(content);
+        if text.is_empty() { return None; }
+        let kind = if role == "assistant" { "output_text" } else { "input_text" };
+        vec![json!({"type": kind, "text": text})]
+    };
     (!parts.is_empty()).then(|| json!({"type": "message", "role": role, "content": parts}))
 }
 
@@ -725,6 +723,17 @@ pub fn fetch_rate_limits() -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordered_user_images() {
+        let input = json!([{"type":"text","text":"a"}, {"type":"image_url","image_url":{"url":"u"}},
+                           {"type":"text","text":"b"}]);
+        assert_eq!(user_input(&input), vec![json!({"type":"text","text":"a","text_elements":[]}),
+            json!({"type":"image","url":"u"}), json!({"type":"text","text":"b","text_elements":[]})]);
+        assert_eq!(message_item("user", &input).unwrap()["content"], json!([
+            {"type":"input_text","text":"a"}, {"type":"input_image","image_url":"u"},
+            {"type":"input_text","text":"b"}]));
+    }
+
     #[test]
     fn client_tools_note_only_with_tools() {
         let plain = serde_json::json!({"messages":[{"role":"system","content":"S"}]});

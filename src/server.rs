@@ -493,6 +493,11 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
         return Ok(());
     }
     if req.path == "/v1/chat/completions" {
+        let mut body = body;
+        if let Err(reason) = crate::vision::normalize(&mut body) {
+            sink.error(400, reason);
+            return Ok(());
+        }
         return proxy::chat(app, req, body, sink);
     }
     sink.error(404, "not found");

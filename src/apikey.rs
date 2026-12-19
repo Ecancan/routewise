@@ -103,10 +103,16 @@ fn text_of(content: &Value) -> String {
     }
 }
 
-fn image_block(url: &str) -> Option<Value> {
+pub(crate) fn image_block(url: &str) -> Option<Value> {
+    use base64::Engine;
     if let Some(rest) = url.strip_prefix("data:") {
         let (meta, data) = rest.split_once(',')?;
         let media = meta.strip_suffix(";base64")?;
+        if !matches!(media, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
+            || data.is_empty() || base64::engine::general_purpose::STANDARD.decode(data).is_err()
+        {
+            return None;
+        }
         return Some(json!({"type": "image",
             "source": {"type": "base64", "media_type": media, "data": data}}));
     }
@@ -126,7 +132,8 @@ fn user_blocks(content: &Value) -> Vec<Value> {
                     .filter(|t| !t.is_empty())
                     .map(|t| json!({"type": "text", "text": t})),
                 "image_url" => {
-                    let url = p.pointer("/image_url/url").and_then(Value::as_str)?;
+                    let image = p.get("image_url")?;
+                    let url = image.as_str().or_else(|| image.get("url")?.as_str())?;
                     image_block(url)
                 }
                 _ => None,
@@ -372,6 +379,21 @@ pub fn verify(api: Api, key: &str) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn anthropic_image_sources() {
+        let body = json!({"messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":"data:image/webp;base64,AAAA"},
+            {"type":"text","text":"compare"},
+            {"type":"image_url","image_url":{"url":"https://example.org/a"}}]}]});
+        let req = to_anthropic_request(&body, "claude-x");
+        assert_eq!(req["messages"][0]["content"], json!([
+            {"type":"image","source":{"type":"base64","media_type":"image/webp","data":"AAAA"}},
+            {"type":"text","text":"compare"},
+            {"type":"image","source":{"type":"url","url":"https://example.org/a"}}]));
+        assert!(image_block("data:text/plain;base64,AAAA").is_none());
+        assert!(image_block("data:image/png;base64,!").is_none());
+    }
+
     use super::*;
 
     #[test]

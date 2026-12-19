@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState, type ReactNode } from 'react'
 import { ChevronDown, CircleAlert, Laptop, Search, Server, X } from 'lucide-react'
+import { visionCount } from '@/lib/vision'
 import { api } from '@/api/client'
 import type { ActivityFilters, ActivityResponse, ClientModelRow, RecentEvent } from '@/api/types'
 import { Button } from '@/components/ui/button'
@@ -436,7 +437,8 @@ function ClientsPanel({
 }
 
 function EventRow({ event, onClient, onDetails }: { event: RecentEvent; onClient: () => void; onDetails: () => void }) {
-  const reason = event.reason || event.model_reason || ''
+  const images = visionCount(event.model_reason)
+  const reason = images ? event.model_reason : event.reason || event.model_reason || ''
   return (
     <TableRow>
       <TableCell className="pl-5 font-mono text-[12px] text-muted-foreground tabular">{formatTimestamp(event.ts)}</TableCell>
@@ -458,7 +460,17 @@ function EventRow({ event, onClient, onDetails }: { event: RecentEvent; onClient
         {reason ? (
           <Tooltip>
             <TooltipTrigger asChild>
-              <span className="block truncate text-[13px] text-subtle">{reason}</span>
+              <span className="flex items-center gap-2 text-[13px] text-subtle">
+                {images > 0 && (
+                  <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
+                    Vision · {images} {images === 1 ? 'image' : 'images'}
+                  </span>
+                )}
+                <span className="min-w-0">
+                  {images > 0 && event.reason && <span className="block truncate">{event.reason}</span>}
+                  <span className="block truncate">{reason}</span>
+                </span>
+              </span>
             </TooltipTrigger>
             <TooltipContent className="max-w-sm">
               {event.route ? <p>Lane: {event.route}</p> : null}

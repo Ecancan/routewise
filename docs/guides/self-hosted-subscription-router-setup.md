@@ -364,8 +364,9 @@ register_provider(ProviderProfile(
     base_url="https://<router-host>.<tailnet>.ts.net/v1", auth_type="api_key",
     env_vars=("ROUTEWISE_REMOTE_API_KEY",),
     supports_health_check=False, supports_model_listing=False,
+    supports_vision=True,
     fallback_models=("auto",),
-    model_capabilities={"auto": {"supports_tools": True, "context_window": 100000}},
+    model_capabilities={"auto": {"supports_tools": True, "supports_vision": True, "context_window": 100000}},
 ))
 ```
 
@@ -404,11 +405,13 @@ Add a provider to `~/.config/opencode/opencode.json` (OpenCode 2.4+):
         "apiKey": "{file:~/.config/routewise/remote-token}",
         "timeout": false
       },
-      "models": { "auto": { "name": "Auto", "tool_call": true } }
+      "models": { "auto": { "name": "Auto", "tool_call": true, "attachment": true, "modalities": {"input": ["text", "image"], "output": ["text"]} } }
     }
   }
 }
 ```
+
+[Existing installations: opt in to image input](../../integrations/vision.md).
 
 Run `opencode models | grep routewise` and select `routewise/auto`.
 

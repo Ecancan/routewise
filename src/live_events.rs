@@ -248,6 +248,20 @@ pub fn codex(sid: &str, kind: &str, detail: Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_bytes_never_reach_journal() {
+        let sid = util::uuid_hex();
+        let url = "data:image/png;base64,U0VDUkVU";
+        claude(&sid, "stream", json!({"parts":[{"type":"tool_call","name":"Read","input":url}],
+            "tool_results":[{"content":[{"type":"image","source":{"data":"U0VDUkVU"}}]}]}));
+        codex(&sid, "item/started", json!({"item":{"type":"userMessage","content":[{"type":"image","url":url}]}}));
+        codex(&sid, "item/completed", json!({"item":{"type":"imageView","result":url}}));
+        let raw = fs::read_to_string(file_for(&sid)).unwrap();
+        assert!(raw.contains("Read") && raw.contains("imageView"));
+        assert!(!raw.contains("U0VDUkVU") && !raw.contains("data:image"));
+        let _ = fs::remove_file(file_for(&sid));
+    }
+
     use super::*;
 
     #[test]

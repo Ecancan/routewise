@@ -155,6 +155,16 @@ fn has(list: &Value, item: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn accepts_images(model: &Value) -> bool {
+    has(&model["architecture"]["input_modalities"], "image")
+}
+
+fn with_vision(model: &Value) -> Value {
+    let mut row = model.clone();
+    row["vision"] = json!(accepts_images(model));
+    row
+}
+
 fn ctx_len(model: &Value) -> f64 {
     util::num(util::get(model, "context_length")).unwrap_or(0.0)
 }
@@ -200,7 +210,7 @@ pub fn free_models(
         if ctx_len(model) < minimum_context {
             continue;
         }
-        eligible.push(model.clone());
+        eligible.push(with_vision(model));
     }
     Ok(eligible)
 }
@@ -321,7 +331,7 @@ pub fn openrouter_models(
         {
             continue;
         }
-        eligible.push(model.clone());
+        eligible.push(with_vision(model));
     }
     let (scores, _) = benchmark_scores(key, workload);
     let by_key = index_scores_by_key(&scores);
@@ -460,6 +470,19 @@ pub fn openrouter_limits(key: &str, ttl: f64) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_requires_image_input() {
+        for (architecture, expected) in [
+            (json!({"input_modalities":["text","image"]}), true),
+            (json!({"input_modalities":["text"],"output_modalities":["image"]}), false),
+            (json!({"input_modalities":"image"}), false),
+            (Value::Null, false),
+        ] {
+            let row = with_vision(&json!({"id":"vision:free", "architecture":architecture}));
+            assert_eq!(row["vision"], expected);
+        }
+    }
 
     #[test]
     fn normalizes_model_keys() {

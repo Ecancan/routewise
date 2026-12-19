@@ -41,6 +41,7 @@ mod router;
 mod server;
 mod skill_bridge;
 mod util;
+mod vision;
 mod validate;
 
 use std::sync::Arc;

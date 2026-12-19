@@ -20,5 +20,6 @@ register_provider(ProviderProfile(
     base_url="http://127.0.0.1:8766/v1", auth_type="api_key",
     env_vars=("ROUTEWISE_API_KEY",),
     supports_health_check=False, supports_model_listing=False,
-    fallback_models=("auto",), model_capabilities={"auto": {"supports_tools": True, "context_window": 100000}},
+    supports_vision=True,
+    fallback_models=("auto",), model_capabilities={"auto": {"supports_tools": True, "supports_vision": True, "context_window": 100000}},
 ))

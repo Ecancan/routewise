@@ -8,7 +8,7 @@ use crate::http::{Failure, Kind, Request};
 use crate::server::{App, Req, Sink};
 use crate::{
     auth_health, catalog, claude_usage, claude_worker, clients, codex, credentials, custom, go, handoff, info,
-    ledger, live_events, management, matrix, paths, pool, providers, router, util, warn,
+    ledger, live_events, management, matrix, paths, pool, providers, router, util, vision, warn,
 };
 use axum::http::HeaderMap;
 use regex::Regex;
@@ -306,6 +306,60 @@ fn messages(body: &Value) -> &[Value] {
         .unwrap_or(&[])
 }
 
+// Requirements come from all normalized messages, never from caller routing flags.
+struct Images {
+    count: usize,
+    inline: bool,
+}
+
+impl Images {
+    fn new(body: &Value) -> Self {
+        let count = vision::count(body);
+        let inline = messages(body).iter()
+            .filter_map(|m| m["content"].as_array()).flatten()
+            .filter(|p| s(p, "type") == "image_url")
+            .filter(|p| s(&p["image_url"], "url").starts_with("data:image/"))
+            .count() == count;
+        Self { count, inline }
+    }
+
+    fn required(&self) -> bool { self.count > 0 }
+
+    fn prompt(&self, text: String) -> String {
+        if self.required() { format!("[vision images={}]", self.count) } else { text }
+    }
+
+    fn transport_ok(&self, provider: &str, cfg: &Value) -> bool {
+        self.inline || !(provider == claude_worker::PROVIDER ||
+            (provider == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) && claude_worker_ready(cfg)))
+    }
+
+    fn allows(&self, entry: &Value, rows: &[Value], cfg: &Value) -> bool {
+        if !self.required() { return true; }
+        let provider = s(entry, "provider");
+        let model = s(entry, "model");
+        self.transport_ok(provider, cfg) && !model.is_empty() && rows.iter().any(|row| {
+            s(row, "provider") == pool_provider(provider) && s(row, "model") == model
+                && row["available"] != false && pool::supports_vision(row)
+        })
+    }
+
+    fn mark(&self, decision: &mut Value) {
+        if self.required() {
+            let reason = format!("{}; vision images={}", s(decision, "model_reason"), self.count);
+            decision["model_reason"] = json!(reason);
+        }
+    }
+
+    fn detail(&self, failure: &Failure, target: Option<&str>) -> String {
+        if self.required() { error_class(failure).to_string() } else { error_detail(failure, target) }
+    }
+}
+
+fn no_vision() -> Failure {
+    Failure::runtime("No eligible vision model for this request")
+}
+
 fn tools_required(body: &Value) -> bool {
     util::truthy(util::get(body, "tools"))
 }
@@ -321,12 +375,13 @@ fn req_str<'a>(v: &'a Value, key: &str) -> Result<&'a str, Failure> {
 }
 
 /// Discover eligible models, then ask Jev to choose a validated ID.
-pub fn select_upstream(
+fn select_upstream(
     prompt: &str,
     decision: &Value,
     cfg: &Value,
     key: &str,
     tools: bool,
+    images: &Images,
     sink: router::UsageSink<'_>,
 ) -> Result<(String, String), Failure> {
     let route_name = req_str(decision, "route")?;
@@ -358,7 +413,11 @@ pub fn select_upstream(
                 catalog::benchmark_scores(key, wl)
             };
             let by_key = catalog::index_scores_by_key(&scores);
+            let rows = if images.required() { matrix_rows(cfg)? } else { Vec::new() };
             for (name, info) in models {
+                if !images.allows(&json!({"provider":provider, "model":name}), &rows, cfg) {
+                    continue;
+                }
                 let desc = match util::get(&info, "description") {
                     v if util::truthy(v) => v
                         .as_str()
@@ -389,6 +448,7 @@ pub fn select_upstream(
             let metric = catalog::benchmark(wl).1;
             let by_key = catalog::index_scores_by_key(&scores);
             for model in &models {
+                if images.required() && !pool::supports_vision(model) { continue; }
                 let (input, output) = catalog::price(model);
                 let score = match catalog::catalog_score(&by_key, model) {
                     Some(v) => format!("{}={}", metric, util::fmt_g(v)),
@@ -413,6 +473,7 @@ pub fn select_upstream(
         // Other subscription credentials expose exactly the one model their plan grants.
         _ => return Ok((fallback.to_string(), "fixed_subscription_model".into())),
     }
+    if images.required() && choices.is_empty() { return Err(no_vision()); }
     Ok(router::select_candidate(
         prompt,
         &choices,
@@ -609,6 +670,7 @@ fn pool_select(
     key: &str,
     sink: router::UsageSink<'_>,
     tools: bool,
+    images: &Images,
 ) -> Result<Option<PoolPick>, Failure> {
     let rows = matrix_rows(cfg)?;
     let now = util::now();
@@ -625,7 +687,7 @@ fn pool_select(
     let health = auth_health::load();
     let claude_ok = claude_pool_ok(cfg, decision, tools);
     let available = |p: &str| -> bool {
-        pool_available(p, cfg, &health, claude_ok, providers::effective(p))
+        images.transport_ok(p, cfg) && pool_available(p, cfg, &health, claude_ok, providers::effective(p))
     };
     let wl = workload(decision);
     let limits = real_limits(120.0, &providers);
@@ -633,6 +695,7 @@ fn pool_select(
         wl,
         util::str_or(decision, "difficulty", "moderate"),
         &rows,
+        images.required(),
         cfg,
         &shares,
         &limits,
@@ -731,13 +794,15 @@ pub fn choose_route(
     turn_id: &str,
     client: &Value,
 ) -> Result<Value, Failure> {
+    let images = Images::new(body);
     let users: Vec<String> = messages(body)
         .iter()
         .filter(|m| util::get_str(m, "role") == Some("user"))
         .map(user_text)
         .collect();
-    let latest = users.last().cloned().unwrap_or_default();
-    let prior = states.get(sid).cloned();
+    let latest = images.prompt(users.last().cloned().unwrap_or_default());
+    // Never reuse text affinity for images, or a prior image decision for text.
+    let prior = states.get(sid).filter(|p| !images.required() && p["vision"] != true).cloned();
     let mut prior_failure_count = prior
         .as_ref()
         .and_then(|p| util::num(util::get(p, "failure_count")))
@@ -795,7 +860,7 @@ pub fn choose_route(
         .unwrap_or(Value::Null);
     if pool_mode(cfg) {
         // Every new user prompt is re-decided across the whole pool.
-        let selected = match pool_select(&latest, &decision, cfg, key, &mut cap, tools) {
+        let selected = match pool_select(&latest, &decision, cfg, key, &mut cap, tools, &images) {
             Ok(s) => s,
             Err(e) => {
                 warn!(
@@ -834,16 +899,47 @@ pub fn choose_route(
                 .cloned()
                 .ok_or_else(|| key_error("model"))?;
             decision["reason"] = json!("all_subscriptions_unavailable");
-            let (m, r) = select_upstream(&latest, &decision, cfg, key, tools, &mut cap)?;
-            decision["model"] = json!(m);
-            decision["model_reason"] = json!(r);
+            if cfg["fallback_free_only"] != true {
+                let (m, r) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap)?;
+                decision["model"] = json!(m);
+                decision["model_reason"] = json!(r);
+            }
+        }
+    } else if images.required() {
+        // Legacy: validate the selected catalog model or fixed seat, then try
+        // compatible configured subscriptions before falling back to budget.
+        let rows = matrix_rows(cfg).unwrap_or_default();
+        let free_budget = cfg["fallback_free_only"] == true && decision["route"] == "budget";
+        if !free_budget {
+            let selected = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap);
+            if let Ok((model, reason)) = &selected {
+                decision["model"] = json!(model);
+                decision["model_reason"] = json!(reason);
+            }
+            if selected.is_err() || (decision["provider"] != "openrouter"
+                && !images.allows(&decision, &rows, cfg)) {
+                let subs = &cfg["routes"]["subscription"];
+                let mut eligible = subs.as_array().cloned().unwrap_or_else(|| vec![subs.clone()]);
+                eligible.retain(|c| images.allows(c, &rows, cfg));
+                let filtered = json!({"routes":{"subscription":eligible}});
+                if let Ok((seat, true)) = router::pick_subscription(&filtered, None) {
+                    decision["route"] = json!("subscription");
+                    decision["provider"] = seat["provider"].clone();
+                    decision["model"] = seat["model"].clone();
+                    decision["model_reason"] = json!("vision_subscription");
+                } else if cfg["fallback_free_only"] == true {
+                    decision["route"] = json!("budget");
+                } else {
+                    return Err(no_vision());
+                }
+            }
         }
     } else if prior.is_some()
         && util::get_str(&decision, "reason") == Some("same_task")
         && util::get(&decision, "provider") == util::get(&prior_decision, "provider")
     {
         if failure_signal {
-            let (m, r) = select_upstream(&latest, &decision, cfg, key, tools, &mut cap)?;
+            let (m, r) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap)?;
             decision["model"] = json!(m);
             decision["model_reason"] = json!(r);
         } else {
@@ -851,7 +947,7 @@ pub fn choose_route(
             decision["model_reason"] = json!("same_task");
         }
     } else {
-        match select_upstream(&latest, &decision, cfg, key, tools, &mut cap) {
+        match select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap) {
             Ok((m, r)) => {
                 decision["model"] = json!(m);
                 decision["model_reason"] = json!(r);
@@ -869,7 +965,7 @@ pub fn choose_route(
                 decision["provider"] = route["provider"].clone();
                 decision["model"] = route["model"].clone();
                 decision["model_reason"] = json!("catalog_unavailable");
-                let (m, _) = select_upstream(&latest, &decision, cfg, key, tools, &mut cap)?;
+                let (m, _) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap)?;
                 decision["model"] = json!(m);
             }
         }
@@ -884,7 +980,19 @@ pub fn choose_route(
     } else {
         0
     });
-    let decision = delegate_to_claude_worker(decision, cfg);
+    if images.required() {
+        let rows = matrix_rows(cfg).unwrap_or_default();
+        let delegated = delegate_to_claude_worker(decision.clone(), cfg);
+        if images.allows(&delegated, &rows, cfg) {
+            decision = delegated;
+        }
+        if let Some(chain) = decision["alternatives"].as_array_mut() {
+            chain.retain(|c| images.allows(c, &rows, cfg));
+        }
+        images.mark(&mut decision);
+    } else {
+        decision = delegate_to_claude_worker(decision, cfg);
+    }
     // One ledger entry per real decision API response, including model selection.
     for captured in &captured {
         let provider = util::get_str(captured, "_routewise_provider").unwrap_or("openrouter");
@@ -913,10 +1021,18 @@ pub fn choose_route(
         .unwrap_or(json!(""));
     states.insert(
         sid.into(),
-        json!({"decision": decision, "last_user": latest, "task": task,
+        json!({"decision": decision, "last_user": latest, "vision": images.required(), "task": task,
                "failure_count": decision.get("failure_count").cloned().unwrap_or(json!(0))}),
     );
     Ok(decision)
+}
+
+fn request_context(body: &Value) -> f64 {
+    // Conservative bound, including tools and the requested output budget.
+    let max_tokens = util::num(util::get(body, "max_tokens"))
+        .filter(|n| *n != 0.0)
+        .unwrap_or(4096.0);
+    vision::context(body) + max_tokens.trunc()
 }
 
 /// Jev chooses only live, zero-priced candidates; no paid escape hatch.
@@ -933,12 +1049,11 @@ pub fn free_fallback(
         .find(|m| util::get_str(m, "role") == Some("user"))
         .map(user_text)
         .unwrap_or_default();
-    // Conservative bound, including tools and the requested output budget.
-    let max_tokens = util::num(util::get(body, "max_tokens"))
-        .filter(|n| *n != 0.0)
-        .unwrap_or(4096.0);
-    let context = util::char_len(&util::py_dumps(body, false, false)) as f64 + max_tokens.trunc();
+    let images = Images::new(body);
+    let prompt = images.prompt(prompt);
+    let context = request_context(body);
     let mut candidates = catalog::free_models(key, tools_required(body), context)?;
+    if images.required() { candidates.retain(pool::supports_vision); }
     if candidates.is_empty() {
         return Err(Failure::runtime(
             "No verified free model matches this request; paid fallback blocked",
@@ -1210,11 +1325,14 @@ impl Exec<'_> {
     /// finally degrading to the budget route. `Ok(None)` when OpenRouter already replied.
     fn run_subscription(&self, mut decision: Value) -> Result<Option<Value>, Failure> {
         let cfg = self.cfg;
+        let images = Images::new(self.body);
+        let rows = if images.required() { matrix_rows(cfg)? } else { Vec::new() };
         let raw = match util::get(&decision, "alternatives") {
             v if util::truthy(v) => v.clone(),
             _ => util::get(util::get(cfg, "routes"), "subscription").clone(),
         };
-        let candidates: Vec<Value> = raw.as_array().cloned().unwrap_or_else(|| vec![raw.clone()]);
+        let mut candidates: Vec<Value> = raw.as_array().cloned().unwrap_or_else(|| vec![raw.clone()]);
+        candidates.retain(|c| images.allows(c, &rows, cfg));
         let mut tried: Vec<String> = Vec::new();
         // After a failover the next model gets a compressed handoff instead of a cold start.
         let mut handoff_body: Option<Value> = None;
@@ -1231,6 +1349,10 @@ impl Exec<'_> {
             if let Some(api) = providers::effective(&seat) {
                 decision["provider"] = json!(api);
                 decision["model_reason"] = json!(format!("api_key_for_{}", seat));
+            }
+            if !images.allows(&decision, &rows, cfg) { return Err(no_vision()); }
+            if !s(&decision, "model_reason").contains("vision images=") {
+                images.mark(&mut decision);
             }
             let provider = s(&decision, "provider").to_string();
             let model = s(&decision, "model").to_string();
@@ -1312,7 +1434,7 @@ impl Exec<'_> {
                 "error",
                 None,
                 "subscription",
-                Some((error_class(&exc), error_detail(&exc, Some(&target)))),
+                Some((error_class(&exc), images.detail(&exc, Some(&target)))),
                 elapsed_ms(started),
             );
             if exc
@@ -1328,7 +1450,7 @@ impl Exec<'_> {
             let code = exc
                 .status
                 .map(|c| c.to_string())
-                .unwrap_or_else(|| util::take_chars(&exc.message, 200));
+                .unwrap_or_else(|| error_class(&exc).to_string());
             if let Some(next) = remaining.first() {
                 warn!(
                     LOG,
@@ -1348,6 +1470,8 @@ impl Exec<'_> {
                 );
                 let (np, nm) = (s(next, "provider").to_string(), s(next, "model").to_string());
                 let np = if np == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) { claude_worker::PROVIDER.to_string() } else { np };
+                // Compression can strip image parts or expose them to a text-only summarizer.
+                if images.required() { continue; }
                 let prepared = if util::truthy(util::get(body, "stream")) {
                     with_heartbeat(body, self.sink, &self.turn.sid, || {
                         handoff::prepare(cfg, body, &self.turn.sid, &provider, &np, &nm)
@@ -1392,6 +1516,12 @@ impl Exec<'_> {
                     ],
                 )
             };
+            if images.required() && !free_only {
+                let (model, reason) = select_upstream(&images.prompt(String::new()), &decision,
+                    cfg, self.key, tools_required(body), &images, &mut |_| {})?;
+                decision["model"] = json!(model);
+                decision["model_reason"] = json!(reason);
+            }
             let degraded = Exec { cfg: self.cfg, key: self.key, body, turn: self.turn, sink: self.sink };
             degraded.openrouter(decision)?;
             return Ok(None);
@@ -1400,7 +1530,11 @@ impl Exec<'_> {
 
     /// Relay to OpenRouter (streaming or not), retrying the next free model when allowed.
     fn openrouter(&self, mut decision: Value) -> Result<(), Failure> {
+        let images = Images::new(self.body);
         loop {
+            if !s(&decision, "model_reason").contains("vision images=") {
+                images.mark(&mut decision);
+            }
             let model = s(&decision, "model").to_string();
             let mut started = false;
             let mut usage: Option<Value> = None;
@@ -1453,7 +1587,7 @@ impl Exec<'_> {
                 "error",
                 usage.as_ref(),
                 cost_basis(usage.as_ref()),
-                Some((class, error_detail(&exc, None))),
+                Some((class, images.detail(&exc, None))),
                 elapsed_ms(t0),
             );
             let code = if exc.kind == Kind::Http {
@@ -1506,6 +1640,12 @@ impl Exec<'_> {
         }
         let mut outbound = self.body.as_object().cloned().unwrap_or_default();
         outbound.insert("model".into(), json!(model));
+        let images = Images::new(self.body);
+        if images.required() {
+            for field in ["models", "route", "plugins", "transforms", "provider"] {
+                outbound.remove(field);
+            }
+        }
         if util::get(self.cfg, "fallback_free_only") == &Value::Bool(true)
             && s(decision, "route") == "budget"
         {
@@ -1518,8 +1658,9 @@ impl Exec<'_> {
                     &mut |_| {},
                 )?));
             }
-            let allowed = catalog::free_models(key, tools_required(self.body), 0.0)?;
-            if !allowed.iter().any(|m| s(m, "id") == model) {
+            let context = if images.required() { request_context(self.body) } else { 0.0 };
+            let allowed = catalog::free_models(key, tools_required(self.body), context)?;
+            if !allowed.iter().any(|m| s(m, "id") == model && (!images.required() || pool::supports_vision(m))) {
                 return Err(Failure::runtime(
                     "Free model price/availability changed; paid fallback blocked",
                 ));
@@ -1687,7 +1828,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                 sink.send_json(200, &out);
             }
             "/v1/models" => {
-                sink.send_json(200, &json!({"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "routewise"}]}))
+                sink.send_json(200, &json!({"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "routewise", "input_modalities": ["text", "image"]}]}))
             }
             p if p.starts_with("/api/limits") => {
                 let mut providers: Vec<String> = util::get(util::get(&cfg, "pool"), "target_share")
@@ -1766,7 +1907,7 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
     }
     let cfg = app.cfg();
     let key = app.key();
-    let eval_ctx = live_observe(&sid, msgs, &cfg);
+    let eval_ctx = if vision::count(&body) == 0 { live_observe(&sid, msgs, &cfg) } else { None };
     let decision = {
         let _guard = app.lock.lock().unwrap_or_else(|e| e.into_inner());
         // Lazy matrix refresh: a stale matrix is rebuilt in the background.
@@ -1828,6 +1969,37 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vision_history_is_metadata_only_even_on_errors() {
+        let body = json!({"messages":[
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/private"}}]},
+            {"role":"user","content":"secret"}
+        ]});
+        let images = Images::new(&body);
+        assert_eq!(images.prompt("secret".into()), "[vision images=1]");
+        let mut decision = json!({"model_reason":"retry"});
+        images.mark(&mut decision);
+        assert_eq!(decision["model_reason"], "retry; vision images=1");
+        let err = Failure::runtime("https://example.org/private data:image/png;base64,AAAA");
+        assert_eq!(images.detail(&err, None), "internal");
+        assert!(!images.transport_ok(claude_worker::PROVIDER, &json!({})));
+    }
+
+    #[test]
+    fn vision_retries_require_exact_model_and_transport() {
+        let cfg = json!({});
+        let rows = vec![json!({"provider":"anthropic","model":"claude-a","vision":true})];
+        let worker = json!({"provider":"claude-code","model":"claude-a"});
+        let images = Images::new(&json!({"messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+        ]}]}));
+        assert!(images.required());
+        assert!(images.allows(&worker, &rows, &cfg));
+        assert!(!images.allows(&worker, &[], &cfg));
+        assert!(!images.allows(&json!({"provider":"anthropic","model":"claude-b"}), &rows, &cfg));
+        assert!(!images.allows(&json!({"provider":"opencode-go","model":"claude-a"}), &rows, &cfg));
+    }
+
     #[test]
     fn worker_cooldown_wins_over_an_unused_api_fallback() {
         let cfg = json!({"claude_worker": {"enabled": true,
