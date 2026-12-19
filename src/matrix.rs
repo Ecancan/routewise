@@ -274,6 +274,29 @@ fn refresh_codex_models(subs: &mut Subs) {
     }
 }
 
+// Keep provider namespaces and variants intact: benchmark normalization can
+// conflate a free endpoint with a different paid model.
+fn row_vision(
+    index: &HashMap<&str, bool>,
+    provider: &str,
+    model: &str,
+    slugs: &[String],
+) -> bool {
+    if provider == "openai-codex" {
+        // Newly discovered Codex IDs may not have benchmark slugs yet.
+        if let Some(&vision) = index.get(format!("openai/{model}").as_str()) {
+            return vision;
+        }
+    } else if let Some(&vision) = index.get(model) {
+        return vision;
+    }
+    slugs.iter().find_map(|slug| {
+        index.get(slug.as_str())
+            .or_else(|| index.get(catalog::strip_date(slug).as_str()))
+            .copied()
+    }).unwrap_or(false)
+}
+
 /// Build `capability_matrix.{json,md}` from live OpenRouter benchmarks and pricing.
 pub fn build(key: &str) -> Result<Value, Failure> {
     if key.is_empty() {
@@ -303,6 +326,7 @@ pub fn build(key: &str) -> Result<Value, Failure> {
     let mut pricing: HashMap<String, f64> = HashMap::new();
     let mut free_ids: BTreeSet<String> = BTreeSet::new();
     let models = catalog::fetch("https://openrouter.ai/api/v1/models", key)?;
+    let mut vision = HashMap::new();
     let openrouter_ids: Vec<String> = util::get(&models, "data")
         .as_array()
         .into_iter()
@@ -310,6 +334,9 @@ pub fn build(key: &str) -> Result<Value, Failure> {
         .filter_map(|m| util::get_str(m, "id").map(str::to_string))
         .collect();
     for model in util::get(&models, "data").as_array().into_iter().flatten() {
+        if let Some(id) = util::get_str(model, "id").filter(|id| !id.is_empty()) {
+            vision.insert(id, catalog::accepts_images(model));
+        }
         let (p, c) = catalog::price(model);
         if p.is_finite() && p >= 0.0 && c >= 0.0 {
             let id = util::str_or(model, "id", "").to_string();
@@ -412,6 +439,7 @@ pub fn build(key: &str) -> Result<Value, Failure> {
                 .unwrap_or(json!(""));
             rows.push(json!({
                 "provider": provider, "model": model, "available": ok, "probe_error": err,
+                "vision": row_vision(&vision, provider, model, slugs),
                 "benchmark_slugs": slugs, "quality": quality, "imputed": imputed,
                 "blended_usd_per_m": price.map(|p| util::round_to(p, 4)),
             }));
@@ -718,6 +746,23 @@ pub fn cli(argv: &[String], key: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_matches_catalog_identity_not_family() {
+        let index = HashMap::from([
+            ("openai/new", true),
+            ("anthropic/claude-5.5", true),
+            ("vendor/go", true),
+            ("vendor/go:free", false),
+        ]);
+        assert!(row_vision(&index, "openai-codex", "new", &[]));
+        assert!(row_vision(&index, "anthropic", "claude-5-5", &["anthropic/claude-5.5-20260921".into()]));
+        for provider in ["opencode-go", "opencode-console"] {
+            assert!(row_vision(&index, provider, "go", &["vendor/go-20261013".into()]));
+        }
+        assert!(!row_vision(&index, "openrouter", "vendor/go:free", &[]));
+        assert!(!row_vision(&index, "openai-codex", "new-mini", &[]));
+    }
 
     #[test]
     fn percentile_ranks() {

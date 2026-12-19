@@ -328,7 +328,17 @@ fn fingerprint(messages: &[Value]) -> String {
     let seen: Vec<Value> = messages
         .iter()
         .filter(|m| !matches!(util::str_or(m, "role", ""), "system" | "developer"))
-        .map(|m| json!([util::get(m, "role"), util::take_chars(text(m).trim(), 200)]))
+        .map(|m| {
+            let mut entry = vec![m["role"].clone(), json!(util::take_chars(text(m).trim(), 200))];
+            for (index, part) in m["content"].as_array().into_iter().flatten().enumerate() {
+                if part["type"] == "image_url" {
+                    let image = &part["image_url"];
+                    let url = image.as_str().or_else(|| image["url"].as_str()).unwrap_or("");
+                    entry.push(json!([index, util::sha256_hex(url.as_bytes())]));
+                }
+            }
+            Value::Array(entry)
+        })
         .collect();
     util::sha256_hex(util::py_dumps(&Value::Array(seen), false, false).as_bytes())
 }
@@ -444,6 +454,33 @@ pub fn complete(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Val
     outcome
 }
 
+fn worker_input(messages: &[Value], prompt: String, args: &mut Vec<String>) -> Result<String, Failure> {
+    let mut blocks = Vec::new();
+    for msg in messages.iter().filter(|m| m["role"] == "user") {
+        for part in msg["content"].as_array().into_iter().flatten() {
+            if part["type"] != "image_url" { continue; }
+            let image = &part["image_url"];
+            let block = image.as_str().or_else(|| image["url"].as_str())
+                .filter(|url| url.starts_with("data:"))
+                .and_then(crate::apikey::image_block)
+                .ok_or_else(|| worker_error("Claude Code requires a valid inline base64 PNG, JPEG, GIF or WebP image", 400))?;
+            blocks.push(block);
+        }
+    }
+    if blocks.is_empty() {
+        if prompt.trim().is_empty() {
+            return Err(worker_error("nothing to send to claude worker", 400));
+        }
+        return Ok(prompt);
+    }
+    if !prompt.is_empty() {
+        blocks.insert(0, json!({"type":"text", "text":prompt}));
+    }
+    args.extend(["--input-format".to_string(), "stream-json".to_string()]);
+    let event = json!({"type":"user", "message":{"role":"user", "content":blocks}});
+    Ok(format!("{event}\n"))
+}
+
 fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failure> {
     let wcfg = config(cfg);
     if !util::truthy(util::get(&wcfg, "enabled")) {
@@ -484,14 +521,12 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
     let max_chars =
         util::num(util::get(&wcfg, "max_transcript_chars")).unwrap_or(400000.0) as usize;
     let mut prompt = render(&messages, consumed, max_chars);
-    if prompt.trim().is_empty() {
-        return Err(worker_error("nothing to send to claude worker", 400));
-    }
+    // An image-only request has no rendered transcript.
     let convo = messages
         .iter()
         .filter(|m| matches!(util::str_or(m, "role", ""), "user" | "assistant" | "tool"))
         .count();
-    if resume.is_none() && convo > 1 {
+    if resume.is_none() && convo > 1 && !prompt.is_empty() {
         prompt = format!(
             "Conversation so far (earlier turns may have been answered by other models):\n\n{}",
             prompt
@@ -517,6 +552,7 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
         "--append-system-prompt".into(),
         SYSTEM_NOTE.into(),
     ];
+    let prompt = worker_input(&messages[consumed..], prompt, &mut args)?;
     let allowed = str_list(util::get(&wcfg, "allowed_tools"));
     if !allowed.is_empty() {
         args.push("--allowedTools".into());
@@ -982,6 +1018,25 @@ pub fn last_limits() -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inline_image_stdin_skips_consumed_history() {
+        let msgs = vec![json!({"role":"user","content":[{"type":"image_url","image_url":"https://example.org/a"}]}),
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]})];
+        let mut args = Vec::new();
+        assert!(worker_input(&msgs, String::new(), &mut args).is_err());
+        assert_ne!(fingerprint(&msgs[..1]), fingerprint(&msgs[1..]));
+        let line = worker_input(&msgs[1..], String::new(), &mut args).unwrap();
+        assert_eq!(args, ["--input-format", "stream-json"]);
+        assert!(line.ends_with('\n') && line.lines().count() == 1);
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["type"], "user");
+        assert_eq!(event["message"]["role"], "user");
+        assert_eq!(event["message"]["content"][0]["source"]["data"], "AAAA");
+        args.clear();
+        assert_eq!(worker_input(&[], "plain".into(), &mut args).unwrap(), "plain");
+        assert!(args.is_empty());
+    }
+
     #[test]
     fn reset_after_prefers_stream_reset_time() {
         let now = 1_000_000.0;

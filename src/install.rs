@@ -147,7 +147,9 @@ fn run(hermes: bool, opencode: bool) -> Result<(), String> {
                 "settings": {"baseURL": format!("http://127.0.0.1:{}/v1", PORT),
                              "apiKey": format!("{{file:{}}}", paths::token_file().display())},
                 "models": {"auto": {"modelID": "auto", "name": "Auto",
-                                    "capabilities": {"tools": true, "input": ["text"], "output": ["text"]},
+                                    "attachment": true,
+                                    "modalities": {"input": ["text", "image"], "output": ["text"]},
+                                    "capabilities": {"tools": true, "input": ["text", "image"], "output": ["text"]},
                                     "limit": {"context": 100000, "output": 8192}}},
             }),
         );

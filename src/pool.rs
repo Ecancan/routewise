@@ -252,11 +252,17 @@ fn pool_family_ok(provider: &str, model: &str) -> bool {
     true
 }
 
+/// Missing or malformed capability metadata must never authorize image input.
+pub fn supports_vision(row: &Value) -> bool {
+    row.get("vision").and_then(Value::as_bool) == Some(true)
+}
+
 /// Every eligible Candidate, best first.
 pub fn rank(
     workload: &str,
     difficulty: &str,
     matrix: &[Value],
+    needs_vision: bool,
     cfg: &Value,
     shares: &Shares,
     limits: &Map<String, Value>,
@@ -315,6 +321,9 @@ pub fn rank(
     for row in matrix {
         let provider = util::str_or(row, "provider", "");
         let model = util::str_or(row, "model", "");
+        if needs_vision && !supports_vision(row) {
+            continue;
+        }
         if !pool.contains(provider) || excluded.contains(provider) {
             continue;
         }
@@ -460,11 +469,25 @@ mod tests {
     }
 
     #[test]
+    fn vision_filters_before_ranking_and_failover() {
+        let mut rows = matrix();
+        rows[0]["vision"] = json!("true");
+        rows[1]["vision"] = json!(true);
+        rows[2]["vision"] = json!(false);
+        let ranked = rank("coding", "hard", &rows, true, &cfg(), &Vec::new(),
+                          &Map::new(), &|_| true, 0.0);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].model, "gpt-b");
+        assert!(!supports_vision(&json!({})));
+    }
+
+    #[test]
     fn ranks_and_enforces_family_rule() {
         let ranked = rank(
             "coding",
             "hard",
             &matrix(),
+            false,
             &cfg(),
             &Vec::new(),
             &Map::new(),
@@ -487,6 +510,7 @@ mod tests {
             "coding",
             "moderate",
             &matrix(),
+            false,
             &cfg(),
             &Vec::new(),
             &limits,
@@ -504,6 +528,7 @@ mod tests {
             "coding",
             "hard",
             &matrix(),
+            false,
             &c,
             &Vec::new(),
             &Map::new(),
