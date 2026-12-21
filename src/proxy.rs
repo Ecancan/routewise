@@ -662,7 +662,64 @@ fn pool_available(p: &str, cfg: &Value, health: &auth_health::Health, claude_ok:
 
 type PoolPick = (pool::Candidate, String, Vec<Value>, String);
 
+/// Above this request size a model switch costs a full uncached re-read of
+/// the conversation, so only a confident new task (or a failure) re-selects.
+const STICKY_CONTEXT_TOKENS: f64 = 32_000.0;
+
+/// What the previous pool pick means for this prompt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Affinity {
+    /// No usable prior pick: choose freely.
+    None,
+    /// Same task: keep the prior pick while it is still eligible.
+    Keep,
+    /// The user reported a failure: prefer a different model.
+    Avoid,
+}
+
+/// Task-aware stickiness: model choice follows the task, not each message.
+fn pool_affinity(reason: &str, failure_signal: bool, context: f64) -> Affinity {
+    if failure_signal {
+        return Affinity::Avoid;
+    }
+    let undecided = reason == "low_confidence"
+        || reason == "no_model_decision"
+        || reason == "missing_openrouter_key"
+        || reason.starts_with("decision_error")
+        || reason.starts_with("decision_backend_unavailable");
+    if reason == "same_task" || (undecided && context >= STICKY_CONTEXT_TOKENS) {
+        Affinity::Keep
+    } else {
+        Affinity::None
+    }
+}
+
+/// The prior pick as `provider::model`, as stored by `pool_select`.
+fn prior_pool_pick(prior: Option<&Value>) -> Option<String> {
+    let pick = prior?.get("decision")?.get("pool_pick")?;
+    Some(format!("{}::{}", pick.get("provider")?.as_str()?, pick.get("model")?.as_str()?))
+}
+
+/// `Ok(prior)` when the same task's pick is still eligible (it is in `ranked`,
+/// which already applied tools, vision, context, limits and cooldowns): no
+/// shortlist call, provider cache stays warm. Otherwise the candidates Jev may
+/// choose from, without the previous model after a reported failure.
+fn apply_affinity(
+    ranked: &[pool::Candidate],
+    (affinity, prior): (Affinity, Option<&str>),
+) -> Result<pool::Candidate, Vec<pool::Candidate>> {
+    let Some(prior) = prior else { return Err(ranked.to_vec()) };
+    match affinity {
+        Affinity::Keep => ranked.iter().find(|c| c.ident() == prior).cloned().ok_or_else(|| ranked.to_vec()),
+        Affinity::Avoid if ranked.iter().any(|c| c.ident() != prior) => {
+            Err(ranked.iter().filter(|c| c.ident() != prior).cloned().collect())
+        }
+        _ => Err(ranked.to_vec()),
+    }
+}
+
 /// Rank the whole pool, let Jev choose from a diverse shortlist.
+#[allow(clippy::too_many_arguments)]
 fn pool_select(
     prompt: &str,
     decision: &Value,
@@ -671,6 +728,7 @@ fn pool_select(
     sink: router::UsageSink<'_>,
     tools: bool,
     images: &Images,
+    affinity: (Affinity, Option<&str>),
 ) -> Result<Option<PoolPick>, Failure> {
     let rows = matrix_rows(cfg)?;
     let now = util::now();
@@ -705,10 +763,51 @@ fn pool_select(
     if ranked.is_empty() {
         return Ok(None);
     }
-    let short = pool::shortlist(&ranked, cfg);
+    let (chosen, reason) = match apply_affinity(&ranked, affinity) {
+        Ok(kept) => (kept, "same_task_sticky".to_string()),
+        Err(open) => shortlist_pick(prompt, &open, cfg, key, sink, wl, &shares),
+    };
+    pool::remember(&chosen.provider, &chosen.model);
+    let chosen_id = chosen.ident();
+    let mut failover = vec![via_worker(chosen.as_dict(), cfg)];
+    failover.extend(
+        ranked
+            .iter()
+            .filter(|c| c.ident() != chosen_id)
+            .take(15)
+            .map(|c| via_worker(c.as_dict(), cfg)),
+    );
+    let empty = Default::default();
+    let day = pool::share_at(&shares, pool::DAY).unwrap_or(&empty);
+    let summary = st
+        .target_share
+        .iter()
+        .map(|(p, _)| {
+            format!(
+                "{}={}",
+                p.split('-').next().unwrap_or(p),
+                util::fmt_pct0(day.get(p).copied().unwrap_or(0.0))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(Some((chosen, reason, failover, summary)))
+}
+
+/// Let Jev pick from the diverse shortlist of `ranked` (non-empty).
+fn shortlist_pick(
+    prompt: &str,
+    ranked: &[pool::Candidate],
+    cfg: &Value,
+    key: &str,
+    sink: router::UsageSink<'_>,
+    wl: &str,
+    shares: &pool::Shares,
+) -> (pool::Candidate, String) {
+    let short = pool::shortlist(ranked, cfg);
     let choices: router::Choices = short
         .iter()
-        .map(|c| (c.ident(), pool::describe(c, wl, &shares)))
+        .map(|c| (c.ident(), pool::describe(c, wl, shares)))
         .collect();
     let first = short[0].ident();
     let (mut picked, mut reason) = router::select_candidate(
@@ -738,31 +837,7 @@ fn pool_select(
         .find(|c| c.ident() == picked)
         .unwrap_or(&short[0])
         .clone();
-    pool::remember(&chosen.provider, &chosen.model);
-    let chosen_id = chosen.ident();
-    let mut failover = vec![via_worker(chosen.as_dict(), cfg)];
-    failover.extend(
-        ranked
-            .iter()
-            .filter(|c| c.ident() != chosen_id)
-            .take(15)
-            .map(|c| via_worker(c.as_dict(), cfg)),
-    );
-    let empty = Default::default();
-    let day = pool::share_at(&shares, pool::DAY).unwrap_or(&empty);
-    let summary = st
-        .target_share
-        .iter()
-        .map(|(p, _)| {
-            format!(
-                "{}={}",
-                p.split('-').next().unwrap_or(p),
-                util::fmt_pct0(day.get(p).copied().unwrap_or(0.0))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    Ok(Some((chosen, reason, failover, summary)))
+    (chosen, reason)
 }
 
 fn decision_chat_fn(
@@ -859,8 +934,24 @@ pub fn choose_route(
         .map(|p| p["decision"].clone())
         .unwrap_or(Value::Null);
     if pool_mode(cfg) {
-        // Every new user prompt is re-decided across the whole pool.
-        let selected = match pool_select(&latest, &decision, cfg, key, &mut cap, tools, &images) {
+        // New tasks are re-decided across the whole pool; the same task keeps
+        // its model while it stays eligible.
+        let prior_pick = prior_pool_pick(prior.as_ref());
+        let affinity = pool_affinity(
+            util::get_str(&decision, "reason").unwrap_or(""),
+            failure_signal,
+            request_context(body),
+        );
+        let selected = match pool_select(
+            &latest,
+            &decision,
+            cfg,
+            key,
+            &mut cap,
+            tools,
+            &images,
+            (affinity, prior_pick.as_deref()),
+        ) {
             Ok(s) => s,
             Err(e) => {
                 warn!(
@@ -879,6 +970,10 @@ pub fn choose_route(
             o.insert("route".into(), json!("subscription"));
             o.insert("provider".into(), provider);
             o.insert("model".into(), json!(chosen.model));
+            o.insert(
+                "pool_pick".into(),
+                json!({"provider": chosen.provider, "model": chosen.model}),
+            );
             o.insert("model_reason".into(), json!(model_reason));
             o.insert("alternatives".into(), Value::Array(failover));
             o.insert("pool_shares".into(), json!(summary));
@@ -1969,6 +2064,54 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pool_model_follows_the_task_not_each_message() {
+        // Same task keeps the model at any context size.
+        assert_eq!(pool_affinity("same_task", false, 1_000.0), Affinity::Keep);
+        // A confident new task re-decides, even with a long history.
+        assert_eq!(pool_affinity("jev", false, 200_000.0), Affinity::None);
+        // An undecided judgment only sticks once a switch is expensive.
+        assert_eq!(pool_affinity("low_confidence", false, 4_000.0), Affinity::None);
+        assert_eq!(pool_affinity("low_confidence", false, 40_000.0), Affinity::Keep);
+        assert_eq!(pool_affinity("decision_error:runtime", false, 40_000.0), Affinity::Keep);
+        // A reported failure moves away from the previous model.
+        assert_eq!(pool_affinity("same_task", true, 40_000.0), Affinity::Avoid);
+    }
+
+    #[test]
+    fn affinity_keeps_only_an_eligible_prior_pick() {
+        let c = |p: &str, m: &str| pool::Candidate {
+            provider: p.into(), model: m.into(), score: 1.0, quality: 1.0, quota_cost: 0.0, breakdown: vec![],
+        };
+        let ranked = vec![c("openai-codex", "gpt-a"), c("anthropic", "claude-a")];
+        let ids = |r: Result<pool::Candidate, Vec<pool::Candidate>>| match r {
+            Ok(k) => vec![format!("kept {}", k.ident())],
+            Err(v) => v.iter().map(|c| c.ident()).collect(),
+        };
+        assert_eq!(ids(apply_affinity(&ranked, (Affinity::Keep, Some("anthropic::claude-a")))),
+                   vec!["kept anthropic::claude-a"]);
+        // Prior no longer eligible (limit, cooldown, missing capability): open choice.
+        assert_eq!(ids(apply_affinity(&ranked, (Affinity::Keep, Some("anthropic::gone")))).len(), 2);
+        assert_eq!(ids(apply_affinity(&ranked, (Affinity::None, Some("anthropic::claude-a")))).len(), 2);
+        assert_eq!(ids(apply_affinity(&ranked, (Affinity::Keep, None))).len(), 2);
+        // Failure: everything but the previous model...
+        assert_eq!(ids(apply_affinity(&ranked, (Affinity::Avoid, Some("anthropic::claude-a")))),
+                   vec!["openai-codex::gpt-a"]);
+        // ...unless it is the only eligible one.
+        assert_eq!(ids(apply_affinity(&ranked[1..], (Affinity::Avoid, Some("anthropic::claude-a")))),
+                   vec!["anthropic::claude-a"]);
+    }
+
+    #[test]
+    fn prior_pool_pick_reads_stored_pick_only() {
+        let prior = json!({"decision": {"provider": "claude-code", "model": "x",
+                                         "pool_pick": {"provider": "anthropic", "model": "claude-a"}}});
+        assert_eq!(prior_pool_pick(Some(&prior)).as_deref(), Some("anthropic::claude-a"));
+        // Decisions from before this change (or legacy mode) carry no pick.
+        assert_eq!(prior_pool_pick(Some(&json!({"decision": {"provider": "anthropic"}}))), None);
+        assert_eq!(prior_pool_pick(None), None);
+    }
+
     #[test]
     fn vision_history_is_metadata_only_even_on_errors() {
         let body = json!({"messages":[
