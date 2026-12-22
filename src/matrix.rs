@@ -269,6 +269,39 @@ fn link_codex(subs: &mut Subs, catalog: &Value) {
     }
 }
 
+/// `anthropic/claude-opus-5.6` -> `claude-opus-5-6` for opus/sonnet/haiku 5+ only
+/// (plain ids: no `:batch`/`:free` variants, no retired 4.x families).
+fn anthropic_model_name(id: &str) -> Option<String> {
+    let name = id.strip_prefix("anthropic/")?;
+    let rest = name.strip_prefix("claude-")?;
+    let (family, version) = rest.split_once('-')?;
+    if !matches!(family, "opus" | "sonnet" | "haiku") {
+        return None;
+    }
+    let major = version.split('.').next()?.parse::<u32>().ok()?;
+    let plain = version.chars().all(|c| c.is_ascii_digit() || c == '.');
+    (major >= 5 && plain).then(|| format!("claude-{family}-{}", version.replace('.', "-")))
+}
+
+/// Add Anthropic models the live OpenRouter catalog lists but the static table lacks,
+/// so a new release (e.g. Opus 5.6) joins the matrix without a code change.
+fn discover_anthropic(subs: &mut Subs, catalog: &Value) {
+    let Some((_, rows)) = subs.iter_mut().find(|(p, _)| p == "anthropic") else {
+        return;
+    };
+    for m in catalog["data"].as_array().into_iter().flatten() {
+        let Some(id) = m["id"].as_str() else { continue };
+        let Some(name) = anthropic_model_name(id) else { continue };
+        let slug = m["canonical_slug"].as_str()
+            .filter(|s| catalog::strip_date(s) == id).unwrap_or(id).to_owned();
+        match rows.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, slugs)) if slugs.is_empty() => *slugs = vec![slug],
+            Some(_) => {}
+            None => rows.push((name, vec![slug])),
+        }
+    }
+}
+
 fn exact_score(scores: &HashMap<String, f64>, slug: &str) -> Option<f64> {
     scores.get(slug).or_else(|| scores.get(&catalog::strip_date(slug))).copied()
 }
@@ -389,6 +422,7 @@ pub fn build(key: &str) -> Result<Value, Failure> {
     let mut subs = pool_subscriptions();
     refresh_codex_models(&mut subs);
     link_codex(&mut subs, &models);
+    discover_anthropic(&mut subs, &models);
     if !free_ids.is_empty() {
         let pos = match subs.iter().position(|(p, _)| p == "openrouter") {
             Some(p) => p,
@@ -792,6 +826,23 @@ mod tests {
         assert_eq!(exact_score(&scores, slug), None);
         scores.insert(slug.clone(), 0.9);
         assert_eq!(exact_score(&scores, slug), Some(0.9));
+    }
+
+    #[test]
+    fn anthropic_discovery_adds_new_releases_only() {
+        let mut subs = vec![("anthropic".into(), vec![("claude-opus-5-5".into(), vec!["anthropic/claude-opus-5.5-20260921".into()])])];
+        let models = json!({"data":[
+            {"id":"anthropic/claude-opus-5.6","canonical_slug":"anthropic/claude-opus-5.6-20261221"},
+            {"id":"anthropic/claude-opus-5.6:batch","canonical_slug":"anthropic/claude-opus-5.6-20261221"},
+            {"id":"anthropic/claude-opus-5.5","canonical_slug":"anthropic/claude-opus-5.5-20260921"},
+            {"id":"anthropic/claude-opus-4.8"},
+            {"id":"anthropic/claude-mythos-5.2"},
+            {"id":"anthropic/claude-sonnet-5.6","canonical_slug":"anthropic/claude-sonnet-5.6-20261221"}
+        ]});
+        discover_anthropic(&mut subs, &models);
+        let names: Vec<&str> = subs[0].1.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"]);
+        assert_eq!(subs[0].1[1].1, ["anthropic/claude-opus-5.6-20261221"]);
     }
 
     #[test]
