@@ -1248,6 +1248,8 @@ fn delegate_with_health(decision: Value, cfg: &Value, health: &auth_health::Heal
     let wcfg = claude_worker::config(cfg);
     let model = match util::get(&wcfg, "model") {
         v if util::truthy(v) => v.clone(),
+        _ if s(&decision, "provider") == CLAUDE_POOL_PROVIDER
+            && s(&decision, "model").starts_with("claude-") => decision["model"].clone(),
         _ => json!("claude-code"),
     };
     util::merged(
@@ -1452,6 +1454,7 @@ impl Exec<'_> {
             let provider = s(&decision, "provider").to_string();
             let model = s(&decision, "model").to_string();
             let started = Instant::now();
+            let mut executed = None;
             let result = (|| -> Result<Value, Failure> {
                 if provider == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) {
                     return Err(Failure::new(
@@ -1461,9 +1464,12 @@ impl Exec<'_> {
                     ));
                 }
                 let completion = if provider == claude_worker::PROVIDER {
-                    with_heartbeat(body, self.sink, &self.turn.sid, || {
+                    let mut reply = with_heartbeat(body, self.sink, &self.turn.sid, || {
                         claude_worker::complete(body, &model, &self.turn.sid, cfg)
-                    })?
+                    })?;
+                    executed = reply.as_object_mut().and_then(|obj| obj.remove("_execution_model"))
+                        .and_then(|v| v.as_str().map(str::to_owned));
+                    reply
                 } else if matches!(provider.as_str(), "openai-codex" | "openai-api" | "anthropic-api") {
                     with_heartbeat(body, self.sink, &self.turn.sid, || {
                         subscription_completion(&provider, &model, body, Some(&self.turn.sid))
@@ -1479,6 +1485,7 @@ impl Exec<'_> {
             })();
             let exc = match result {
                 Ok(payload) => {
+                    let model = executed.unwrap_or(model);
                     let latency = elapsed_ms(started);
                     record_inference(
                         self.turn,
@@ -2240,6 +2247,17 @@ mod tests {
         let d = json!({"route": "subscription", "provider": "openai-codex", "model": "gpt"});
         // Worker disabled by default: decision unchanged.
         assert_eq!(delegate_to_claude_worker(d.clone(), &cfg), d);
+    }
+
+    #[test]
+    fn delegate_preserves_selected_claude_model() {
+        let cfg = json!({"claude_worker":{"enabled":true,"workloads":["agentic"],
+            "binary":std::env::current_exe().unwrap().to_string_lossy()}});
+        let d = json!({"route":"subscription","provider":"anthropic","model":"claude-sonnet-5-5",
+            "workload":"agentic","difficulty":"hard"});
+        let picked = delegate_with_health(d, &cfg, &auth_health::Health::new());
+        assert_eq!(picked["provider"], "claude-code");
+        assert_eq!(picked["model"], "claude-sonnet-5-5");
     }
 
     #[test]

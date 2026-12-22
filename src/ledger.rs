@@ -254,6 +254,10 @@ const EVENT_FIELDS: &str =
 
 fn event(mut row: Value) -> Value {
     let provider = util::str_or(&row, "provider", "").to_string();
+    // Legacy worker rows did not record a model. Never invent a historical selection.
+    if provider == "claude-code" && row["model"] == provider {
+        row["model"] = json!("Unknown");
+    }
     let mode = if SUBSCRIPTION_PROVIDERS.contains(&provider.as_str()) {
         "subscription"
     } else if matches!(provider.as_str(), "openrouter" | "openai-api" | "anthropic-api") {
@@ -545,4 +549,10 @@ pub fn usage_report(hours: i64, by: &str, limit: i64) -> DbResult<Value> {
             "cost_usd": util::f64v(util::round_to(util::num(&r[7]).unwrap_or(0.0), 6)),
         })).collect::<Vec<_>>(),
     }))
+}
+
+#[test]
+fn activity_does_not_repeat_worker_as_model() {
+    let row = event(json!({"provider":"claude-code","model":"claude-code"}));
+    assert_eq!(row["model"], "Unknown");
 }

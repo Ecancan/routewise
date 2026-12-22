@@ -573,7 +573,7 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
     };
     if !chosen.is_empty() {
         args.push("--model".into());
-        args.push(chosen);
+        args.push(chosen.clone());
     }
     if let Some(r) = &resume {
         args.push("--resume".into());
@@ -692,6 +692,8 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
     Ok(json!({
         "id": format!("chatcmpl-rw-{}", util::uuid_hex()), "object": "chat.completion",
         "created": util::now_i(), "model": "auto",
+        "_execution_model": data["_execution_model"].as_str()
+            .or_else(|| (!chosen.is_empty()).then_some(chosen.as_str())),
         "choices": [{"index": 0, "message": {"role": "assistant", "content": result}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
                   "total_tokens": prompt_tokens + completion_tokens},
@@ -877,9 +879,15 @@ pub fn progress_digest(stdout: &str) -> String {
     clip(&lines[keep..].join("\n"), 8000)
 }
 
+fn valid_model(m: &str) -> bool {
+    m.starts_with("claude-") && m != PROVIDER && m.len() > 7 && m.len() <= 128
+        && m.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
 /// (final result event, latest rate-limit info) from `stream-json` output.
 pub fn parse_stream(text: &str) -> (Value, Option<Value>) {
     let mut result = json!({});
+    let mut assistant_model = None;
     let mut limits = None;
     for line in text.lines() {
         let line = line.trim();
@@ -893,6 +901,10 @@ pub fn parse_stream(text: &str) -> (Value, Option<Value>) {
             continue;
         }
         let kind = event.get("type");
+        if event["type"] == "assistant" && event["parent_tool_use_id"].is_null() {
+            assistant_model = event.pointer("/message/model").and_then(Value::as_str)
+                .filter(|m| valid_model(m)).map(str::to_owned);
+        }
         if kind.and_then(Value::as_str) == Some("rate_limit_event")
             && util::get(&event, "rate_limit_info").is_object()
         {
@@ -901,6 +913,12 @@ pub fn parse_stream(text: &str) -> (Value, Option<Value>) {
             || (event.get("result").is_some() && kind.is_none())
         {
             result = event;
+            let actual = assistant_model.take().or_else(|| {
+                let usage = result.get("modelUsage")?.as_object()?;
+                if usage.len() != 1 { return None; }
+                usage.keys().next().filter(|m| valid_model(m)).cloned()
+            });
+            result["_execution_model"] = json!(actual);
         }
     }
     (result, limits)
@@ -1099,6 +1117,18 @@ mod tests {
         assert!(
             c.starts_with("aaaa") && c.ends_with("bbbb") && c.contains("150 characters omitted")
         );
+    }
+
+    #[test]
+    fn stream_execution_model() {
+        let (r, _) = parse_stream(r#"{"type":"assistant","message":{"model":"claude-opus-5-5"}}
+{"type":"assistant","parent_tool_use_id":"sub","message":{"model":"claude-haiku-5-5"}}
+{"type":"result","modelUsage":{"claude-haiku-5-5":{},"claude-opus-5-5":{}}}"#);
+        assert_eq!(r["_execution_model"], "claude-opus-5-5");
+        let (single, _) = parse_stream(r#"{"type":"result","modelUsage":{"claude-sonnet-5-5":{}}}"#);
+        assert_eq!(single["_execution_model"], "claude-sonnet-5-5");
+        let (mixed, _) = parse_stream(r#"{"type":"result","modelUsage":{"claude-a":{},"claude-b":{}}}"#);
+        assert!(mixed["_execution_model"].is_null());
     }
 
     #[test]
