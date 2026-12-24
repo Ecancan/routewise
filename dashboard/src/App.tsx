@@ -180,7 +180,7 @@ export default function App() {
       </Sidebar>
       {/* min-w-0: wide tables scroll inside their own card, never the whole page. */}
       <SidebarInset className="min-w-0">
-        <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b bg-background/90 px-6 backdrop-blur">
+        <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b bg-background/90 px-4 backdrop-blur sm:px-6">
           <SidebarTrigger className="-ml-2 md:hidden" />
           <span className="font-mono text-[12px] text-muted-foreground">{stats.data?.identity?.hostname ?? ''}</span>
           <div className="ml-auto flex items-center gap-4">
@@ -190,7 +190,7 @@ export default function App() {
             />
           </div>
         </header>
-        <main className="mx-auto w-full max-w-[1440px] px-6 pt-8 pb-16 lg:px-8">
+        <main className="mx-auto w-full max-w-[1440px] px-4 pt-6 pb-16 sm:px-6 sm:pt-8 lg:px-8">
           {signedIn && session.user?.must_change_password && current !== 'account' ? (
             <Alert className="mb-6 border-warn/30 bg-warn/5">
               <AlertDescription className="flex flex-wrap items-center justify-between gap-3 text-subtle">

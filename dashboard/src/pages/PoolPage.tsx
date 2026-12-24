@@ -117,9 +117,9 @@ export function PoolPage() {
         >
           <div className="grid gap-2">
             {subs.map((sub, index) => (
-              <div key={index} className="flex flex-wrap items-center gap-2">
+              <div key={index} className="grid grid-cols-[minmax(0,1fr)_7rem_auto] items-center gap-2 pb-2 sm:flex sm:flex-wrap sm:pb-0">
                 <Select value={sub.provider} onValueChange={(v) => setSubs(subs.map((s, i) => (i === index ? { ...s, provider: v as RoutedProvider } : s)))}>
-                  <SelectTrigger className="w-48" aria-label={`Plan ${index + 1}`}>
+                  <SelectTrigger className="col-span-2 w-full sm:w-48" aria-label={`Plan ${index + 1}`}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -132,12 +132,12 @@ export function PoolPage() {
                 </Select>
                 <Input
                   aria-label={`Credential ${index + 1}`}
-                  className="w-48 font-mono text-[13px]"
+                  className="row-start-2 font-mono text-[13px] sm:w-48"
                   placeholder="credential"
                   value={sub.credential ?? ''}
                   onChange={(e) => setSubs(subs.map((s, i) => (i === index ? { ...s, credential: e.target.value.trim() || undefined } : s)))}
                 />
-                <div className="w-32">
+                <div className="row-start-2 sm:w-32">
                   <NumberInput
                     aria-label={`Target share ${index + 1}`}
                     value={shares[sub.provider] === undefined ? undefined : Math.round(shares[sub.provider] * 1000) / 10}
@@ -145,7 +145,7 @@ export function PoolPage() {
                     onChange={(v) => setPool({ target_share: { ...shares, [sub.provider]: (v ?? 0) / 100 } })}
                   />
                 </div>
-                <Button variant="ghost" size="icon-sm" aria-label={`Remove plan ${index + 1}`} onClick={() => setSubs(subs.filter((_, i) => i !== index))}>
+                <Button variant="ghost" size="icon-sm" className="col-start-3 row-start-1" aria-label={`Remove plan ${index + 1}`} onClick={() => setSubs(subs.filter((_, i) => i !== index))}>
                   <X />
                 </Button>
               </div>

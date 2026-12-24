@@ -157,7 +157,20 @@ export function ActivityPage() {
           <>
             {/* Fixed layout: long model, client or reason text truncates in its
                 column instead of widening the table past the card. */}
-            <Table className="min-w-[880px] table-fixed">
+            {/* Phones get a stacked one-column log; the wide table starts at md. */}
+            <Table className="md:hidden" aria-label="Activity log">
+              <TableBody>
+                {rows.map((event, i) => (
+                  <EventCard
+                    key={event.id ?? `${event.ts}-${i}`}
+                    event={event}
+                    onClient={() => set({ machine: event.client_machine ?? '', harness: event.client_harness ?? '' })}
+                    onDetails={() => setDetails(event)}
+                  />
+                ))}
+              </TableBody>
+            </Table>
+            <Table className="hidden min-w-[880px] table-fixed md:table">
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
                   <TableHead className="w-32 pl-5">Time</TableHead>
@@ -436,6 +449,60 @@ function ClientsPanel({
   )
 }
 
+function EventStatus({ event, onDetails }: { event: RecentEvent; onDetails: () => void }) {
+  if (event.status === 'complete') return <StatusDot tone="live" label="Complete" />
+  return (
+    <span className="inline-flex items-center gap-2">
+      <StatusDot tone="warn" label={event.status} />
+      <Button
+        variant="ghost"
+        size="sm"
+        className="h-8 px-2 text-[12px] text-subtle md:h-6 md:px-1.5"
+        onClick={onDetails}
+        aria-label="Show error details"
+        title={event.error_detail || event.error_class || 'Show error details'}
+      >
+        Details
+      </Button>
+    </span>
+  )
+}
+
+function EventCard({ event, onClient, onDetails }: { event: RecentEvent; onClient: () => void; onDetails: () => void }) {
+  const images = visionCount(event.model_reason)
+  const reason = images ? event.model_reason : event.reason || event.model_reason || ''
+  const tokens = event.input_tokens === null ? null : `${formatNumber(event.input_tokens)} / ${formatNumber(event.output_tokens)} tok`
+  const cost = event.cost_usd === null ? (event.cost_basis === 'subscription' ? 'plan' : null) : formatUsd(event.cost_usd)
+  return (
+    <TableRow className="hover:bg-transparent">
+      <TableCell className="grid gap-1.5 px-5 py-3 whitespace-normal">
+        <div className="flex min-h-8 items-center justify-between gap-3">
+          <span className="font-mono text-[12px] text-muted-foreground tabular">{formatTimestamp(event.ts)}</span>
+          <EventStatus event={event} onDetails={onDetails} />
+        </div>
+        <button
+          type="button"
+          onClick={onClient}
+          className="flex min-h-8 max-w-full items-center overflow-hidden rounded-sm text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          title="Filter by this client"
+        >
+          <ClientLabel machine={event.client_machine} harness={event.client_harness} version={event.client_version} os={event.client_os} />
+        </button>
+        <div className="min-w-0 overflow-hidden">
+          <RoutePath provider={event.provider} model={event.model} />
+        </div>
+        <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[12px] text-muted-foreground tabular">
+          <span>{event.kind === 'decision' ? 'Decision' : 'Inference'}</span>
+          {images > 0 ? <span className="text-primary">Vision · {images}</span> : null}
+          {tokens ? <span>{tokens}</span> : null}
+          {cost ? <span>{cost}</span> : null}
+        </div>
+        {reason ? <p className="truncate text-[13px] text-subtle">{reason}</p> : null}
+      </TableCell>
+    </TableRow>
+  )
+}
+
 function EventRow({ event, onClient, onDetails }: { event: RecentEvent; onClient: () => void; onDetails: () => void }) {
   const images = visionCount(event.model_reason)
   const reason = images ? event.model_reason : event.reason || event.model_reason || ''
@@ -489,23 +556,7 @@ function EventRow({ event, onClient, onDetails }: { event: RecentEvent; onClient
         {event.cost_usd === null ? <span className="text-muted-foreground">{event.cost_basis === 'subscription' ? 'plan' : '—'}</span> : formatUsd(event.cost_usd)}
       </TableCell>
       <TableCell className="pr-5">
-        {event.status === 'complete' ? (
-          <StatusDot tone="live" label="Complete" />
-        ) : (
-          <span className="inline-flex items-center gap-2">
-            <StatusDot tone="warn" label={event.status} />
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-6 px-1.5 text-[12px] text-subtle"
-              onClick={onDetails}
-              aria-label="Show error details"
-              title={event.error_detail || event.error_class || 'Show error details'}
-            >
-              Details
-            </Button>
-          </span>
-        )}
+        <EventStatus event={event} onDetails={onDetails} />
       </TableCell>
     </TableRow>
   )

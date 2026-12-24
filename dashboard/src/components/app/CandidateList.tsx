@@ -32,10 +32,11 @@ export function CandidateList({ name, items, providers, onChange, withCredential
         const problem = withModel ? modelProblem(item.provider, item.model) : null
         return (
           <div key={index} className="grid gap-1">
-            <div className="flex items-center gap-2">
+            {/* Phones: provider + actions on one line, model/credential full width below. sm+: one row. */}
+            <div className="grid grid-cols-[1.25rem_minmax(0,1fr)_auto] items-center gap-2 sm:flex">
               <span className="w-5 shrink-0 text-right font-mono text-[12px] text-muted-foreground tabular">{index + 1}</span>
               <Select value={item.provider} onValueChange={(value) => set(index, { provider: value as RoutedProvider })}>
-                <SelectTrigger className="w-44 shrink-0" aria-label={`${name} provider ${index + 1}`}>
+                <SelectTrigger className="w-full sm:w-44 sm:shrink-0" aria-label={`${name} provider ${index + 1}`}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -49,7 +50,7 @@ export function CandidateList({ name, items, providers, onChange, withCredential
               {withModel ? (
                 <Input
                   aria-label={`${name} model ${index + 1}`}
-                  className="min-w-0 flex-1 font-mono text-[13px]"
+                  className="col-span-2 col-start-2 min-w-0 font-mono text-[13px] sm:flex-1"
                   value={item.model}
                   placeholder="model id"
                   aria-invalid={problem ? true : undefined}
@@ -59,13 +60,13 @@ export function CandidateList({ name, items, providers, onChange, withCredential
               {withCredential ? (
                 <Input
                   aria-label={`${name} credential ${index + 1}`}
-                  className="w-40 shrink-0 font-mono text-[13px]"
+                  className="col-span-2 col-start-2 font-mono text-[13px] sm:w-40 sm:shrink-0"
                   value={item.credential ?? ''}
                   placeholder="credential"
                   onChange={(e) => set(index, { credential: e.target.value.trim() || undefined })}
                 />
               ) : null}
-              <div className="flex shrink-0">
+              <div className="col-start-3 row-start-1 flex shrink-0">
                 <Button variant="ghost" size="icon-sm" aria-label="Move up" disabled={index === 0} onClick={() => move(index, -1)}>
                   <ArrowUp />
                 </Button>
