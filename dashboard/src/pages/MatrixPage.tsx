@@ -109,7 +109,7 @@ export function MatrixPage() {
                 value={provider}
                 onValueChange={(v) => v && setProvider(v)}
                 aria-label="Provider"
-                className="flex-wrap"
+                className="shrink-0"
               >
                 <ToggleGroupItem value="all" className="px-3 text-[13px]">
                   All
@@ -129,10 +129,10 @@ export function MatrixPage() {
           ) : models.length === 0 ? (
             <Empty>{matrix.error ?? 'No matrix on this host yet. Rebuild it from System'}</Empty>
           ) : (
-            <Table className="min-w-[1120px]">
+            <Table className="min-w-[1010px] sm:min-w-[1120px]">
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
-                  <SortHead label="Model" k="model" sort={sort} onSort={toggleSort} className="sticky left-0 z-10 w-[260px] bg-card pl-5" align="left" />
+                  <SortHead label="Model" k="model" sort={sort} onSort={toggleSort} className="sticky left-0 z-10 w-[150px] bg-card pl-5 sm:w-[260px]" align="left" />
                   {workloads.map((w) => (
                     <SortHead key={w} label={capitalize(w)} k={w} sort={sort} onSort={toggleSort} />
                   ))}
@@ -146,8 +146,8 @@ export function MatrixPage() {
                   const use = usageOf(m)
                   return (
                     <TableRow key={`${m.provider}/${m.model}`} className="group">
-                      <TableCell className="sticky left-0 z-10 max-w-[260px] bg-card pl-5 group-hover:bg-[color-mix(in_oklab,var(--muted)_50%,var(--card))]">
-                        <div className="min-w-0 truncate font-mono text-[13px]" title={m.model}>
+                      <TableCell className="sticky left-0 z-10 max-w-[150px] bg-card pl-5 sm:max-w-[260px] group-hover:bg-[color-mix(in_oklab,var(--muted)_50%,var(--card))]">
+                        <div className="min-w-0 font-mono text-[13px] break-all sm:truncate sm:break-normal" title={m.model}>
                           {m.model}
                         </div>
                         <div className="text-[12px] text-muted-foreground">{label(m.provider)}</div>
@@ -298,7 +298,7 @@ function Price({ model }: { model: MatrixModel }) {
 
 function Legend({ term, children }: { term: ReactNode; children: ReactNode }) {
   return (
-    <div className="grid grid-cols-[112px_minmax(0,1fr)] items-center gap-3">
+    <div className="grid grid-cols-[96px_minmax(0,1fr)] items-center gap-3 sm:grid-cols-[112px_minmax(0,1fr)]">
       <dt className="flex items-center">{term}</dt>
       <dd className="text-subtle">{children}</dd>
     </div>
