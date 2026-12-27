@@ -518,6 +518,25 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
     {
         consumed -= 1;
     }
+    // The worker's own session (with all its tool work) is over the context threshold:
+    // continue in a fresh Claude session seeded with the (already compacted) transcript.
+    let session_tokens = util::num(util::get(&state, "context_tokens")).unwrap_or(0.0) as usize;
+    let window_model = match util::str_or(&wcfg, "model", "") {
+        "" => model,
+        m => m,
+    };
+    let mut rotated = false;
+    if resume.is_some() && crate::compaction::worker_should_rotate(cfg, window_model, session_tokens) {
+        crate::info!(
+            "routewise.compaction",
+            "session={} claude worker session at ~{} tokens is over the context threshold; starting a fresh session",
+            sid,
+            session_tokens
+        );
+        resume = None;
+        consumed = 0;
+        rotated = true;
+    }
     let max_chars =
         util::num(util::get(&wcfg, "max_transcript_chars")).unwrap_or(400000.0) as usize;
     let mut prompt = render(&messages, consumed, max_chars);
@@ -528,7 +547,13 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
         .count();
     if resume.is_none() && convo > 1 && !prompt.is_empty() {
         prompt = format!(
-            "Conversation so far (earlier turns may have been answered by other models):\n\n{}",
+            "{}Conversation so far (earlier turns may have been answered by other models):\n\n{}",
+            if rotated {
+                "This is a fresh worker session: the previous one filled most of its context window. \
+                 Your earlier reports are in the transcript below; continue the task without redoing finished work.\n\n"
+            } else {
+                ""
+            },
             prompt
         );
     }
@@ -678,7 +703,8 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
         db.insert(
             sid.to_string(),
             json!({"claude_session": session, "consumed": messages.len() + 1,
-                   "history": fingerprint(&messages), "ts": util::now_i()}),
+                   "history": fingerprint(&messages), "ts": util::now_i(),
+                   "context_tokens": context_tokens(&out.stdout)}),
         );
         let now = util::now();
         db.retain(|_, v| now - util::num(util::get(v, "ts")).unwrap_or(0.0) <= 7.0 * 86400.0);
@@ -885,6 +911,26 @@ fn valid_model(m: &str) -> bool {
 }
 
 /// (final result event, latest rate-limit info) from `stream-json` output.
+/// Context size of the session after the run: the last top-level assistant call's input
+/// (fresh + cache read + cache creation). The result event's usage is summed over all calls,
+/// so it would overstate the context.
+pub fn context_tokens(text: &str) -> i64 {
+    let mut last = 0;
+    for line in text.lines().map(str::trim).filter(|l| l.starts_with('{')) {
+        let Ok(ev) = serde_json::from_str::<Value>(line) else { continue };
+        if ev["type"] != "assistant" || !ev["parent_tool_use_id"].is_null() {
+            continue;
+        }
+        let u = &ev["message"]["usage"];
+        let n = |k: &str| util::num(&u[k]).unwrap_or(0.0) as i64;
+        let total = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+        if total > 0 {
+            last = total;
+        }
+    }
+    last
+}
+
 pub fn parse_stream(text: &str) -> (Value, Option<Value>) {
     let mut result = json!({});
     let mut assistant_model = None;
@@ -1172,6 +1218,19 @@ mod tests {
         let parts = util::get(&ev, "parts").as_array().cloned().unwrap_or_default();
         assert_eq!(util::get_str(&parts[0], "type"), Some("thinking"));
         assert_eq!(util::get_str(&parts[0], "text_head"), Some("plan the fix"));
+    }
+
+    #[test]
+    fn context_tokens_uses_last_top_level_call() {
+        let out = [
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":1000}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"t1","message":{"usage":{"input_tokens":99999}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"usage":{"input_tokens":5,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300}}}"#,
+            r#"{"type":"result","result":"ok","usage":{"input_tokens":50000}}"#,
+        ]
+        .join("\n");
+        assert_eq!(context_tokens(&out), 2305);
+        assert_eq!(context_tokens("not json"), 0);
     }
 
     #[test]
