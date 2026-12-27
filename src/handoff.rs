@@ -68,7 +68,7 @@ fn task_start(messages: &[Value]) -> Option<usize> {
     messages.iter().rposition(|m| role(m) == "user")
 }
 
-fn clip_tool_results(tail: &mut [Value], limit: usize) {
+pub(crate) fn clip_tool_results(tail: &mut [Value], limit: usize) {
     for m in tail.iter_mut() {
         if role(m) == "tool" {
             if let Some(Value::String(s)) = m.get("content") {
@@ -92,6 +92,18 @@ fn summarize(
     model: &str,
     transcript_chars: usize,
 ) -> Option<String> {
+    summarize_with(SUMMARY_PROMPT, old, progress, target, model, transcript_chars)
+}
+
+/// LLM summary of `old` via a Codex/OpenCode model; `None` for other targets or on error.
+pub(crate) fn summarize_with(
+    prompt: &str,
+    old: &[Value],
+    progress: Option<&str>,
+    target: &str,
+    model: &str,
+    transcript_chars: usize,
+) -> Option<String> {
     let mut transcript = claude_worker::render(old, 0, transcript_chars);
     if let Some(p) = progress {
         transcript.push_str(&format!(
@@ -105,7 +117,7 @@ fn summarize(
     let body = json!({
         "stream": false,
         "messages": [
-            {"role": "system", "content": SUMMARY_PROMPT},
+            {"role": "system", "content": prompt},
             {"role": "user", "content": transcript},
         ],
     });

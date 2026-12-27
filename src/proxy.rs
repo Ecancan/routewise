@@ -7,7 +7,7 @@ use crate::evolution::live;
 use crate::http::{Failure, Kind, Request};
 use crate::server::{App, Req, Sink};
 use crate::{
-    auth_health, catalog, claude_usage, claude_worker, clients, codex, credentials, custom, go, handoff, info,
+    auth_health, catalog, claude_usage, claude_worker, clients, codex, compaction, credentials, custom, go, handoff, info,
     ledger, live_events, management, matrix, paths, pool, providers, router, util, vision, warn,
 };
 use axum::http::HeaderMap;
@@ -1453,6 +1453,15 @@ impl Exec<'_> {
             }
             let provider = s(&decision, "provider").to_string();
             let model = s(&decision, "model").to_string();
+            // Over the context threshold: send a compacted history (summary + recent tail).
+            let compacted = if images.required() {
+                None
+            } else {
+                compaction::prepare_with(cfg, body, &self.turn.sid, &provider, &model, |f| {
+                    with_heartbeat(body, self.sink, &self.turn.sid, f)
+                })
+            };
+            let body: &Value = compacted.as_ref().unwrap_or(body);
             let started = Instant::now();
             let mut executed = None;
             let result = (|| -> Result<Value, Failure> {
@@ -2050,6 +2059,17 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
         sink,
     };
     if s(&decision, "provider") == "openrouter" {
+        let compacted = if vision::count(&body) == 0 {
+            compaction::prepare_with(&cfg, &body, &turn.sid, "openrouter", s(&decision, "model"), |f| {
+                with_heartbeat(&body, sink, &turn.sid, f)
+            })
+        } else {
+            None
+        };
+        if let Some(b) = compacted {
+            let exec = Exec { body: &b, ..exec };
+            return exec.openrouter(decision);
+        }
         return exec.openrouter(decision);
     }
     let Some(payload) = exec.run_subscription(decision)? else {

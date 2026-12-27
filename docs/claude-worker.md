@@ -67,6 +67,36 @@ The proxy cannot push into a harness session by itself (requests carry no harnes
 session id and `hermes send` only targets messaging platforms), so retry-delivery
 is the mechanism.
 
+## Proactive context compaction (60%)
+
+`src/compaction.rs` runs before every upstream call (subscription candidates and OpenRouter;
+skipped for image requests). When the estimated prompt (JSON chars / 4) passes
+`threshold` (default 0.6) of the target model's context window, the older messages are
+summarized into one system "Context compaction" message and only a recent tail (about
+`tail_fraction` = 20% of the window, starting on a user/assistant message so tool results
+are never orphaned) is sent verbatim. The summary is written by the target model when it is
+Codex/OpenCode, otherwise by the first Codex/OpenCode subscription route (or
+`summarizer`); an extractive excerpt is the fallback. It is cached per router session in
+memory (24 h; lost on restart, then rebuilt once) and reused while the client resends the
+same prefix, so the LLM summary runs once per compaction, not every turn. When the compacted
+prompt fills up again, the previous summary plus the newly old messages are summarized again.
+Streaming clients get heartbeats while a summary is being written.
+
+The Claude worker's own session also grows with tool work the proxy never sees. After each
+run the worker stores that session's context size (last top-level call: input + cache read +
+cache creation). If it is over the threshold, the next turn drops `--resume` and continues in
+a fresh Claude session seeded with the (compacted) transcript.
+
+Built-in windows: Claude/Anthropic 200k, Codex/OpenAI 272k, others 128k, models with `[1m]`
+1M. Config (`var/routes.json`, all optional):
+
+```json
+"context_compaction": {"enabled": true, "threshold": 0.6, "tail_fraction": 0.2,
+  "transcript_chars": 120000, "default_window": 128000,
+  "windows": {"openai-codex/gpt-6.3-astra": 400000, "opencode-go": 128000},
+  "summarizer": {"provider": "openai-codex", "model": "gpt-6.2-sol"}}
+```
+
 ## Context handoff on failover
 
 When a provider hits its limit and the chain moves to the next model, the harness only
