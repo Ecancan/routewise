@@ -8,8 +8,8 @@ import { Input } from '@/components/ui/input'
 import { useSession } from '@/state/session-context'
 import type { Act } from '../SwarmPage'
 
-const panel = 'min-w-0 space-y-3 rounded-lg border bg-card p-4 sm:p-5'
-const selectClass = 'w-full rounded-md border bg-background px-3 py-2 text-sm'
+const panel = 'min-w-0 space-y-3 rounded-xl border bg-card p-4 sm:p-5'
+const selectClass = 'w-full rounded-lg border bg-background px-3 py-2 text-sm'
 const money = (v?: number | null) => v == null ? 'Unreported' : `$${v.toFixed(6)}`
 const time = (v?: number | null) => v == null ? '—' : new Date(v * 1000).toLocaleString()
 

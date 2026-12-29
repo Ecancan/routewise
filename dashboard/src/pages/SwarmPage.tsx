@@ -73,7 +73,7 @@ function Workspace() {
   }, 'Removed or reset')
   const editor = { save, remove, busy }
 
-  return <div className="min-w-0 space-y-5">
+  return <div className="min-w-0 space-y-4">
     <PageHeader title="Swarm" description="Manage model visibility, agent rules and orchestration. Track actual execution separately from configured assignments." />
     {swarm && options && <nav aria-label="Swarm sections" className="flex flex-wrap gap-2">
       {views.map(name => <Button key={name} size="sm" variant={view === name ? 'secondary' : 'ghost'} aria-pressed={view === name} disabled={busy} onClick={() => { setView(name); setError(''); setStatus('') }}>{name}</Button>)}

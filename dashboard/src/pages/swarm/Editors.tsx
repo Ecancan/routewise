@@ -9,8 +9,8 @@ import type { Act } from '../SwarmPage'
 
 type Editor = { busy: boolean; save: (path: string, body: unknown, after?: () => void) => Promise<void>; remove: (path: string, after?: () => void) => Promise<void> }
 const split = (s: string) => [...new Set(s.split(/\s+/).filter(Boolean))]
-const selectClass = 'w-full rounded-md border bg-background px-3 py-2 text-sm'
-const box = 'min-w-0 space-y-3 rounded-lg border bg-card p-4 sm:p-5'
+const selectClass = 'w-full rounded-lg border bg-background px-3 py-2 text-sm'
+const box = 'min-w-0 space-y-3 rounded-xl border bg-card p-4 sm:p-5'
 const idPattern = '[A-Za-z0-9_\\-]{1,64}'
 
 function Choices({ ids, chosen, onChange }: { ids: string[]; chosen: string[]; onChange: (next: string[]) => void }) {
@@ -207,7 +207,7 @@ export function SchedulerEditor({ value, administrator, busy, save, remove }: Ed
     <p className="text-sm text-muted-foreground">{administrator ? 'Changes are persisted and apply after router restart. Blank fields use defaults.' : 'Only the instance administrator can change these settings.'} Monetary limits are router estimates, not provider billing caps.</p>
     <fieldset className="space-y-4" disabled={!administrator || busy}>
       <div className="grid gap-3 sm:grid-cols-2">{baseFields.map(([key, label, fallback]) => <OptionalNumber key={key} label={label} fallback={fallback} value={draft[key]} set={v => setDraft({ ...draft, [key]: v })} />)}</div>
-      {(['agent', 'swarm'] as const).map(scope => <fieldset key={scope} className="rounded border p-3"><legend className="px-1 capitalize">{scope} budget</legend><div className="grid gap-2 sm:grid-cols-3">{budgetFields.map(([key, label], i) => <OptionalNumber key={key} label={label} fallback={(scope === 'agent' ? [100000, 1000000, 8] : [1000000, 10000000, 8])[i]} value={draft[scope]?.[key]} set={v => setDraft({ ...draft, [scope]: { ...draft[scope] as Budget, [key]: v } })} />)}</div></fieldset>)}
+      {(['agent', 'swarm'] as const).map(scope => <fieldset key={scope} className="rounded border p-3"><legend className="px-1">{scope} budget</legend><div className="grid gap-2 sm:grid-cols-3">{budgetFields.map(([key, label], i) => <OptionalNumber key={key} label={label} fallback={(scope === 'agent' ? [100000, 1000000, 8] : [1000000, 10000000, 8])[i]} value={draft[scope]?.[key]} set={v => setDraft({ ...draft, [scope]: { ...draft[scope] as Budget, [key]: v } })} />)}</div></fieldset>)}
       {Object.entries(providers).map(([id, provider]) => <fieldset key={id} className="min-w-0 space-y-2 rounded border p-3"><legend className="px-1 break-all">{id}</legend><div className="grid gap-2 sm:grid-cols-3">{providerFields.map(([key, label, fallback]) => <OptionalNumber key={key} label={label} fallback={fallback} value={provider[key]} set={v => setProviders({ ...providers, [id]: { ...provider, [key]: v } })} />)}</div><Button type="button" variant="outline" onClick={() => setProviders(Object.fromEntries(Object.entries(providers).filter(([p]) => p !== id)))}>Remove provider override</Button></fieldset>)}
       {administrator && <><div className="flex flex-wrap items-end gap-2"><label className="text-sm">Provider ID<Input value={providerId} onChange={e => setProviderId(e.target.value)} /></label><Button type="button" variant="outline" disabled={!providerId.trim() || Object.hasOwn(providers, providerId.trim())} onClick={() => { setProviders({ ...providers, [providerId.trim()]: {} }); setProviderId('') }}>Add provider override</Button></div>
       <div className="flex flex-wrap gap-2"><Button>Save scheduler</Button><Remove label="Reset scheduler" action={() => void remove('scheduler', () => { setDraft({}); setProviders({}) })} /></div></>}
