@@ -116,6 +116,7 @@ impl Provider {
 
 #[derive(Default)]
 struct Swarm {
+    root_budget: Option<Budget>,
     ledger: Ledger,
     agents: Vec<Ledger>,
     // Active and completed logical keys. Completed keys remain until scope close.
@@ -128,6 +129,12 @@ struct Ledger {
     reserved_cost: u128,
     spent_tokens: u128,
     spent_cost: u128,
+}
+
+impl Swarm {
+    fn agent_budget<'a>(&'a self, cfg: &'a SchedulerConfig, agent: usize) -> &'a Budget {
+        if agent == 0 { self.root_budget.as_ref().unwrap_or(&cfg.agent) } else { &cfg.agent }
+    }
 }
 
 impl Ledger {
@@ -265,9 +272,23 @@ impl Scheduler {
     }
 
     pub(crate) fn new_swarm(&self) -> Result<Agent, Error> {
+        self.new_scope(None)
+    }
+
+    // Unconfigured standalone Auto has one root, not a team sharing the
+    // request budget. Keep byte reservations intact, including across retries.
+    pub(crate) fn new_standalone_auto(&self) -> Result<Agent, Error> {
+        let cfg = &self.0.config;
+        if cfg != &SchedulerConfig::default() {
+            return self.new_swarm();
+        }
+        self.new_scope(Some(Budget { tokens: cfg.swarm.tokens, ..cfg.agent.clone() }))
+    }
+
+    fn new_scope(&self, root_budget: Option<Budget>) -> Result<Agent, Error> {
         let mut state = self.lock();
         let id = state.next_id()?;
-        state.swarms.insert(id, Swarm { agents: vec![Ledger::default()], ..Swarm::default() });
+        state.swarms.insert(id, Swarm { root_budget, agents: vec![Ledger::default()], ..Swarm::default() });
         Ok(Agent { swarm: Arc::new(Scope { scheduler: self.clone(), id }), id: 0, depth: 0 })
     }
 
@@ -291,7 +312,8 @@ impl Scheduler {
         let cfg = &self.0.config;
         let swarm = &state.swarms[&claim.swarm];
         let agent = &swarm.agents[claim.agent];
-        let fits = |reserved| swarm.ledger.fits(&cfg.swarm, claim.amount, reserved) && agent.fits(&cfg.agent, claim.amount, reserved);
+        let budget = swarm.agent_budget(cfg, claim.agent);
+        let fits = |reserved| swarm.ledger.fits(&cfg.swarm, claim.amount, reserved) && agent.fits(budget, claim.amount, reserved);
         if !fits(false) { return Eligibility::BudgetLimit; }
         if !fits(true) || state.active >= cfg.concurrent
             || (!claim.root && state.active_children >= cfg.concurrent - cfg.root_reserve)
@@ -487,7 +509,7 @@ impl Permit<'_> {
         let swarm = &state.swarms[&self.claim.swarm];
         // Another attempt may have exceeded its estimate since this permit was issued.
         if !swarm.ledger.fits(&cfg.swarm, Usage::default(), true)
-            || !swarm.agents[self.claim.agent].fits(&cfg.agent, Usage::default(), true) {
+            || !swarm.agents[self.claim.agent].fits(swarm.agent_budget(cfg, self.claim.agent), Usage::default(), true) {
             return Err(Error::BudgetLimit);
         }
         let p = state.providers.get_mut(&self.provider).expect("registered provider");
