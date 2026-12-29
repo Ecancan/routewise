@@ -186,7 +186,51 @@ fn summarizer(cfg: &Value, provider: &str, model: &str) -> Option<(String, Strin
     })
 }
 
-fn summarize(cfg: &Value, old: &[Value], provider: &str, model: &str, window: usize) -> String {
+/// A transcript suffix is a poor rolling summary: a single long turn can hide every
+/// correction since the cached summary. Budget the opening and each new exchange
+/// independently, then emit in source order so later decisions still supersede earlier ones.
+fn rolling_excerpt(old: &[Value], limit: usize) -> String {
+    // Keep each assistant request and all its consecutive results together. Render
+    // without suffix truncation; a tool exchange is included in full or not at all.
+    let groups = old.chunk_by(|_, next| matches!(role(next), "tool" | "function"));
+    let mut blocks = Vec::new();
+    let mut total = 0;
+    for (i, group) in groups.enumerate() {
+        let text = claude_worker::render(group, 0, usize::MAX);
+        if text.is_empty() {
+            continue;
+        }
+        let len = util::char_len(&text);
+        let exchange = group.len() > 1 || group[0].get("tool_calls").is_some();
+        let prose = role(&group[0]) != "user" && !exchange;
+        // First reserve the opening, then prefer compact updates and tool evidence
+        // over bulky messages or assistant prose. Break ties by recency.
+        let key = (i != 0, len > limit / 4, prose, std::cmp::Reverse(i));
+        blocks.push((key, i, exchange, text));
+        total += len + 2;
+    }
+    let mut room = limit.saturating_add(2); // no separator before the first part
+    if total > room {
+        blocks.sort_unstable_by_key(|b| b.0);
+        for (_, i, exchange, text) in &mut blocks {
+            let available = room.saturating_sub(2);
+            if !*exchange {
+                let cap = if *i == 0 { limit / 2 } else { limit / 4 };
+                *text = claude_worker::clip(text, cap.min(available));
+            }
+            let cost = util::char_len(text) + 2;
+            if cost <= room {
+                room -= cost;
+            } else {
+                text.clear();
+            }
+        }
+        blocks.sort_unstable_by_key(|b| b.1);
+    }
+    blocks.into_iter().map(|b| b.3).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
+fn summarize(cfg: &Value, old: &[Value], provider: &str, model: &str, window: usize, rolling: bool) -> String {
     let transcript_chars = util::num(util::get(ccfg(cfg), "transcript_chars"))
         .unwrap_or(DEFAULT_TRANSCRIPT_CHARS as f64) as usize;
     if let Some((p, m)) = summarizer(cfg, provider, model) {
@@ -196,7 +240,11 @@ fn summarize(cfg: &Value, old: &[Value], provider: &str, model: &str, window: us
     }
     // Deterministic fallback: an extractive excerpt of ~15% of the window.
     let limit = ((window as f64 * 0.15 * CHARS_PER_TOKEN) as usize).min(transcript_chars);
-    claude_worker::render(old, 0, limit)
+    if rolling {
+        rolling_excerpt(old, limit)
+    } else {
+        claude_worker::render(old, 0, limit)
+    }
 }
 
 /// True when `prepare` would have to write a new summary (a slow LLM call); callers use it
@@ -260,7 +308,7 @@ pub fn prepare(cfg: &Value, body: &Value, sid: &str, provider: &str, model: &str
     if old.is_empty() {
         return None;
     }
-    let summary = summarize(cfg, &old, provider, model, window);
+    let summary = summarize(cfg, &old, provider, model, window, prior.is_some());
     if summary.trim().is_empty() {
         return None;
     }
@@ -291,6 +339,10 @@ pub fn worker_should_rotate(cfg: &Value, model: &str, context_tokens: usize) -> 
         && context_tokens > 0
         && context_tokens as f64 > window_tokens(cfg, claude_worker::PROVIDER, model) as f64 * threshold(cfg)
 }
+
+#[cfg(all(test, unix))]
+#[path = "compaction/audit29.rs"]
+mod audit29;
 
 #[cfg(test)]
 mod tests {
@@ -356,6 +408,80 @@ mod tests {
         assert!(cached("c-roll", &msgs).unwrap().covered > covered);
         assert!(out["messages"][1]["content"].as_str().unwrap().contains("Earlier summary"));
         assert!(estimate_tokens(out["messages"].as_array().unwrap()) <= 6000);
+    }
+
+    #[test]
+    fn rolling_fallback_keeps_correction_and_tool_evidence_across_large_turns() {
+        let sid = "c-rolling-evidence";
+        let mut msgs = vec![
+            json!({"role":"user","content":"Ship by rail; use EUR and signed receipts."}),
+            json!({"role":"assistant","content":"a".repeat(24000)}),
+            json!({"role":"user","content":"Check availability"}),
+            json!({"role":"assistant","tool_calls":[{"id":"order-9","type":"function",
+                "function":{"name":"stock","arguments":"{\"sku\":72}"}}]}),
+            json!({"role":"tool","tool_call_id":"order-9","content":"in stock"}),
+            json!({"role":"user","content":"Prepare invoice"}),
+        ];
+        let first = prepare(&cfg(), &json!({"messages":msgs}), sid, "anthropic", "m").unwrap();
+        let prior = cached(sid, &msgs).unwrap();
+        assert_eq!(prior.covered, 2);
+        assert_eq!(first["messages"][2], msgs[3]);
+        assert_eq!(first["messages"][3], msgs[4]);
+
+        msgs.extend([
+            json!({"role":"assistant","content":"OK"}),
+            json!({"role":"user","content":"Correction: ship by sea only."}),
+            json!({"role":"assistant","content":"OK"}),
+            json!({"role":"user","content":"ü".repeat(9000)}),
+            json!({"role":"assistant","content":"b".repeat(16000)}),
+            json!({"role":"user","content":"Review invoice"}),
+        ]);
+        let second = prepare(&cfg(), &json!({"messages":msgs}), sid, "anthropic", "m").unwrap();
+        let entry = cached(sid, &msgs).unwrap();
+        assert_eq!(entry.covered, msgs.len() - 1);
+        assert!(util::char_len(&entry.summary) <= 6000);
+        assert_eq!(second["messages"][1], *msgs.last().unwrap());
+        msgs.push(json!({"role":"assistant","content":"OK"}));
+        msgs.push(json!({"role":"user","content":"Send invoice"}));
+        let follow = prepare_with(&cfg(), &json!({"messages":msgs}), sid, "anthropic", "m", |_| {
+            panic!("expected cache hit")
+        }).unwrap();
+        assert_eq!(second["messages"][0], follow["messages"][0]);
+        for body in [&second, &follow] {
+            let sent = body["messages"].as_array().unwrap();
+            assert!(estimate_tokens(sent) <= 6000);
+            let text = claude_worker::render(sent, 0, 400_000);
+            assert!(text.ends_with(sent.last().unwrap()["content"].as_str().unwrap()));
+            assert!(text.contains("EUR") && text.contains("signed receipts"));
+            assert!(text.contains("ship by sea only"));
+            assert!(text.rfind("ship by sea only") > text.rfind("by rail"));
+            let call = r#"stock({"sku":72})"#;
+            let result = "TOOL RESULT: in stock";
+            assert_eq!(text.matches(call).count(), 1);
+            assert_eq!(text.matches(result).count(), 1);
+            assert!(text.find(call) < text.find(result));
+        }
+        msgs[4]["content"] = json!("sold out");
+        assert!(cached(sid, &msgs).is_none());
+    }
+
+    #[test]
+    fn rolling_excerpt_prioritizes_short_updates_and_complete_exchanges() {
+        let mut old = vec![
+            json!({"role":"user","content":"[Earlier summary]\nUse draft"}),
+            json!({"role":"assistant","tool_calls":[{"id":"check","function":{"name":"verify","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"check","content":"approved"}),
+            json!({"role":"user","content":"Use final instead"}),
+        ];
+        old.extend((0..5).map(|_| json!({"role":"user","content":"界".repeat(2000)})));
+        let text = rolling_excerpt(&old, 1000);
+        assert!(text.contains("Use final instead"));
+        assert!(text.contains("verify({})") && text.contains("TOOL RESULT: approved"));
+        for cap in [0, 32, 100, 150, 1000] {
+            let text = rolling_excerpt(&old, cap);
+            assert!(util::char_len(&text) <= cap);
+            assert_eq!(text.contains("verify({})"), text.contains("TOOL RESULT: approved"));
+        }
     }
 
     #[test]

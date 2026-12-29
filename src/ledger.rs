@@ -77,6 +77,19 @@ pub fn connect() -> DbResult<Connection> {
     for (name, decl) in [
         ("error_class", "TEXT DEFAULT ''"),
         ("latency_ms", "INTEGER"),
+        ("prompt_tokens", "INTEGER"),
+        ("cache_read_tokens", "INTEGER"),
+        ("cache_write_tokens", "INTEGER"),
+        ("total_tokens", "INTEGER"),
+        ("usage_state", "TEXT NOT NULL DEFAULT 'unknown'"),
+        ("usage_scope", "TEXT"),
+        ("raw_input_tokens", "INTEGER"),
+        ("raw_total_tokens", "INTEGER"),
+        ("last_step_input_tokens", "INTEGER"),
+        ("last_step_output_tokens", "INTEGER"),
+        ("last_step_cache_read_tokens", "INTEGER"),
+        ("last_step_cache_write_tokens", "INTEGER"),
+        ("last_step_total_tokens", "INTEGER"),
         ("error_detail", "TEXT DEFAULT ''"),
     ] {
         if !existing.iter().any(|c| c == name) {
@@ -105,19 +118,6 @@ pub struct Event<'a> {
     pub error_class: &'a str,
     pub latency_ms: Option<i64>,
     pub error_detail: &'a str,
-}
-
-pub fn json_to_sql(v: &Value) -> SqlValue {
-    match v {
-        Value::Null => SqlValue::Null,
-        Value::Bool(b) => SqlValue::Integer(*b as i64),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => SqlValue::Integer(i),
-            None => SqlValue::Real(n.as_f64().unwrap_or(0.0)),
-        },
-        Value::String(s) => SqlValue::Text(s.clone()),
-        other => SqlValue::Text(other.to_string()),
-    }
 }
 
 pub fn sql_to_json(v: ValueRef<'_>) -> Value {
@@ -169,22 +169,50 @@ fn cut(s: &str, n: usize) -> String {
 
 pub fn record(ev: &Event<'_>) -> DbResult<()> {
     let empty = Value::Object(Map::new());
-    let usage = ev.usage.filter(|u| u.is_object()).unwrap_or(&empty);
+    let local = ev.provider == "claude-code" && ev.cost_basis == "local";
+    let usage = ev.usage.filter(|u| !local && u.is_object()).unwrap_or(&empty);
     let cost = usage
         .get("cost")
         .filter(|c| !c.is_null())
         .and_then(|c| util::num(c).or_else(|| c.as_str().and_then(|s| s.parse().ok())))
         .filter(|c| *c >= 0.0);
-    let input = usage
-        .get("prompt_tokens")
-        .or_else(|| usage.get("input_tokens"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let output = usage
-        .get("completion_tokens")
-        .or_else(|| usage.get("output_tokens"))
-        .cloned()
-        .unwrap_or(Value::Null);
+    // An explicit null fresh count must not fall back to the inclusive prompt.
+    let count = |v: &Value| v.as_i64().filter(|n| *n >= 0);
+    let input = count(usage.get("input_tokens").unwrap_or(&usage["prompt_tokens"]));
+    let prompt = count(usage.get("prompt_tokens").unwrap_or(&usage["input_tokens"]));
+    let output = count(usage.get("completion_tokens").unwrap_or(&usage["output_tokens"]));
+    let total = count(&usage["total_tokens"]).or_else(|| prompt?.checked_add(output?));
+    // Only our adapters produce step metadata. Never interpret arbitrary API flags.
+    let worker = matches!(ev.provider, "claude-code" | "openai-codex");
+    let last = if worker { &usage["_last_step"] } else { &Value::Null };
+    let raw_key = if matches!(ev.provider, "claude-code" | "anthropic-api") {
+        "input_tokens"
+    } else {
+        "prompt_tokens"
+    };
+    let raw = if worker { count(&usage[raw_key]) } else { input.or(prompt) };
+    let raw_total = if worker || ev.provider == "anthropic-api" {
+        count(&usage["raw_total_tokens"])
+    } else {
+        count(&usage["total_tokens"])
+    };
+    let read = count(&usage["cache_read_tokens"])
+        .or_else(|| count(&usage["prompt_tokens_details"]["cached_tokens"]));
+    let write = count(&usage["cache_write_tokens"]);
+    let state = if local {
+        "local_no_inference"
+    } else if raw.is_some() && output.is_some() {
+        "reported"
+    } else if [raw, output, read, write, raw_total].iter().any(Option::is_some) {
+        "partial"
+    } else {
+        "missing"
+    };
+    let scope = match state {
+        "local_no_inference" | "missing" => None,
+        _ if worker && usage["_last_only"] == true => Some("last_step"),
+        _ => Some("attempt_total"),
+    };
     let client = ev.client.cloned().unwrap_or(Value::Null);
     let mut values: Vec<SqlValue> = vec![
         SqlValue::Integer(util::now_i()),
@@ -197,8 +225,21 @@ pub fn record(ev: &Event<'_>) -> DbResult<()> {
         SqlValue::Text(cut(ev.reason, 200)),
         SqlValue::Text(cut(ev.model_reason, 200)),
         SqlValue::Text(cut(ev.route, 200)),
-        json_to_sql(&input),
-        json_to_sql(&output),
+        input.into(),
+        output.into(),
+        prompt.into(),
+        read.into(),
+        write.into(),
+        total.into(),
+        SqlValue::Text(state.into()),
+        scope.map(String::from).into(),
+        raw.into(),
+        raw_total.into(),
+        count(&last[raw_key]).into(),
+        count(&last["completion_tokens"]).into(),
+        count(&last["cache_read_tokens"]).into(),
+        count(&last["cache_write_tokens"]).into(),
+        count(&last["raw_total_tokens"]).into(),
         cost.map(SqlValue::Real).unwrap_or(SqlValue::Null),
         SqlValue::Text(
             if ev.cost_basis.is_empty() {
@@ -230,10 +271,16 @@ pub fn record(ev: &Event<'_>) -> DbResult<()> {
     let db = connect()?;
     db.execute(
         "INSERT INTO events (ts, session, kind, provider, model, workload, status, reason, model_reason, route,
-                             input_tokens, output_tokens, cost_usd, cost_basis, turn_id,
+                             input_tokens, output_tokens, prompt_tokens, cache_read_tokens,
+                             cache_write_tokens, total_tokens, usage_state, usage_scope,
+                             raw_input_tokens, raw_total_tokens, last_step_input_tokens,
+                             last_step_output_tokens, last_step_cache_read_tokens,
+                             last_step_cache_write_tokens, last_step_total_tokens,
+                             cost_usd, cost_basis, turn_id,
                              client_machine, client_os, client_harness, client_version, client_address,
                              error_class, latency_ms, error_detail)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params_from_iter(values.iter()),
     )?;
     Ok(())
@@ -248,7 +295,11 @@ pub const SUBSCRIPTION_PROVIDERS: [&str; 5] = [
 ];
 const EVENT_FIELDS: &str =
     "id, ts, session, kind, provider, model, workload, status, reason, model_reason, route,
-                  input_tokens, output_tokens, cost_usd, cost_basis,
+                  input_tokens, output_tokens, prompt_tokens, cache_read_tokens,
+                  cache_write_tokens, total_tokens, usage_state, usage_scope,
+                  raw_input_tokens, raw_total_tokens, last_step_input_tokens, last_step_output_tokens,
+                  last_step_cache_read_tokens, last_step_cache_write_tokens, last_step_total_tokens,
+                  cost_usd, cost_basis,
                   client_machine, client_os, client_harness, client_version, client_address,
                   error_class, latency_ms, error_detail";
 
@@ -390,7 +441,9 @@ pub fn activity(
         &format!(
             "SELECT COALESCE(client_machine,''), COALESCE(client_os,''), COALESCE(client_harness,''),
                     MAX(COALESCE(client_version,'')), provider, model,
-                    COUNT(*), SUM(status='complete'), COALESCE(SUM(input_tokens),0) + COALESCE(SUM(output_tokens),0),
+                    COUNT(*), SUM(status='complete'),
+                    CASE WHEN COUNT(total_tokens)=COUNT(*) AND COUNT(CASE WHEN usage_scope='attempt_total' THEN 1 END)=COUNT(*)
+                         THEN SUM(total_tokens) END,
                     COALESCE(SUM(cost_usd),0), MAX(ts)
              FROM events WHERE {} GROUP BY 1, 3, 5, 6 ORDER BY 7 DESC LIMIT 200",
             cw.join(" AND ")
@@ -418,12 +471,14 @@ pub fn activity(
     }))
 }
 
-/// (ts, provider, model, input_tokens, output_tokens) for completed inference since `since_ts`.
+/// Weight only measured, complete attempts; legacy input semantics are ambiguous.
 pub fn usage_rows(since_ts: f64) -> DbResult<Vec<(f64, String, String, f64, f64)>> {
     let db = connect()?;
     let mut stmt = db.prepare(
-        "SELECT ts, provider, model, input_tokens, output_tokens FROM events
-         WHERE kind='inference' AND status='complete' AND ts>=?",
+        "SELECT ts, provider, model, prompt_tokens, output_tokens FROM events
+         WHERE kind='inference' AND status='complete' AND ts>=?
+           AND usage_scope='attempt_total' AND usage_state='reported'
+           AND prompt_tokens IS NOT NULL AND output_tokens IS NOT NULL",
     )?;
     let rows = stmt
         .query_map([since_ts as i64], |r| {
@@ -431,25 +486,53 @@ pub fn usage_rows(since_ts: f64) -> DbResult<Vec<(f64, String, String, f64, f64)
                 r.get::<_, Option<f64>>(0)?.unwrap_or(0.0),
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, Option<f64>>(3).unwrap_or(None).unwrap_or(0.0),
-                r.get::<_, Option<f64>>(4).unwrap_or(None).unwrap_or(0.0),
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
+// SQLite SUM skips NULLs, which would silently label a partial sum as complete.
+// Only interpolate fixed schema names; status commands can read pre-migration ledgers.
+fn token_sums(columns: &[String]) -> String {
+    let complete = if columns.iter().any(|c| c == "usage_scope") {
+        " AND COUNT(CASE WHEN kind='inference' AND usage_scope='attempt_total' THEN 1 END)=COUNT(CASE WHEN kind='inference' THEN 1 END)"
+    } else { "" };
+    ["input_tokens", "output_tokens", "prompt_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens"]
+        .iter()
+        .map(|&name| {
+            if columns.iter().any(|c| c == name) {
+                format!("CASE WHEN COUNT(CASE WHEN kind='inference' THEN {name} END)=COUNT(CASE WHEN kind='inference' THEN 1 END){complete} THEN SUM(CASE WHEN kind='inference' THEN {name} END) END AS {name}")
+            } else {
+                format!("NULL AS {name}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[test]
+fn decision_does_not_mask_measured_inference() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE events(kind TEXT, usage_scope TEXT, input_tokens INTEGER); INSERT INTO events VALUES ('decision',NULL,NULL),('inference','attempt_total',7)").unwrap();
+    let sql = format!("SELECT {} FROM events", token_sums(&columns(&db).unwrap()));
+    assert_eq!(db.query_row(&sql, [], |r| r.get::<_, Option<i64>>(0)).unwrap(), Some(7));
+    db.execute_batch("INSERT INTO events VALUES ('inference',NULL,NULL)").unwrap();
+    assert_eq!(db.query_row(&sql, [], |r| r.get::<_, Option<i64>>(0)).unwrap(), None);
+}
+
 pub fn snapshot() -> DbResult<Value> {
     let db = connect()?;
     let totals = query_dicts(
         &db,
-        "SELECT COUNT(*) AS events,
+        &format!("SELECT COUNT(*) AS events,
                 SUM(CASE WHEN kind='inference' THEN 1 ELSE 0 END) AS calls,
                 SUM(CASE WHEN kind='decision' THEN 1 ELSE 0 END) AS decisions,
                 COALESCE(SUM(cost_usd),0) AS known_cost,
                 SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS unknown_cost,
-                COALESCE(SUM(input_tokens),0) AS input_tokens,
-                COALESCE(SUM(output_tokens),0) AS output_tokens FROM events",
+                {} FROM events", token_sums(&columns(&db)?)),
         &[],
     )?
     .into_iter()
@@ -527,11 +610,10 @@ pub fn usage_report(hours: i64, by: &str, limit: i64) -> DbResult<Value> {
         &db,
         &format!(
             "SELECT {}, COUNT(*), SUM(status='complete'), SUM(status!='complete'),
-                    COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-                    COALESCE(SUM(cost_usd),0)
+                    COALESCE(SUM(cost_usd),0), {}
              FROM events WHERE kind='inference' AND ts>=?
              GROUP BY 1, 2 ORDER BY 3 DESC LIMIT ?",
-            group
+            group, token_sums(&columns(&db)?)
         ),
         &[
             SqlValue::Integer(since),
@@ -545,8 +627,9 @@ pub fn usage_report(hours: i64, by: &str, limit: i64) -> DbResult<Value> {
         "rows": rows.into_iter().map(|r| json!({
             "provider": r[0], "model": if util::truthy(&r[1]) { r[1].clone() } else { Value::Null },
             "calls": r[2], "ok": or0(&r[3]), "errors": or0(&r[4]),
-            "input_tokens": r[5], "output_tokens": r[6],
-            "cost_usd": util::f64v(util::round_to(util::num(&r[7]).unwrap_or(0.0), 6)),
+            "input_tokens": r[6], "output_tokens": r[7], "prompt_tokens": r[8],
+            "cache_read_tokens": r[9], "cache_write_tokens": r[10], "total_tokens": r[11],
+            "cost_usd": util::f64v(util::round_to(util::num(&r[5]).unwrap_or(0.0), 6)),
         })).collect::<Vec<_>>(),
     }))
 }

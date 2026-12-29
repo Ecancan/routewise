@@ -6,7 +6,7 @@
 //! No OAuth token is read, copied or forwarded; only the binary is executed.
 
 use crate::http::{Failure, Kind};
-use crate::{live_events, paths, proc, skill_bridge, util};
+use crate::{live_events, paths, proc, skill_bridge, storage, util};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -62,7 +62,12 @@ const BINARY_ERRORS: [(&str, u16); 8] = [
 ];
 
 pub fn worker_error(message: impl Into<String>, status: u16) -> Failure {
-    Failure::new("ClaudeWorkerError", Kind::Other, message).with_status(Some(status))
+    Failure::new("ClaudeWorkerError", Kind::WorkerOutcomeUnknown, message).with_status(Some(status))
+}
+
+// Only preflight failures and Command::spawn errors can opt in to failover.
+fn not_started(message: impl Into<String>, status: u16) -> Failure {
+    Failure::new("ClaudeWorkerError", Kind::WorkerNotStarted, message).with_status(Some(status))
 }
 
 pub fn config(cfg: &Value) -> Value {
@@ -145,18 +150,30 @@ fn state_file() -> PathBuf {
     paths::var_dir().join("claude_worker_sessions.json")
 }
 
-fn load() -> Map<String, Value> {
-    util::read_json(&state_file())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+fn load() -> Option<Map<String, Value>> {
+    use std::io::{Error, ErrorKind};
+    match std::fs::read(state_file()) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(db)) => return Some(db),
+            _ => storage::SESSION_READ.record(Error::from(ErrorKind::InvalidData)),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(Map::new()),
+        Err(e) => storage::SESSION_READ.record(e),
+    }
+    None
 }
 
-fn save(data: &Map<String, Value>) {
-    let _ = util::replace_write(
-        &state_file(),
-        Value::Object(data.clone()).to_string().as_bytes(),
-        Some(0o600),
-    );
+fn update_session(sid: &str, entry: Value) {
+    let _guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    // Only a missing file is an empty map. Never overwrite an unreadable map.
+    let Some(mut db) = load() else { return; };
+    db.insert(sid.to_string(), entry);
+    let now = util::now();
+    db.retain(|_, v| now - util::num(util::get(v, "ts")).unwrap_or(0.0) <= 7.0 * 86400.0);
+    let text = Value::Object(db).to_string();
+    if let Err(e) = util::atomic_write(&state_file(), text.as_bytes(), true) {
+        storage::SESSION_WRITE.record(e);
+    }
 }
 
 // ------------------------------------------------------------- prompt render
@@ -172,6 +189,69 @@ fn text(message: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+pub const CLIENT_ONLY: &str = "This request needs a client tool-capable route. The VM worker cannot use client files or tools. Connect a compatible client route and retry.";
+
+/// Determine ownership before routing, not from the worker's permission flags.
+/// The skill bridge can request skill documents, not arbitrary client actions.
+pub fn requires_client(body: &Value) -> Result<bool, &'static str> {
+    const MISSING: &str = "Requested client tool unavailable. Enable it on the client and include its function definition.";
+    let tools = match &body["tools"] {
+        Value::Null => &[][..],
+        Value::Array(list) => list.as_slice(),
+        _ => return Err(MISSING),
+    };
+    let mut names = std::collections::HashSet::new();
+    for tool in tools {
+        let name = tool["function"]["name"].as_str().ok_or(MISSING)?;
+        if tool["type"] != "function" || name.trim().is_empty() {
+            return Err(MISSING);
+        }
+        names.insert(name);
+    }
+    let choice = &body["tool_choice"];
+    let disabled = choice == "none";
+    if choice == "required" {
+        if tools.is_empty() { return Err(MISSING); }
+    } else if !choice.is_null() && choice != "auto" && !disabled {
+        let name = choice["function"]["name"].as_str().ok_or(MISSING)?;
+        if choice["type"] != "function" || !names.contains(name) {
+            return Err(MISSING);
+        }
+    }
+    let messages = body["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
+    // A pending client result must not be replayed as a new VM task, even
+    // when the harness drops the tool list on its final round.
+    let last = messages.iter().rposition(|m| m["role"] == "user");
+    let tail = &messages[last.map_or(0, |i| i + 1)..];
+    let mut skills = std::collections::HashSet::new();
+    for m in tail {
+        for call in m["tool_calls"].as_array().into_iter().flatten() {
+            match (call["function"]["name"].as_str(), call["id"].as_str()) {
+                (Some("skill_view" | "skill"), Some(id)) => { skills.insert(id); }
+                _ => return Ok(true),
+            }
+        }
+        if m["role"] == "function" || (m["role"] == "tool"
+            && !skills.contains(util::str_or(m, "tool_call_id", ""))) {
+            return Ok(true);
+        }
+    }
+    // Explicit client references are hints only in the current user turn.
+    // Never stat a caller's path or copy it into a diagnostic.
+    let latest = last.map(|i| text(&messages[i])).unwrap_or_default();
+    let local = latest.contains("/Users/") || latest.contains("/Volumes/");
+    let actions = names.iter().any(|&n| !matches!(n, "skill_view" | "skill"));
+    if local && (disabled || !actions) {
+        return Err(MISSING);
+    }
+    for name in latest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+        if name.starts_with("mcp__") && (disabled || !names.contains(name) && !names.contains("tool_call")) {
+            return Err(MISSING);
+        }
+    }
+    Ok(actions || (!choice.is_null() && choice != "auto"))
 }
 
 /// Keep the head and the tail of an oversized text (character based, like Python).
@@ -327,9 +407,14 @@ pub fn render(messages: &[Value], start: usize, limit: usize) -> String {
 fn fingerprint(messages: &[Value]) -> String {
     let seen: Vec<Value> = messages
         .iter()
-        .filter(|m| !matches!(util::str_or(m, "role", ""), "system" | "developer"))
         .map(|m| {
-            let mut entry = vec![m["role"].clone(), json!(util::take_chars(text(m).trim(), 200))];
+            // Digest full text per message so the serialized history stays small.
+            let mut entry = vec![m["role"].clone(), json!(util::sha256_hex(text(m).as_bytes()))];
+            if let Some(calls) = m["tool_calls"].as_array().filter(|c| !c.is_empty()) {
+                let functions: Vec<_> = calls.iter().map(|c| &c["function"]).collect();
+                let data = util::py_dumps(&json!(functions), false, true);
+                entry.push(json!(util::sha256_hex(data.as_bytes())));
+            }
             for (index, part) in m["content"].as_array().into_iter().flatten().enumerate() {
                 if part["type"] == "image_url" {
                     let image = &part["image_url"];
@@ -341,6 +426,25 @@ fn fingerprint(messages: &[Value]) -> String {
         })
         .collect();
     util::sha256_hex(util::py_dumps(&Value::Array(seen), false, false).as_bytes())
+}
+
+/// `consumed` counts both the request and the reply returned to the client.
+/// Pre-upgrade records lack a reply digest and only checked a text prefix;
+/// start fresh once rather than trusting an unverifiable transcript.
+fn resume_point(state: &Value, messages: &[Value]) -> Option<(String, usize)> {
+    let session = util::get_str(state, "claude_session").filter(|s| !s.is_empty())?;
+    let consumed = usize::try_from(state["consumed"].as_u64()?).ok()?;
+    let sent = consumed.checked_sub(1)?;
+    let next = messages.get(sent)?;
+    let reply = util::get_str(state, "reply_history")?;
+    if util::get_str(state, "history")? != fingerprint(&messages[..sent]) {
+        return None;
+    }
+    if next["role"] != "assistant" {
+        // Some clients omit the reply; don't skip their next user turn.
+        return Some((session.to_owned(), sent));
+    }
+    (reply == fingerprint(std::slice::from_ref(next))).then(|| (session.to_owned(), consumed))
 }
 
 fn classify(text: &str) -> Option<u16> {
@@ -378,7 +482,11 @@ fn job_key(body: &Value, sid: &str) -> String {
 
 /// Idempotent worker turn: an identical retry attaches to the running job or
 /// receives the finished result instead of re-running Claude.
-pub fn complete(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failure> {
+pub fn complete(body: &Value, model: &str, sid: &str, cfg: &Value, replayed: &mut bool) -> Result<Value, Failure> {
+    // Before skill writes, job lookup, session changes or process creation.
+    if requires_client(body) != Ok(false) {
+        return Err(worker_error(CLIENT_ONLY, 400));
+    }
     let wcfg = config(cfg);
     let mut body = body.clone();
     if util::truthy(util::get(&wcfg, "enabled")) {
@@ -416,6 +524,8 @@ pub fn complete(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Val
         }
     };
     if !owner {
+        // Only the job owner incurred provider usage, even on a shared failure.
+        *replayed = true;
         let wait = util::num(util::get(&wcfg, "timeout_seconds")).unwrap_or(3600.0) + 60.0;
         let guard = job
             .state
@@ -463,13 +573,13 @@ fn worker_input(messages: &[Value], prompt: String, args: &mut Vec<String>) -> R
             let block = image.as_str().or_else(|| image["url"].as_str())
                 .filter(|url| url.starts_with("data:"))
                 .and_then(crate::apikey::image_block)
-                .ok_or_else(|| worker_error("Claude Code requires a valid inline base64 PNG, JPEG, GIF or WebP image", 400))?;
+                .ok_or_else(|| not_started("Claude Code requires a valid inline base64 PNG, JPEG, GIF or WebP image", 400))?;
             blocks.push(block);
         }
     }
     if blocks.is_empty() {
         if prompt.trim().is_empty() {
-            return Err(worker_error("nothing to send to claude worker", 400));
+            return Err(not_started("nothing to send to claude worker", 400));
         }
         return Ok(prompt);
     }
@@ -484,40 +594,21 @@ fn worker_input(messages: &[Value], prompt: String, args: &mut Vec<String>) -> R
 fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failure> {
     let wcfg = config(cfg);
     if !util::truthy(util::get(&wcfg, "enabled")) {
-        return Err(worker_error("claude worker disabled", 403));
+        return Err(not_started("claude worker disabled", 403));
     }
-    let exe = binary_path(&wcfg).ok_or_else(|| worker_error("claude binary not found", 503))?;
+    let exe = binary_path(&wcfg).ok_or_else(|| not_started("claude binary not found", 503))?;
     let messages: Vec<Value> = util::get(body, "messages")
         .as_array()
         .cloned()
         .unwrap_or_default();
     let state = {
         let _g = state_lock().lock();
-        load().get(sid).cloned().unwrap_or_else(|| json!({}))
+        load().and_then(|mut db| db.remove(sid)).unwrap_or_else(|| json!({}))
     };
-    let mut resume = util::get_str(&state, "claude_session")
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let mut consumed = if resume.is_some() {
-        util::num(util::get(&state, "consumed")).unwrap_or(0.0) as usize
-    } else {
-        0
+    let (mut resume, mut consumed) = match resume_point(&state, &messages) {
+        Some((session, start)) => (Some(session), start),
+        None => (None, 0),
     };
-    let sent = consumed.saturating_sub(1);
-    let history = util::get_str(&state, "history").unwrap_or("");
-    if consumed > messages.len()
-        || (resume.is_some()
-            && !history.is_empty()
-            && history != fingerprint(&messages[..sent.min(messages.len())]))
-    {
-        resume = None;
-        consumed = 0;
-    } else if resume.is_some()
-        && consumed > 0
-        && util::get_str(&messages[consumed - 1], "role") != Some("assistant")
-    {
-        consumed -= 1;
-    }
     // The worker's own session (with all its tool work) is over the context threshold:
     // continue in a fresh Claude session seeded with the (already compacted) transcript.
     let session_tokens = util::num(util::get(&state, "context_tokens")).unwrap_or(0.0) as usize;
@@ -632,13 +723,18 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
         env: Some(env),
         timeout: Duration::from_secs_f64(timeout),
     };
-    // The line callback runs on a reader thread; carry the caller's turn tag across.
-    let turn = live_events::current_turn();
-    let mut pending = std::collections::HashMap::new();
-    let out = match proc::run_live(spec, &mut |line| {
-        if let Some(mut ev) = live_event_from_line(line) {
-            pair_tools(&mut ev, &mut pending);
-            live_events::with_turn(turn.clone(), || live_events::claude(sid, "stream", ev));
+    // Share the turn tag and its progress counter with the reader thread.
+    let turn = live_events::current_context();
+    let mut pending = HashMap::new();
+    let counters = std::sync::Arc::new(std::sync::Mutex::new(WorkerCounters::default()));
+    let observed = counters.clone();
+    let stream_sid = sid.to_owned();
+    let finish = || std::mem::take(&mut *counters.lock().unwrap_or_else(|e| e.into_inner())).finish();
+    let out = match proc::run_live(spec, move |line, deadline| {
+        let Ok(event) = serde_json::from_str::<Value>(line) else { return };
+        observed.lock().unwrap_or_else(|e| e.into_inner()).observe(&event);
+        if let Some(ev) = live_event(&event, &mut pending) {
+            live_events::with_context(turn.clone(), || live_events::emit_until(&stream_sid, "claude-code", "stream", ev, Some(deadline)));
         }
     }) {
         Ok(o) => o,
@@ -646,7 +742,7 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
             return Err(worker_error(
                 format!("claude worker timed out after {}s", timeout as i64),
                 504,
-            ))
+            ).with_usage(finish()))
         }
         Err(proc::RunError::Spawn(e)) => {
             let name = if e.kind() == std::io::ErrorKind::NotFound {
@@ -654,7 +750,7 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
             } else {
                 "OSError"
             };
-            return Err(worker_error(
+            return Err(not_started(
                 format!("claude worker could not start ({})", name),
                 503,
             ));
@@ -678,7 +774,7 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
             code = Some(429);
         }
         let code = code.unwrap_or(502);
-        crate::handoff::note_progress(sid, &progress_digest(&out.stdout));
+        // No handoff: a session-scoped progress note could leak into a later turn.
         let detail = failure_summary(out.code, &data, &out.stderr, code, limits.as_ref());
         let mut err =
             worker_error(format!("claude worker failed (status {})", code), code).with_detail(detail);
@@ -689,7 +785,7 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
                 err.retry_after = Some((secs as u64).to_string());
             }
         }
-        return Err(err);
+        return Err(err.with_usage(finish()));
     }
     let session = util::get_str(&data, "session_id")
         .filter(|s| !s.is_empty())
@@ -697,33 +793,69 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
         .or(resume);
     let max_result = util::num(util::get(&wcfg, "max_result_chars")).unwrap_or(60000.0) as usize;
     let result = util::take_chars(result_text.unwrap_or(""), max_result);
-    {
-        let _g = state_lock().lock();
-        let mut db = load();
-        db.insert(
-            sid.to_string(),
-            json!({"claude_session": session, "consumed": messages.len() + 1,
-                   "history": fingerprint(&messages), "ts": util::now_i(),
-                   "context_tokens": context_tokens(&out.stdout)}),
-        );
-        let now = util::now();
-        db.retain(|_, v| now - util::num(util::get(v, "ts")).unwrap_or(0.0) <= 7.0 * 86400.0);
-        save(&db);
-    }
-    let usage = util::get(&data, "usage");
-    let n = |k: &str| util::num(util::get(usage, k)).unwrap_or(0.0) as i64;
-    let prompt_tokens =
-        n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-    let completion_tokens = n("output_tokens");
+    let reply = json!({"role": "assistant", "content": result});
+    let history = fingerprint(&messages);
+    let reply_history = fingerprint(std::slice::from_ref(&reply));
+    // Do not replay a completed, potentially side-effecting worker on a storage failure.
+    update_session(sid, json!({"claude_session": session, "consumed": messages.len() + 1,
+        "history": history, "reply_history": reply_history, "ts": util::now_i(),
+        "context_tokens": context_tokens(&out.stdout)}));
     Ok(json!({
         "id": format!("chatcmpl-rw-{}", util::uuid_hex()), "object": "chat.completion",
         "created": util::now_i(), "model": "auto",
         "_execution_model": data["_execution_model"].as_str()
             .or_else(|| (!chosen.is_empty()).then_some(chosen.as_str())),
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": result}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                  "total_tokens": prompt_tokens + completion_tokens},
+        "choices": [{"index": 0, "message": reply, "finish_reason": "stop"}],
+        "usage": finish(),
     }))
+}
+
+// Capture only sanitized counts, including on timeout before parse_stream runs.
+#[derive(Default)]
+struct WorkerCounters {
+    last: Value,
+    result: Value,
+}
+
+impl WorkerCounters {
+    fn observe(&mut self, event: &Value) {
+        if !event["parent_tool_use_id"].is_null() { return; }
+        if event["type"] == "assistant" {
+            self.last = worker_usage(&event["message"]["usage"]);
+        } else if event["type"] == "result" || (event.get("type").is_none() && event.get("result").is_some()) {
+            self.result = worker_usage(&event["usage"]);
+        }
+    }
+
+    fn finish(self) -> Value {
+        let measured = |v: &Value| v.as_object().is_some_and(|m| m.values().any(Value::is_number));
+        let mut usage = self.result;
+        if measured(&self.last) {
+            if !measured(&usage) {
+                usage = self.last.clone();
+                usage["_last_only"] = json!(true);
+            }
+            usage["_last_step"] = self.last;
+        }
+        usage
+    }
+}
+
+/// Only the final result is cumulative. Chat prompt tokens include both cache
+/// buckets; the ledger records fresh input separately from that inclusive sum.
+pub(crate) fn worker_usage(u: &Value) -> Value {
+    let n = |k: &str| u[k].as_i64().filter(|v| *v >= 0);
+    let input = n("input_tokens");
+    let read = n("cache_read_input_tokens");
+    let write = n("cache_creation_input_tokens");
+    let output = n("output_tokens");
+    let prompt = input.and_then(|i| i.checked_add(read?)?.checked_add(write?));
+    json!({
+        "input_tokens": input, "cache_read_tokens": read, "cache_write_tokens": write,
+        "prompt_tokens": prompt, "completion_tokens": output,
+        "raw_total_tokens": n("total_tokens"),
+        "total_tokens": n("total_tokens").or_else(|| prompt.and_then(|p| p.checked_add(output?))),
+    })
 }
 
 /// Diagnostic one-liner for a failed run (dashboard Activity details).
@@ -790,115 +922,55 @@ fn window_label(key: &str) -> String {
     }
 }
 
-/// Map one `stream-json` line to a live event (or None to skip).
-fn pair_tools(ev: &mut Value, pending: &mut std::collections::HashMap<String, String>) {
-    // Private to one CLI invocation. Results may arrive out of order.
-    for part in ev["parts"].as_array().into_iter().flatten() {
-        if let (Some(id), Some(name)) = (part["id"].as_str(), part["name"].as_str()) {
-            if !id.is_empty() { pending.insert(id.to_owned(), name.to_owned()); }
-        }
-    }
-    if let Some(results) = ev.get_mut("tool_results").and_then(Value::as_array_mut) {
-        for result in results {
-            if let Some(name) = result["id"].as_str().and_then(|id| pending.remove(id)) {
-                result["name"] = Value::String(name);
-            }
-        }
-    }
+/// Build only tool lifecycle metadata. Correlation IDs stay private to this
+/// CLI invocation; results can arrive out of order or without a matching call.
+#[cfg(test)]
+fn live_event_from_line(line: &str, pending: &mut HashMap<String, String>) -> Option<Value> {
+    live_event(&serde_json::from_str::<Value>(line).ok()?, pending)
 }
 
-fn live_event_from_line(line: &str) -> Option<Value> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('{') {
-        return None;
-    }
-    let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
-        return None;
-    };
-    let kind = util::get_str(&event, "type").unwrap_or("");
-    match kind {
-        "system" => {
-            let subtype = util::get_str(&event, "subtype").unwrap_or("");
-            Some(json!({"label": format!("system {}", subtype)}))
-        }
+fn live_event(event: &Value, pending: &mut HashMap<String, String>) -> Option<Value> {
+    let blocks = event["message"]["content"].as_array()?;
+    match event["type"].as_str()? {
         "assistant" => {
-            let msg = util::get(&event, "message");
-            let mut parts: Vec<Value> = Vec::new();
-            if let Some(blocks) = util::get(msg, "content").as_array() {
-                for block in blocks {
-                    match util::get_str(block, "type").unwrap_or("") {
-                        "text" => {
-                            let t = util::str_or(block, "text", "");
-                            if !t.trim().is_empty() {
-                                parts.push(json!({"type": "text", "text_head": util::take_chars(t, 1500)}));
-                            }
-                        }
-                        "thinking" => {
-                            let t = util::str_or(block, "thinking", "");
-                            if !t.trim().is_empty() {
-                                parts.push(json!({"type": "thinking", "text_head": util::take_chars(t, 1500)}));
-                            }
-                        }
-                        "tool_use" => {
-                            let name = util::get_str(block, "name").unwrap_or("?");
-                            let args = util::py_dumps(util::get(block, "input"), false, false);
-                            parts.push(json!({
-                                "type": "tool_call",
-                                "id": block["id"],
-                                "name": name,
-                                "args_head": util::take_chars(&args, 160),
-                            }));
-                        }
-                        _ => {}
-                    }
+            let mut parts = Vec::new();
+            for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
+                let name = live_events::tool_name(block["name"].as_str().unwrap_or(""));
+                if let Some(id) = block["id"].as_str().filter(|s| !s.is_empty()) {
+                    pending.insert(id.to_owned(), name.to_owned());
                 }
+                parts.push(json!({"type": "tool_call", "name": name}));
             }
             (!parts.is_empty()).then(|| json!({"parts": parts}))
         }
         "user" => {
-            // Tool results arrive as user messages; summarize the head only.
-            let msg = util::get(&event, "message");
-            let mut heads: Vec<Value> = Vec::new();
-            if let Some(blocks) = util::get(msg, "content").as_array() {
-                for block in blocks {
-                    if util::get_str(block, "type") == Some("tool_result") {
-                        let content = util::get(block, "content");
-                        let text = match content {
-                            Value::String(s) => s.clone(),
-                            v => util::py_dumps(v, false, false),
-                        };
-                        heads.push(json!({"id":block["tool_use_id"], "is_error":block["is_error"] == true,
-                            "tool_result_head": util::take_chars(&text, 160)}));
-                    }
-                }
+            let mut results = Vec::new();
+            for block in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                let name = block["tool_use_id"].as_str().and_then(|id| pending.remove(id));
+                results.push(json!({
+                    "name": name.as_deref().unwrap_or("tool"),
+                    "is_error": block["is_error"] == true,
+                }));
             }
-            (!heads.is_empty()).then(|| json!({"tool_results": heads}))
+            (!results.is_empty()).then(|| json!({"tool_results": results}))
         }
-        "rate_limit_event" => Some(json!({"label": "rate limit update"})),
         _ => None,
     }
 }
 
-
-/// What the worker did before it stopped: assistant notes and tool calls, newest last.
+/// Keep interrupted-worker handoffs subject to the same metadata-only policy.
+#[cfg(test)]
 pub fn progress_digest(stdout: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    let mut pending = HashMap::new();
     for line in stdout.lines() {
-        let Some(ev) = live_event_from_line(line) else { continue };
-        for p in ev["parts"].as_array().into_iter().flatten() {
-            match p["type"].as_str() {
-                Some("text") => lines.push(format!("- said: {}", clip(p["text_head"].as_str().unwrap_or(""), 600))),
-                Some("tool_call") => lines.push(format!(
-                    "- ran {}({})",
-                    p["name"].as_str().unwrap_or("?"),
-                    p["args_head"].as_str().unwrap_or("")
-                )),
-                _ => {}
-            }
+        let Some(ev) = live_event_from_line(line, &mut pending) else { continue };
+        for call in ev["parts"].as_array().into_iter().flatten() {
+            lines.push(format!("- started {}", call["name"].as_str().unwrap_or("tool")));
         }
-        for r in ev["tool_results"].as_array().into_iter().flatten() {
-            let tag = if r["is_error"] == true { "error" } else { "result" };
-            lines.push(format!("  {}: {}", tag, r["tool_result_head"].as_str().unwrap_or("")));
+        for result in ev["tool_results"].as_array().into_iter().flatten() {
+            let status = if result["is_error"] == true { "failed" } else { "finished" };
+            lines.push(format!("  {}: {status}", result["name"].as_str().unwrap_or("tool")));
         }
     }
     let keep = lines.len().saturating_sub(60);
@@ -910,7 +982,6 @@ fn valid_model(m: &str) -> bool {
         && m.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
 }
 
-/// (final result event, latest rate-limit info) from `stream-json` output.
 /// Context size of the session after the run: the last top-level assistant call's input
 /// (fresh + cache read + cache creation). The result event's usage is summed over all calls,
 /// so it would overstate the context.
@@ -931,6 +1002,7 @@ pub fn context_tokens(text: &str) -> i64 {
     last
 }
 
+/// (final result event, latest rate-limit info) from `stream-json` output.
 pub fn parse_stream(text: &str) -> (Value, Option<Value>) {
     let mut result = json!({});
     let mut assistant_model = None;
@@ -1083,6 +1155,135 @@ pub fn last_limits() -> Option<Value> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn storage_faults() {
+        // Child process isolates var_dir, counters and actual warning output.
+        if std::env::var_os("RW_STORAGE_TEST_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "claude_worker::tests::storage_faults", "--nocapture"])
+                .env("RW_STORAGE_TEST_CHILD", "1")
+                .output().unwrap();
+            let log = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{log}");
+            for op in ["session_write", "journal_write"] {
+                for class in ["ENOSPC", "EROFS"] {
+                    assert!(log.contains(&format!("op={op} error={class} ")), "{log}");
+                }
+            }
+            assert!(!log.contains("CANARY") && !log.contains('/'));
+            assert!(!log.contains(&util::sha256_hex(b"CANARY")));
+            eprint!("{log}");
+            return;
+        }
+        use std::fs;
+        let dir = tempfile::Builder::new().prefix("CANARY").tempdir().unwrap();
+        std::env::set_var("ROUTEWISE_VAR_DIR", dir.path());
+        assert_eq!(paths::var_dir(), dir.path());
+        let sid = "CANARY";
+        let entry = |id: &str| json!({"claude_session":id, "ts":util::now_i()});
+        update_session(sid, entry("CANARY-old"));
+        live_events::claude(sid, "turn_start", json!({}));
+        let original = fs::read(state_file()).unwrap();
+        let journal = fs::read(live_events::file_for(sid)).unwrap();
+        let turn = live_events::StreamTurn::new(sid, "storage-fault".into());
+        let mut seen = 0;
+        for (n, errno) in [(1, libc::ENOSPC), (2, libc::EROFS)] {
+            util::WRITE_FAULT.with(|f| f.set(Some(errno)));
+            update_session(sid, entry("CANARY-new"));
+            util::WRITE_FAULT.with(|f| f.set(Some(errno)));
+            live_events::with_context(Some(turn.clone()), || {
+                live_events::codex(sid, "turn_start", json!({}));
+            });
+            assert!(turn.progress(&mut seen).is_empty());
+            assert_eq!(seen, 0);
+            assert_eq!(fs::read(state_file()).unwrap(), original);
+            assert_eq!(fs::read(live_events::file_for(sid)).unwrap(), journal);
+            assert_eq!(load().unwrap()[sid]["claude_session"], "CANARY-old");
+            assert_eq!(fs::read_dir(paths::var_dir()).unwrap().count(), 3);
+            assert_eq!(storage::health()["session_write_errors_total"], n);
+            assert_eq!(storage::health()["journal_write_errors_total"], n);
+        }
+        update_session(sid, entry("recovered"));
+        live_events::claude(sid, "done", json!({}));
+        assert_eq!(load().unwrap()[sid]["claude_session"], "recovered");
+        assert_eq!(live_events::read(sid, 0)["events"].as_array().unwrap().len(), 2);
+        live_events::with_context(Some(turn.clone()), || {
+            live_events::codex(sid, "turn_start", json!({}));
+        });
+        assert_eq!(turn.progress(&mut seen), ["Codex · working\n"]);
+        assert!(turn.progress(&mut seen).is_empty());
+        fs::write(state_file(), b"{CANARY").unwrap();
+        update_session(sid, entry("ignored"));
+        assert_eq!(fs::read(state_file()).unwrap(), b"{CANARY");
+        assert_eq!(storage::health()["session_read_errors_total"], 1);
+    }
+
+    #[test]
+    fn history_detects_edits_through_the_end_of_each_message() {
+        for n in [200, 201, 4096] {
+            let prefix = format!("{} FACT=", "x".repeat(n - 7));
+            let before = json!({"role":"user", "content":format!("{prefix}A")});
+            let after = json!({"role":"user", "content":format!("{prefix}B")});
+            assert_ne!(fingerprint(&[before]), fingerprint(&[after]), "position {n}");
+        }
+        for role in ["system", "developer", "assistant", "tool"] {
+            let mut messages = [
+                json!({"role":"user", "content":"start"}),
+                json!({"role":role, "content":[{"type":"text", "text":"ü".repeat(300)},
+                                               {"type":"text", "text":"A"}]}),
+            ];
+            let saved = fingerprint(&messages);
+            messages[1]["content"][1]["text"] = json!("B");
+            assert_ne!(saved, fingerprint(&messages), "role {role}");
+        }
+    }
+
+    #[test]
+    fn resume_checks_the_consumed_prefix_including_the_returned_reply() {
+        let mut messages = [
+            json!({"role":"user", "content":format!("{} FACT=A", "x".repeat(4089))}),
+            json!({"role":"assistant", "content":"ACK-1"}),
+            json!({"role":"user", "content":"NEXT"}),
+        ];
+        let state = json!({
+            "claude_session":"fixture-1", "consumed":2,
+            "history":fingerprint(&messages[..1]), "reply_history":fingerprint(&messages[1..2]),
+        });
+        let (_, start) = resume_point(&state, &messages).unwrap();
+        assert_eq!(render(&messages, start, 10000), "USER: NEXT");
+        assert!(resume_point(&state, &messages[..1]).is_none());
+        messages[1]["content"] = json!("ACK-B");
+        assert!(resume_point(&state, &messages).is_none());
+        messages[1] = messages[2].clone();
+        assert_eq!(resume_point(&state, &messages[..2]), Some(("fixture-1".into(), 1)));
+        messages[0]["content"] = json!(format!("{} FACT=B", "x".repeat(4089)));
+        assert!(resume_point(&state, &messages[..2]).is_none());
+    }
+
+    #[test]
+    fn legacy_history_cannot_authorize_resume() {
+        let messages = [
+            json!({"role":"user", "content":"x".repeat(201)}),
+            json!({"role":"assistant", "content":"ACK-1"}),
+            json!({"role":"user", "content":"NEXT"}),
+        ];
+        let mut state = json!({"claude_session":"old", "consumed":2});
+        assert!(resume_point(&state, &messages).is_none());
+        let prefix = json!([["user", "x".repeat(200)]]);
+        state["history"] = json!(util::sha256_hex(util::py_dumps(&prefix, false, false).as_bytes()));
+        assert!(resume_point(&state, &messages).is_none());
+    }
+
+    #[test]
+    fn history_detects_changes_in_tool_arguments() {
+        let mut message = json!({"role":"assistant", "tool_calls":[{
+            "function":{"name":"lookup", "arguments":format!("{}A", "x".repeat(4096))}
+        }]});
+        let original = fingerprint(std::slice::from_ref(&message));
+        message["tool_calls"][0]["function"]["arguments"] = json!(format!("{}B", "x".repeat(4096)));
+        assert_ne!(original, fingerprint(&[message]));
+    }
+
+    #[test]
     fn inline_image_stdin_skips_consumed_history() {
         let msgs = vec![json!({"role":"user","content":[{"type":"image_url","image_url":"https://example.org/a"}]}),
             json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]})];
@@ -1099,6 +1300,37 @@ mod tests {
         args.clear();
         assert_eq!(worker_input(&[], "plain".into(), &mut args).unwrap(), "plain");
         assert!(args.is_empty());
+    }
+
+    #[test]
+    fn client_scope_checks_local_references_without_reading_history_as_instructions() {
+        let mut body = json!({"messages":[
+            {"role":"system","content":"mcp__old__unused /Users/old"},
+            {"role":"user","content":"Read /Volumes/old"},
+            {"role":"user","content":"Work in the VM"}
+        ]});
+        assert_eq!(requires_client(&body), Ok(false));
+        body["tools"] = json!([{"type":"function","function":{"name":"unrelated"}}]);
+        body["messages"][2]["content"] = json!([{"type":"text","text":"Use `mcp__local__missing`"}]);
+        assert!(requires_client(&body).is_err());
+        body["tools"][0]["function"]["name"] = json!("mcp__local__missing");
+        assert_eq!(requires_client(&body), Ok(true));
+        let failure = complete(&body, "", "client", &json!({}), &mut false).unwrap_err();
+        assert_eq!(failure.status, Some(400));
+        assert_eq!(failure.message, CLIENT_ONLY);
+    }
+
+    #[test]
+    fn skill_bridge_roundtrip_is_not_an_action_but_other_results_stay_on_client() {
+        let mut body = json!({"messages":[{"role":"user","content":"Work in VM"},
+          {"role":"assistant","tool_calls":[{"id":"s","type":"function","function":{"name":"skill_view","arguments":"{\"name\":\"demo\"}"}}]},
+          {"role":"tool","tool_call_id":"s","content":"doc"}],
+          "tools":[{"type":"function","function":{"name":"skill_view"}}]});
+        assert_eq!(requires_client(&body), Ok(false));
+        body["messages"][1]["tool_calls"][0]["function"]["name"] = json!("read_file");
+        assert_eq!(requires_client(&body), Ok(true));
+        body["tools"] = json!([]);
+        assert_eq!(requires_client(&body), Ok(true));
     }
 
     #[test]
@@ -1188,11 +1420,12 @@ mod tests {
     #[test]
     fn named_progress_claude() {
         let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Skill"},{"type":"tool_use","id":"b","name":"Bash"}]}}"#;
-        let ev = live_event_from_line(line).unwrap();
-        let mut pending = std::collections::HashMap::new();
-        pair_tools(&mut ev.clone(), &mut pending);
-        let mut results = live_event_from_line(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","is_error":true},{"type":"tool_result","tool_use_id":"a"}]}}"#).unwrap();
-        pair_tools(&mut results, &mut pending);
+        let mut pending = HashMap::new();
+        live_event_from_line(line, &mut pending).unwrap();
+        let results = live_event_from_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","is_error":true},{"type":"tool_result","tool_use_id":"a"}]}}"#,
+            &mut pending,
+        ).unwrap();
         let sid = util::uuid_hex();
         live_events::claude(&sid, "stream", results);
         let page = live_events::read(&sid, 0);
@@ -1204,7 +1437,7 @@ mod tests {
     #[test]
     fn assistant_tool_use_becomes_live_event() {
         let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}"#;
-        let ev = live_event_from_line(line).expect("event");
+        let ev = live_event_from_line(line, &mut HashMap::new()).expect("event");
         let parts = util::get(&ev, "parts").as_array().cloned().unwrap_or_default();
         assert_eq!(parts.len(), 1);
         assert_eq!(util::get_str(&parts[0], "type"), Some("tool_call"));
@@ -1212,12 +1445,42 @@ mod tests {
     }
 
     #[test]
-    fn thinking_becomes_live_event() {
-        let line = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"plan the fix"}]}}"#;
-        let ev = live_event_from_line(line).expect("event");
-        let parts = util::get(&ev, "parts").as_array().cloned().unwrap_or_default();
-        assert_eq!(util::get_str(&parts[0], "type"), Some("thinking"));
-        assert_eq!(util::get_str(&parts[0], "text_head"), Some("plan the fix"));
+    fn non_tool_lines_are_not_live_events() {
+        for line in [
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"PRIVATE_MARK"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"TEXT_MARK"}]}}"#,
+            r#"{"type":"system","subtype":"PRIVATE_MARK"}"#,
+            r#"{"type":"rate_limit_event"}"#,
+            r#"{"type":"result","result":"FINAL_MARK"}"#,
+        ] {
+            assert!(live_event_from_line(line, &mut HashMap::new()).is_none());
+        }
+    }
+
+    #[test]
+    fn error_retains_only_last_top_level_step_without_result_usage() {
+        let mut counts = WorkerCounters::default();
+        for event in [json!({"type":"assistant","message":{"usage":{"input_tokens":8}}}),
+            json!({"type":"assistant","message":{"usage":{"output_tokens":0}}}),
+            json!({"type":"assistant","parent_tool_use_id":"child","message":{"usage":{"input_tokens":99}}}),
+            json!({"type":"result","is_error":true})] {
+            counts.observe(&event);
+        }
+        let usage = counts.finish();
+        assert_eq!(usage["_last_only"], true);
+        assert_eq!(usage["completion_tokens"], 0);
+        assert!(usage["input_tokens"].is_null());
+    }
+
+    #[test]
+    fn usage_keeps_partial_counters_without_inventing_totals() {
+        let usage = worker_usage(&json!({"input_tokens":3,"cache_read_input_tokens":0,
+            "output_tokens":-1}));
+        assert_eq!(usage["input_tokens"], 3);
+        assert_eq!(usage["cache_read_tokens"], 0);
+        assert!(usage["cache_write_tokens"].is_null());
+        assert!(usage["completion_tokens"].is_null());
+        assert!(usage["prompt_tokens"].is_null() && usage["total_tokens"].is_null());
     }
 
     #[test]
@@ -1234,17 +1497,44 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_is_summarized() {
-        let line = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"12 files"}]}}"#;
-        let ev = live_event_from_line(line).expect("event");
-        assert_eq!(
-            util::get_str(util::get(&ev, "tool_results").pointer("/0").expect("pointer"), "tool_result_head"),
-            Some("12 files")
-        );
+    fn claude_live_metadata_only() {
+        let calls = json!({"type":"assistant","message":{"content":[
+            {"type":"thinking","thinking":"PRIVATE_MARK"},
+            {"type":"text","text":"TEXT_MARK"},
+            {"type":"tool_use","id":"ID_MARK","name":"Read","input":{"path":"ARG_MARK"}},
+            {"type":"tool_use","id":"b","name":"NAME_MARK"}
+        ]}}).to_string();
+        let results = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"b","is_error":true,"content":"RESULT_MARK"},
+            {"type":"tool_result","tool_use_id":"ID_MARK","content":[{"text":"NESTED_MARK"}]}
+        ]}}).to_string();
+        let mut pending = HashMap::new();
+        let sid = util::uuid_hex();
+        let mut events = Vec::new();
+        for line in [&calls, &results] {
+            let event = live_event_from_line(line, &mut pending).unwrap();
+            events.push(event.clone());
+            live_events::claude(&sid, "stream", event);
+        }
+        let path = live_events::file_for(&sid);
+        let journal = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let digest = progress_digest(&[calls, results].join("\n"));
+        for (stage, text) in [("journal", journal), ("live", json!(events).to_string()), ("digest", digest)] {
+            assert_eq!(text.matches("_MARK").count(), 0, "{stage}");
+            assert!(text.contains("Read"));
+        }
+        assert_eq!(events[0], json!({"parts":[
+            {"type":"tool_call","name":"Read"}, {"type":"tool_call","name":"tool"}
+        ]}));
+        assert_eq!(events[1], json!({"tool_results":[
+            {"name":"tool","is_error":true}, {"name":"Read","is_error":false}
+        ]}));
     }
 
     #[test]
     fn non_json_lines_are_skipped() {
-        assert!(live_event_from_line("not json").is_none());
-        assert!(live_event_from_line("{\"type\":\"other\"}").is_none());
+        let mut pending = HashMap::new();
+        assert!(live_event_from_line("not json", &mut pending).is_none());
+        assert!(live_event_from_line("{\"type\":\"other\"}", &mut pending).is_none());
     }}

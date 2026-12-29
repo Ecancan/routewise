@@ -1,6 +1,8 @@
 //! `subprocess.run(..., capture_output=True, timeout=...)` for std::process.
 
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -118,11 +120,58 @@ pub fn quick(program: &str, args: &[&str], timeout_secs: f64) -> Option<Output> 
     run(Spec::new(program, args, timeout_secs)).ok()
 }
 
+// Only one reader owns each pipe. Wait for data or EOF without letting a
+// descendant that inherited the write end hold the reader past the deadline.
+struct LivePipe<R> {
+    pipe: R,
+    deadline: Instant,
+}
+
+impl<R: Read + AsRawFd> Read for LivePipe<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut fd = libc::pollfd {
+                fd: self.pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd points to one initialized pollfd whose pipe is owned by self.
+            match unsafe { libc::poll(&mut fd, 1, millis) } {
+                n if n > 0 => return self.pipe.read(buf), // Includes HUP (possibly with data).
+                0 => continue,
+                _ => {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn deadline_bounds_slow_callback() {
+    let start = Instant::now();
+    let result = run_live(Spec::new("/bin/echo", &["line"], 0.3), |_, _| thread::sleep(Duration::from_secs(3)));
+    assert!(matches!(result, Err(RunError::Timeout)));
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
 /// Like `run`, but invokes `on_line` for every completed stdout line while the
-/// child is still running. `stdin` is written as in `run`.
+/// child is still running. One timeout covers child exit and output reads.
+/// `stdin` is written as in `run`.
 pub fn run_live(
     spec: Spec<'_>,
-    on_line: &mut (dyn FnMut(&str) + Send),
+    mut on_line: impl FnMut(&str, Instant) + Send + 'static,
 ) -> Result<Output, RunError> {
     let mut cmd = Command::new(spec.program);
     cmd.args(&spec.args)
@@ -140,54 +189,64 @@ pub fn run_live(
         cmd.env_clear();
         cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
+    cmd.process_group(0);
+    let deadline = Instant::now() + spec.timeout;
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
     if let (Some(input), Some(mut pipe)) = (spec.stdin, child.stdin.take()) {
         thread::spawn(move || {
             let _ = pipe.write_all(input.as_bytes());
         });
     }
-    let (lines, stderr) = std::thread::scope(|s| {
+    thread::scope(|s| {
         let out_pipe = child.stdout.take();
-        let mut err_pipe = child.stderr.take();
+        let err_pipe = child.stderr.take();
         let err_t = s.spawn(move || {
             let mut buf = Vec::new();
-            if let Some(p) = err_pipe.as_mut() {
-                let _ = p.read_to_end(&mut buf);
+            if let Some(pipe) = err_pipe {
+                let _ = LivePipe { pipe, deadline }.read_to_end(&mut buf);
             }
             buf
         });
-        let line_t = s.spawn(move || {
+        // A stalled journal callback must not hold the caller past the deadline.
+        let line_t = thread::spawn(move || {
             let mut lines: Vec<String> = Vec::new();
-            if let Some(p) = out_pipe {
-                let reader = std::io::BufReader::new(p);
+            if let Some(pipe) = out_pipe {
+                let reader = std::io::BufReader::new(LivePipe { pipe, deadline });
                 for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
-                    on_line(&line);
+                    if Instant::now() >= deadline { break; }
+                    on_line(&line, deadline);
                     lines.push(line);
                 }
             }
             lines
         });
-        (line_t.join().unwrap_or_default(), err_t.join().unwrap_or_default())
-    });
-    let deadline = Instant::now() + spec.timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+        let status = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 break None;
             }
-            Ok(None) => thread::sleep(Duration::from_millis(50)),
-            Err(_) => break None,
-        }
-    };
-    match status {
-        None => Err(RunError::Timeout),
-        Some(status) => Ok(Output {
+            // Don't reap the group leader while its pipes are still open. That
+            // keeps its PID (our process group ID) reserved for timeout cleanup.
+            if line_t.is_finished() && err_t.is_finished() {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => {}
+                    Err(_) => break None,
+                }
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        };
+        let Some(status) = status else {
+            // SAFETY: spawn made the unreaped child the leader of its own group.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RunError::Timeout);
+        };
+        Ok(Output {
             code: status.code(),
-            stdout: lines.join("\n"),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        }),
-    }
+            stdout: line_t.join().unwrap_or_default().join("\n"),
+            stderr: String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned(),
+        })
+    })
 }

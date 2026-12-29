@@ -31,6 +31,7 @@ mod http;
 mod install;
 mod ledger;
 mod live_events;
+mod storage;
 mod management;
 mod matrix;
 mod paths;

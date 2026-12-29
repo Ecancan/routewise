@@ -18,6 +18,13 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(test)]
+mod progress_tests;
+
+#[cfg(test)]
+#[path = "proxy/rw29_capture.rs"]
+mod rw29;
+
 const LOG: &str = "routewise.proxy";
 /// Statuses that mean "this credential is exhausted/broken right now".
 const QUOTA_STATUS_CODES: [u16; 4] = [401, 402, 403, 429];
@@ -36,8 +43,14 @@ pub struct Turn {
 
 // ------------------------------------------------------------------ errors and telemetry
 
+const WORKER_UNKNOWN: &str = "worker_outcome_unknown";
+const WORKER_WARNING: &str = "The worker may have already performed the action. Its outcome is unknown. Check the affected resource before retrying.";
+
 /// Coarse reliability bucket for a failed upstream call (never message text).
 pub fn error_class(f: &Failure) -> &'static str {
+    if f.kind == Kind::WorkerOutcomeUnknown {
+        return WORKER_UNKNOWN;
+    }
     let name = f.type_name.to_lowercase();
     let code = f.status;
     if matches!(code, Some(402) | Some(429)) || name.contains("ratelimit") || name.contains("quota")
@@ -82,6 +95,10 @@ pub fn scrub(text: &str, limit: usize) -> String {
 
 /// Human-readable failure detail for the Activity view (never prompt text).
 pub fn error_detail(f: &Failure, failover_to: Option<&str>) -> String {
+    if f.kind == Kind::WorkerOutcomeUnknown {
+        let status = f.status.map(|s| format!(" (status {s})")).unwrap_or_default();
+        return format!("Worker interrupted{status}; automatic failover blocked. {WORKER_WARNING}");
+    }
     let mut text = f.type_name.clone();
     if let Some(c) = f.status {
         text += &format!(" (HTTP {})", c);
@@ -330,8 +347,7 @@ impl Images {
     }
 
     fn transport_ok(&self, provider: &str, cfg: &Value) -> bool {
-        self.inline || !(provider == claude_worker::PROVIDER ||
-            (provider == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) && claude_worker_ready(cfg)))
+        self.inline || !uses_worker(provider, cfg)
     }
 
     fn allows(&self, entry: &Value, rows: &[Value], cfg: &Value) -> bool {
@@ -362,6 +378,26 @@ fn no_vision() -> Failure {
 
 fn tools_required(body: &Value) -> bool {
     util::truthy(util::get(body, "tools"))
+}
+
+fn uses_worker(provider: &str, cfg: &Value) -> bool {
+    provider == claude_worker::PROVIDER
+        || (provider == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) && claude_worker_ready(cfg))
+}
+
+// Filter only this request's snapshot. Disabling the worker in config instead
+// could turn the same Claude seat into a metered API-key fallback.
+fn client_routes(cfg: &mut Value) -> bool {
+    let subs = &cfg["routes"]["subscription"];
+    let mut seats = subs.as_array().cloned().unwrap_or_else(|| vec![subs.clone()]);
+    seats.retain(|seat| !uses_worker(s(seat, "provider"), cfg));
+    if seats.is_empty() {
+        // The pool can have seats independent of the legacy list. The initial
+        // classification still needs a nonempty list; never execute that seed.
+        return pool_mode(cfg) && pool::settings(cfg).providers().iter().any(|p| !uses_worker(p, cfg));
+    }
+    cfg["routes"]["subscription"] = Value::Array(seats);
+    true
 }
 
 fn key_error(name: &str) -> Failure {
@@ -727,6 +763,7 @@ fn pool_select(
     key: &str,
     sink: router::UsageSink<'_>,
     tools: bool,
+    client_only: bool,
     images: &Images,
     affinity: (Affinity, Option<&str>),
 ) -> Result<Option<PoolPick>, Failure> {
@@ -745,7 +782,8 @@ fn pool_select(
     let health = auth_health::load();
     let claude_ok = claude_pool_ok(cfg, decision, tools);
     let available = |p: &str| -> bool {
-        images.transport_ok(p, cfg) && pool_available(p, cfg, &health, claude_ok, providers::effective(p))
+        (!client_only || !uses_worker(p, cfg)) && images.transport_ok(p, cfg)
+            && pool_available(p, cfg, &health, claude_ok, providers::effective(p))
     };
     let wl = workload(decision);
     let limits = real_limits(120.0, &providers);
@@ -862,6 +900,7 @@ fn decision_chat_fn(
 #[allow(clippy::too_many_arguments)]
 pub fn choose_route(
     body: &Value,
+    client_only: bool,
     states: &mut Map<String, Value>,
     cfg: &Value,
     key: &str,
@@ -877,7 +916,11 @@ pub fn choose_route(
         .collect();
     let latest = images.prompt(users.last().cloned().unwrap_or_default());
     // Never reuse text affinity for images, or a prior image decision for text.
-    let prior = states.get(sid).filter(|p| !images.required() && p["vision"] != true).cloned();
+    let prior = states.get(sid).filter(|p| {
+        !images.required() && p["vision"] != true
+            && (p["client_only"] == true) == client_only
+            && !(client_only && uses_worker(s(&p["decision"], "provider"), cfg))
+    }).cloned();
     let mut prior_failure_count = prior
         .as_ref()
         .and_then(|p| util::num(util::get(p, "failure_count")))
@@ -898,7 +941,7 @@ pub fn choose_route(
                               "reason": "no_text", "failure_count": 0});
         states.insert(
             sid.into(),
-            json!({"decision": decision, "last_user": latest, "task": "", "failure_count": 0}),
+            json!({"decision": decision, "last_user": latest, "client_only": client_only, "task": "", "failure_count": 0}),
         );
         return Ok(decision);
     }
@@ -949,6 +992,7 @@ pub fn choose_route(
             key,
             &mut cap,
             tools,
+            client_only,
             &images,
             (affinity, prior_pick.as_deref()),
         ) {
@@ -1077,15 +1121,17 @@ pub fn choose_route(
     });
     if images.required() {
         let rows = matrix_rows(cfg).unwrap_or_default();
-        let delegated = delegate_to_claude_worker(decision.clone(), cfg);
-        if images.allows(&delegated, &rows, cfg) {
-            decision = delegated;
+        if !client_only {
+            let delegated = delegate_to_claude_worker(decision.clone(), cfg);
+            if images.allows(&delegated, &rows, cfg) {
+                decision = delegated;
+            }
         }
         if let Some(chain) = decision["alternatives"].as_array_mut() {
             chain.retain(|c| images.allows(c, &rows, cfg));
         }
         images.mark(&mut decision);
-    } else {
+    } else if !client_only {
         decision = delegate_to_claude_worker(decision, cfg);
     }
     // One ledger entry per real decision API response, including model selection.
@@ -1116,7 +1162,7 @@ pub fn choose_route(
         .unwrap_or(json!(""));
     states.insert(
         sid.into(),
-        json!({"decision": decision, "last_user": latest, "vision": images.required(), "task": task,
+        json!({"decision": decision, "last_user": latest, "vision": images.required(), "client_only": client_only, "task": task,
                "failure_count": decision.get("failure_count").cloned().unwrap_or(json!(0))}),
     );
     Ok(decision)
@@ -1283,9 +1329,10 @@ pub fn subscription_completion(
 pub fn subscription_payload(result: Value) -> Result<Value, Failure> {
     let choice = result
         .pointer("/choices/0")
-        .ok_or_else(|| Failure::new("KeyError", Kind::Other, "'choices'"))?;
+        .ok_or_else(|| Failure::new("KeyError", Kind::Other, "'choices'")
+            .with_usage(result["usage"].clone()))?;
     if !util::get(choice, "message").is_object() {
-        return Err(Failure::value("Invalid subscription completion"));
+        return Err(Failure::value("Invalid subscription completion").with_usage(result["usage"].clone()));
     }
     let usage = match util::get(&result, "usage") {
         v if util::truthy(v) => v.clone(),
@@ -1342,8 +1389,8 @@ fn sse_line(v: &Value) -> Vec<u8> {
     format!("data: {}\n\n", v).into_bytes()
 }
 
-/// While a long worker turn runs, keep a streaming client alive and relay the CLI's own progress
-/// (thinking text, tool lifecycle) from the live journal as `reasoning_content` deltas.
+/// Keep a streaming client alive and relay only tool lifecycle metadata from the
+/// live journal as `reasoning_content` deltas.
 /// Nothing is executed or re-executed: this only forwards events the worker already emitted.
 fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T) -> T {
     if !util::truthy(util::get(body, "stream")) {
@@ -1358,11 +1405,11 @@ fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T
     };
     let beat = chunk(json!({"role": "assistant", "content": ""}));
     let relay = std::env::var("ROUTEWISE_LIVE_STREAM").map(|v| v != "0").unwrap_or(true);
-    let turn = format!("stream-{}", util::uuid_hex());
+    let turn = live_events::StreamTurn::new(sid, format!("stream-{}", util::uuid_hex()));
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
         let beat_sink = sink.clone();
-        let turn_r = turn.as_str();
+        let turn_r = turn.clone();
         scope.spawn(move || {
             let mut seen = 0u64;
             let mut last_write = Instant::now();
@@ -1370,11 +1417,7 @@ fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T
                 if !relay {
                     return true;
                 }
-                let events = live_events::since(sid, turn_r, *seen);
-                if let Some(max) = events.iter().filter_map(|e| e["seq"].as_u64()).max() {
-                    *seen = max;
-                }
-                for text in events.iter().filter_map(live_events::render) {
+                for text in turn_r.progress(seen) {
                     if beat_sink.write(chunk(json!({"reasoning_content": text}))).is_err() {
                         return false;
                     }
@@ -1402,7 +1445,7 @@ fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T
                 }
             }
         });
-        let out = live_events::with_turn(Some(turn.clone()), f);
+        let out = live_events::with_context(Some(turn), f);
         drop(stop_tx);
         out
     })
@@ -1420,7 +1463,7 @@ struct Exec<'a> {
 impl Exec<'_> {
     /// Execute a subscription-route completion, failing over across candidates and
     /// finally degrading to the budget route. `Ok(None)` when OpenRouter already replied.
-    fn run_subscription(&self, mut decision: Value) -> Result<Option<Value>, Failure> {
+    fn run_subscription(&self, mut decision: Value, client_only: bool) -> Result<Option<Value>, Failure> {
         let cfg = self.cfg;
         let images = Images::new(self.body);
         let rows = if images.required() { matrix_rows(cfg)? } else { Vec::new() };
@@ -1429,7 +1472,8 @@ impl Exec<'_> {
             _ => util::get(util::get(cfg, "routes"), "subscription").clone(),
         };
         let mut candidates: Vec<Value> = raw.as_array().cloned().unwrap_or_else(|| vec![raw.clone()]);
-        candidates.retain(|c| images.allows(c, &rows, cfg));
+        candidates.retain(|c| (!client_only || !uses_worker(s(c, "provider"), cfg))
+            && images.allows(c, &rows, cfg));
         let mut tried: Vec<String> = Vec::new();
         // After a failover the next model gets a compressed handoff instead of a cold start.
         let mut handoff_body: Option<Value> = None;
@@ -1452,6 +1496,10 @@ impl Exec<'_> {
                 images.mark(&mut decision);
             }
             let provider = s(&decision, "provider").to_string();
+            if client_only && provider == claude_worker::PROVIDER {
+                self.sink.error(400, claude_worker::CLIENT_ONLY);
+                return Ok(None);
+            }
             let model = s(&decision, "model").to_string();
             // Over the context threshold: send a compacted history (summary + recent tail).
             let compacted = if images.required() {
@@ -1464,6 +1512,7 @@ impl Exec<'_> {
             let body: &Value = compacted.as_ref().unwrap_or(body);
             let started = Instant::now();
             let mut executed = None;
+            let mut replayed = false;
             let result = (|| -> Result<Value, Failure> {
                 if provider == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) {
                     return Err(Failure::new(
@@ -1474,7 +1523,7 @@ impl Exec<'_> {
                 }
                 let completion = if provider == claude_worker::PROVIDER {
                     let mut reply = with_heartbeat(body, self.sink, &self.turn.sid, || {
-                        claude_worker::complete(body, &model, &self.turn.sid, cfg)
+                        claude_worker::complete(body, &model, &self.turn.sid, cfg, &mut replayed)
                     })?;
                     executed = reply.as_object_mut().and_then(|obj| obj.remove("_execution_model"))
                         .and_then(|v| v.as_str().map(str::to_owned));
@@ -1493,22 +1542,40 @@ impl Exec<'_> {
                 subscription_payload(completion)
             })();
             let exc = match result {
-                Ok(payload) => {
+                Ok(mut payload) => {
                     let model = executed.unwrap_or(model);
                     let latency = elapsed_ms(started);
-                    record_inference(
-                        self.turn,
-                        &decision,
-                        &provider,
-                        &model,
-                        "complete",
-                        payload.get("usage"),
-                        "subscription",
-                        None,
-                        latency,
-                    );
+                    let local = provider == claude_worker::PROVIDER
+                        && payload.as_object_mut().and_then(|p| p.remove("_local_no_inference")) == Some(json!(true));
+                    let translated = if provider == "anthropic-api" {
+                        payload.as_object_mut().and_then(|p| p.remove("_provider_usage"))
+                    } else { None };
+                    if !replayed {
+                        record_inference(
+                            self.turn, &decision, &provider, &model, "complete",
+                            translated.as_ref().or_else(|| payload.get("usage")),
+                            if local { "local" } else { "subscription" }, None, latency,
+                        );
+                    }
+                    if matches!(provider.as_str(), "claude-code" | "openai-codex") && !local {
+                        // Restore the numeric Chat contract only after recording the nullable measurement.
+                        let u = &payload["usage"];
+                        let n = |key: &str| u[key].as_i64().unwrap_or(0);
+                        let prompt = u["prompt_tokens"].as_i64().unwrap_or_else(|| {
+                            n("input_tokens").saturating_add(n("cache_read_tokens")).saturating_add(n("cache_write_tokens"))
+                        });
+                        let output = n("completion_tokens");
+                        payload["usage"] = json!({"prompt_tokens":prompt,"completion_tokens":output,
+                            "total_tokens":u["total_tokens"].as_i64().unwrap_or_else(|| prompt.saturating_add(output))});
+                    }
                     live_delivered(self.turn, &provider, &model, workload(&decision), latency);
                     return Ok(Some(payload));
+                }
+                // Fail closed even for unclassified job/response errors. A silent
+                // worker can already have run tools; heartbeats only show delivery.
+                Err(mut e) if provider == claude_worker::PROVIDER && e.kind != Kind::WorkerNotStarted => {
+                    e.kind = Kind::WorkerOutcomeUnknown;
+                    e
                 }
                 Err(e) => e,
             };
@@ -1537,17 +1604,14 @@ impl Exec<'_> {
                     }
                 ),
             };
-            record_inference(
-                self.turn,
-                &decision,
-                &provider,
-                &model,
-                "error",
-                None,
-                "subscription",
-                Some((error_class(&exc), images.detail(&exc, Some(&target)))),
-                elapsed_ms(started),
-            );
+            if !replayed {
+                record_inference(
+                    self.turn, &decision, &provider, &model, "error",
+                    exc.usage.as_deref(), "subscription",
+                    Some((error_class(&exc), images.detail(&exc, Some(&target)))),
+                    elapsed_ms(started),
+                );
+            }
             if exc
                 .status
                 .map(|c| QUOTA_STATUS_CODES.contains(&c))
@@ -1557,6 +1621,20 @@ impl Exec<'_> {
                     &pool_credential(cfg, &provider),
                     pool::backoff_from_error(&exc, auth_health::AUTH_FAIL_BACKOFF),
                 );
+            }
+            if exc.kind == Kind::WorkerOutcomeUnknown {
+                // Keep the upstream status for cooldowns, but don't invite SDK
+                // retries with a 429/5xx or a 409 on the client connection.
+                let payload = json!({"error": {
+                    "code": WORKER_UNKNOWN, "message": WORKER_WARNING, "retryable": false
+                }});
+                if self.sink.sse_open() {
+                    let _ = self.sink.write(sse_line(&payload));
+                    let _ = self.sink.write(b"data: [DONE]\n\n".to_vec());
+                } else {
+                    self.sink.send_json(422, &payload);
+                }
+                return Ok(None);
             }
             let code = exc
                 .status
@@ -1934,7 +2012,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
             }
             "/api/integrations/status" => sink.send_json(200, &management::status(app)),
             "/health" => {
-                let mut out = json!({"status": "ok"});
+                let mut out = json!({"status": "ok", "storage": crate::storage::health()});
                 merge_into(&mut out, matrix::matrix_status(&cfg));
                 sink.send_json(200, &out);
             }
@@ -2016,7 +2094,18 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
         sink.error(400, "invalid message structure");
         return Ok(());
     }
-    let cfg = app.cfg();
+    let client_only = match claude_worker::requires_client(&body) {
+        Ok(required) => required,
+        Err(message) => {
+            sink.error(400, message);
+            return Ok(());
+        }
+    };
+    let mut cfg = app.cfg();
+    if client_only && !client_routes(&mut cfg) {
+        sink.error(400, claude_worker::CLIENT_ONLY);
+        return Ok(());
+    }
     let key = app.key();
     let eval_ctx = if vision::count(&body) == 0 { live_observe(&sid, msgs, &cfg) } else { None };
     let decision = {
@@ -2024,7 +2113,7 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
         // Lazy matrix refresh: a stale matrix is rebuilt in the background.
         matrix::maybe_refresh(&cfg, &key);
         let mut states = app.states.lock().unwrap_or_else(|e| e.into_inner());
-        choose_route(&body, &mut states, &cfg, &key, &sid, &turn_id, &client)?
+        choose_route(&body, client_only, &mut states, &cfg, &key, &sid, &turn_id, &client)?
     };
     let fmt_opt = |k: &str, d: &str| match util::get(&decision, k) {
         Value::Null => d.to_string(),
@@ -2072,7 +2161,7 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
         }
         return exec.openrouter(decision);
     }
-    let Some(payload) = exec.run_subscription(decision)? else {
+    let Some(payload) = exec.run_subscription(decision, client_only)? else {
         return Ok(());
     };
     if !util::truthy(util::get(&body, "stream")) {
@@ -2171,6 +2260,159 @@ mod tests {
     }
 
     #[test]
+    fn attempt_usage_survives_failover_and_replay() {
+        // Isolate CLI discovery, state and the real SQLite ledger from parallel tests.
+        if std::env::var_os("RW_USAGE_CHILD").is_none() {
+            let dir = std::env::temp_dir().join(util::uuid_hex());
+            std::fs::create_dir(&dir).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "proxy::tests::attempt_usage_survives_failover_and_replay", "--nocapture"])
+                .env_clear().env("RW_USAGE_CHILD", &dir).env("PATH", &dir)
+                .env("HOME", &dir).env("HERMES_HOME", &dir).env("ROUTEWISE_VAR_DIR", &dir)
+                .status().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::env::var_os("RW_USAGE_CHILD"), std::env::var_os("HOME"));
+        let cli = |name: &str, script: &str| {
+            let path = crate::paths::home().join(name);
+            use std::io::Write;
+            let mut file = std::fs::File::create_new(&path).unwrap();
+            writeln!(file, "#!/bin/sh\n{script}").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        cli("codex", r#"
+if [ "$1" = login ]; then printf 'Logged in\n'; exit; fi
+while IFS= read -r line; do
+    id=${line#*'"id":"'}; id=${id%%\"*}
+    case "$line" in
+        *initialized*) continue ;;
+        *account/read*) result='{"account":{"type":"chatgpt"}}' ;;
+        *thread/start*) result='{"thread":{"id":"thread"},"model":"gpt-test"}' ;;
+        *turn/start*) result='{"turn":{"id":"turn"}}' ;;
+        *) result='{}' ;;
+    esac
+    printf '{"id":"%s","result":%s}\n' "$id" "$result"
+    case "$line" in *turn/start*) break ;; esac
+done
+if [ -f "$HOME/tool-case" ]; then
+    printf '%s\n' '{"id":1,"method":"item/tool/call","params":{"tool":"fixture","callId":"not-stored","arguments":{"key":"not-stored"}}}'
+    printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"turnId":"other","tokenUsage":{"total":{"inputTokens":99,"outputTokens":99}}}}'
+    read -r mode < "$HOME/tool-case"
+    case "$mode" in
+        missing) exit 0 ;;
+        delayed) /bin/sleep 0.05; usage='{"last":{"inputTokens":0,"outputTokens":0}}' ;;
+        partial) usage='{"total":{"inputTokens":0},"last":{"outputTokens":0}}' ;;
+    esac
+    printf '{"method":"thread/tokenUsage/updated","params":{"turnId":"turn","tokenUsage":%s}}\n' "$usage"
+    exit 0
+fi
+for i in 1 2; do
+    printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"turnId":"turn","tokenUsage":{"last":{"inputTokens":4},"total":{"inputTokens":30,"cachedInputTokens":20,"outputTokens":0,"totalTokens":30}}}}'
+done
+printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"turn","status":"failed"}}}'
+"#);
+        cli("claude", r#"
+while IFS= read -r line; do :; done
+printf '%s\n' '{"type":"assistant","message":{"usage":{"input_tokens":2}}}'
+printf '%s\n' '{"type":"result","result":"ok","usage":{"input_tokens":5,"output_tokens":6,"cache_read_input_tokens":7,"cache_creation_input_tokens":8}}'
+"#);
+        let cfg = json!({"claude_worker":{"enabled":true},"handoff":{"enabled":false}});
+        let body = json!({"messages":[{"role":"user","content":"hello"}]});
+        let turn = Turn { sid: "test".into(), turn_id: "one".into(), client: Value::Null, eval_ctx: None };
+        let (sink, _rx) = Sink::new();
+        let exec = Exec { cfg: &cfg, key: "", body: &body, turn: &turn, sink: &sink };
+        let worker = json!({"provider":"claude-code","model":"claude-test"});
+        let reply = exec.run_subscription(json!({"provider":"openai-codex","model":"gpt-test",
+            "alternatives":[worker]}), false).unwrap().unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "ok");
+        assert_eq!(reply["usage"]["total_tokens"], 26);
+        let snapshot = ledger::snapshot().unwrap();
+        let events = snapshot["recent"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        let counters = |e: &Value| json!([e["input_tokens"], e["output_tokens"],
+            e["cache_read_tokens"], e["cache_write_tokens"], e["total_tokens"]]);
+        assert_eq!(events[1]["status"], "error");
+        assert_eq!(events[1]["usage_scope"], "attempt_total");
+        assert_eq!(events[1]["raw_input_tokens"], 30);
+        assert_eq!(events[1]["last_step_input_tokens"], 4);
+        assert_eq!(events[0]["last_step_input_tokens"], 2);
+        assert_eq!(events[0]["raw_input_tokens"], 5);
+        assert_eq!(events[0]["usage_state"], "reported");
+        assert_eq!(events[0]["usage_scope"], "attempt_total");
+        assert_eq!(counters(&events[1]), json!([10, 0, 20, null, 30]));
+        assert_eq!(events[0]["status"], "complete");
+        assert_eq!(counters(&events[0]), json!([5, 6, 7, 8, 26]));
+        assert_eq!(counters(&snapshot["totals"]), json!([15, 6, 27, null, 56]));
+        let report = ledger::usage_report(24, "provider", 10).unwrap();
+        let rows = report["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for event in events {
+            let row = rows.iter().find(|r| r["provider"] == event["provider"]).unwrap();
+            assert_eq!(row["calls"], 1);
+            assert_eq!(counters(row), counters(event));
+        }
+        let db = ledger::connect().unwrap();
+        let sql = "SELECT COUNT(*), SUM(total_tokens) FROM events WHERE turn_id='one' AND kind='inference'";
+        assert_eq!(ledger::query_rows(&db, sql, &[]).unwrap(), vec![vec![json!(2), json!(56)]]);
+        assert_eq!(ledger::usage_rows(0.0).unwrap()[0].3, 20.0);
+        exec.run_subscription(worker, false).unwrap().unwrap();
+        assert_eq!(ledger::snapshot().unwrap()["totals"]["calls"], 2);
+
+        // The bridge must short-circuit the CLI. Keep the Chat API zeroes, not the measurement.
+        let local_body = json!({"messages":[
+            {"role":"system","content":"<available_skills>\n- ponytail-mode: lazy dev\n</available_skills>"},
+            {"role":"user","content":"use /ponytail-mode please"}],
+            "tools":[{"type":"function","function":{"name":"skill_view"}}]});
+        let local_cfg = json!({"claude_worker":{"enabled":true,"install_skills":true,
+            "skills_dir":crate::paths::home()},"handoff":{"enabled":false}});
+        let local = Exec { cfg:&local_cfg, body:&local_body, ..exec };
+        let reply = local.run_subscription(json!({"provider":"claude-code","model":"claude-test"}), false).unwrap().unwrap();
+        assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(reply["usage"]["total_tokens"], 0);
+        assert!(!reply.to_string().contains("_local_no_inference"));
+        let row = &ledger::snapshot().unwrap()["recent"][0];
+        assert_eq!(row["usage_state"], "local_no_inference");
+        assert!(row["usage_scope"].is_null());
+        assert_eq!(counters(row), json!([null,null,null,null,null]));
+        println!("local: wire=0 ledger=local_no_inference counters=NULL");
+
+        // Exercise the real wait_turn drain, including an unrelated turn and EOF.
+        for (mode, expected) in [
+            ("missing", json!(["missing",null,null,null,null,null])),
+            ("delayed", json!(["reported","last_step",0,0,0,0])),
+            ("partial", json!(["partial","attempt_total",0,null,null,0])),
+        ] {
+            std::fs::write(crate::paths::home().join("tool-case"), format!("{mode}\n")).unwrap();
+            let reply = exec.run_subscription(json!({"provider":"openai-codex","model":"gpt-test"}), false).unwrap().unwrap();
+            assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
+            assert!(!reply.to_string().contains("_last_step"));
+            let row = &ledger::snapshot().unwrap()["recent"][0];
+            assert!(!row.to_string().contains("not-stored"));
+            let actual = json!([row["usage_state"],row["usage_scope"],row["raw_input_tokens"],
+                row["output_tokens"],row["last_step_input_tokens"],row["last_step_output_tokens"]]);
+            println!("tool {mode}: {actual}");
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(ledger::snapshot().unwrap()["totals"]["calls"], 6);
+        assert_eq!(ledger::usage_rows(0.0).unwrap().len(), 1);
+        // Malformed completion: a single explicit zero must survive as partial, not 0/0.
+        let err = subscription_payload(json!({"usage":{"completion_tokens":0,
+            "prompt_tokens":"0","unused":"not-stored"}})).unwrap_err();
+        record_inference(&turn, &json!({}), "openai-api", "fixture", "error",
+            err.usage.as_deref(), "api", None, 0);
+        let row = &ledger::snapshot().unwrap()["recent"][0];
+        assert_eq!(row["usage_state"], "partial");
+        assert_eq!(row["output_tokens"], 0);
+        assert!(row["raw_input_tokens"].is_null() && row["total_tokens"].is_null());
+        assert!(!row.to_string().contains("not-stored"));
+        println!("error: state=partial raw_input=NULL output=0 total=NULL");
+        println!("multiple steps: codex last=4 cumulative=30; claude last=2 cumulative_fresh=5; replay calls=2");
+    }
+
+    #[test]
     fn worker_cooldown_wins_over_an_unused_api_fallback() {
         let cfg = json!({"claude_worker": {"enabled": true,
             "binary": std::env::current_exe().unwrap().to_string_lossy()}});
@@ -2187,8 +2429,8 @@ mod tests {
         let body = json!({"stream": true});
         let out = with_heartbeat(&body, &sink, &sid, || {
             live_events::claude(&sid, "stream", json!({"parts": [
-                {"type": "thinking", "text_head": "checking the repo"},
-                {"type": "tool_call", "name": "Bash", "args_head": "ls"}]}));
+                {"type": "thinking", "text_head": "PRIVATE_MARK"},
+                {"type": "tool_call", "name": "Bash", "args_head": "ARG_MARK"}]}));
             // A concurrent turn on the same session must not leak into this stream.
             let other = sid.clone();
             std::thread::spawn(move || live_events::with_turn(Some("other-turn".into()), || {
@@ -2196,6 +2438,10 @@ mod tests {
             })).join().unwrap();
             std::thread::sleep(Duration::from_millis(900));
             live_events::claude(&sid, "stream", json!({"parts": [{"type": "tool_call", "name": "Edit"}]}));
+            live_events::claude(&sid, "stream", json!({"tool_results": [
+                {"name":"Edit", "is_error":true, "tool_result_head":"RESULT_MARK"},
+                {"name":"Bash", "is_error":false, "tool_result_head":"RESULT_MARK"}
+            ]}));
             7
         });
         assert_eq!(out, 7);
@@ -2203,12 +2449,14 @@ mod tests {
         while let Ok(msg) = rx.try_recv() {
             if let crate::server::Msg::Data(d) = msg {
                 let line = String::from_utf8(d).unwrap();
+                assert_eq!(line.matches("_MARK").count(), 0, "raw SSE");
                 let v: Value = serde_json::from_str(line.trim_start_matches("data: ").trim()).unwrap();
                 text.push_str(v["choices"][0]["delta"]["reasoning_content"].as_str().unwrap_or(""));
             }
         }
         let _ = std::fs::remove_file(live_events::file_for(&sid));
-        assert!(!text.contains("checking the repo") && text.contains("▸ Bash\n"), "got {text:?}");
+        assert!(text.contains("▸ Bash\n"), "got {text:?}");
+        assert!(text.contains("  ↳ Edit · failed\n  ↳ Bash · finished\n"), "got {text:?}");
         assert!(text.contains("▸ Edit"), "final drain missing: {text:?}");
         assert!(!text.contains("▸ Read"), "other turn leaked: {text:?}");
     }
@@ -2229,6 +2477,18 @@ mod tests {
         assert!(is_failure_signal("Bu hâlâ olmadı"));
         assert!(is_failure_signal("it doesn't work"));
         assert!(!is_failure_signal("thanks, great"));
+    }
+
+    #[test]
+    fn silent_worker_error_overrides_retryable_status_and_hides_target() {
+        assert!(claude_worker::progress_digest("").is_empty());
+        for code in [401, 429, 502, 504] {
+            let failure = claude_worker::worker_error("private", code).with_detail("private");
+            assert_eq!(error_class(&failure), "worker_outcome_unknown");
+            let detail = error_detail(&failure, Some("next-model"));
+            assert!(detail.contains("failover blocked") && detail.contains(&code.to_string()));
+            assert!(!detail.contains("next-model") && !detail.contains("private"));
+        }
     }
 
     #[test]
