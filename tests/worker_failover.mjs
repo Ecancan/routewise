@@ -8,6 +8,7 @@ import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { dashboardEnv, dashboardSession } from './dashboard_fixture.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
@@ -76,7 +77,7 @@ async function exercise(t, mode, stream, cut) {
   writeFileSync(file('var/routes.json'), JSON.stringify(cfg))
   writeFileSync(file('var/capability_matrix.json'), JSON.stringify({ models:
     routes.map((r, i) => ({ ...r, quality: { general: i ? 0.1 : 1 } })) }))
-  const env = { PATH: file('bin'), HOME: home, XDG_CONFIG_HOME: file('xdg'), TMPDIR: home,
+  const env = { ...dashboardEnv, PATH: file('bin'), HOME: home, XDG_CONFIG_HOME: file('xdg'), TMPDIR: home,
     CUT: cut, ROUTEWISE_ROOT: root, ROUTEWISE_VAR_DIR: file('var'), ROUTEWISE_OPENAI_API_KEY: 'fixture-only',
     ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${upstream}/v1` }
   assert.equal(spawnSync(bin, ['setup-token'], { env }).status, 0)
@@ -97,7 +98,9 @@ async function exercise(t, mode, stream, cut) {
       body: JSON.stringify({ model: 'auto', stream, messages: [{ role: 'user', content: 'Increment once' }] }),
     })
     const raw = await response.text()
-    const { events } = await (await fetch(url + '/api/activity')).json()
+    const activity = await fetch(url + '/api/activity', { headers: await dashboardSession(url) })
+    assert.equal(activity.status, 200)
+    const { events } = await activity.json()
     const attempts = events.filter(e => e.kind === 'inference')
     assert.equal(readFileSync(file('starts'), 'utf8'), cut === 'spawn' ? '' : 'start\n')
     assert.equal(readFileSync(file('effects'), 'utf8'), cut === 'spawn' ? '' : 'worker\n')

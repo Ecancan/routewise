@@ -3,7 +3,7 @@ method = "GET"
 path = "/api/activity?limit=2"
 
 [response]
-status = 200
+status = 401
 optional_headers = []
 
 [response.headers]
