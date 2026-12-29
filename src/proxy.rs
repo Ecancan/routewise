@@ -627,6 +627,17 @@ fn matrix_rows(cfg: &Value) -> Result<Vec<Value>, Failure> {
     Ok(rows)
 }
 
+fn admission_row<'a>(rows: &'a [Value], provider: &str, model: &str) -> &'a Value {
+    let mut matches = rows.iter().filter(|row| {
+        row["provider"].as_str() == Some(provider) && row["model"].as_str() == Some(model)
+    });
+    // Do not borrow pricing from a seat alias, a sibling model or an ambiguous row.
+    matches
+        .next()
+        .filter(|row| matches.next().is_none() && row.get("available").is_none_or(|v| v == true))
+        .unwrap_or(&Value::Null)
+}
+
 fn windows_of(v: Option<Value>) -> Option<Value> {
     v.filter(util::truthy)
 }
@@ -1468,7 +1479,11 @@ impl Exec<'_> {
     fn run_subscription(&self, mut decision: Value, client_only: bool) -> Result<Option<Value>, Failure> {
         let cfg = self.cfg;
         let images = Images::new(self.body);
-        let rows = if images.required() { matrix_rows(cfg)? } else { Vec::new() };
+        let rows = if images.required() {
+            matrix_rows(cfg)?
+        } else {
+            matrix_rows(cfg).unwrap_or_default()
+        };
         let raw = match util::get(&decision, "alternatives") {
             v if util::truthy(v) => v.clone(),
             _ => util::get(util::get(cfg, "routes"), "subscription").clone(),
@@ -1514,8 +1529,10 @@ impl Exec<'_> {
             let body: &Value = compacted.as_ref().unwrap_or(body);
             let started = Instant::now();
             let covered=if custom::is_custom_id(&provider){custom::find(cfg,&provider).is_some_and(|c|custom::billing(&c)=="subscription")}else{!matches!(provider.as_str(),"openai-api"|"anthropic-api")};
-            let mut operation=self.operation.borrow_mut();
-            let send=admission::begin(&mut operation,self.sink,&provider,admission::reserve(body,&provider,covered,&Value::Null))?;
+            let row = if covered { &Value::Null } else { admission_row(&rows, &provider, &model) };
+            let bound = admission::reserve(body, &provider, covered, row);
+            let mut operation = self.operation.borrow_mut();
+            let send = admission::begin(&mut operation, self.sink, &provider, bound)?;
             let mut executed = None;
             let mut replayed = false;
             let result = (|| -> Result<Value, Failure> {
@@ -1887,8 +1904,17 @@ impl Exec<'_> {
         }
         let outbound = Value::Object(outbound);
         let req = Request::new("https://openrouter.ai/api/v1/chat/completions", 180.0).bearer(key).no_redirects();
-        let mut operation=self.operation.borrow_mut();
-        let send=admission::begin(&mut operation,self.sink,"openrouter",admission::reserve(&outbound,"openrouter",decision["free_only"]==true,&Value::Null))?;
+        let covered = decision["free_only"] == true;
+        // Alternate models and charged plugins are not priced by a single model row.
+        let rows = if !covered && ["models", "route", "plugins"].iter().all(|k| outbound[*k].is_null()) {
+            matrix_rows(self.cfg).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let row = admission_row(&rows, "openrouter", model);
+        let bound = admission::reserve(&outbound, "openrouter", covered, row);
+        let mut operation = self.operation.borrow_mut();
+        let send = admission::begin(&mut operation, self.sink, "openrouter", bound)?;
         let result=(|| {
         if !stream {
             let mut payload = req.post_json(&outbound)?;
@@ -2287,6 +2313,28 @@ mod tests {
         let err = Failure::runtime("https://example.org/private data:image/png;base64,AAAA");
         assert_eq!(images.detail(&err, None), "internal");
         assert!(!images.transport_ok(claude_worker::PROVIDER, &json!({})));
+    }
+
+    #[test]
+    fn admission_prices_only_the_exact_available_transport_model() {
+        let mut rows = vec![
+            json!({"provider":"openai-codex","model":"a","max_usd_per_m":1}),
+            json!({"provider":"openrouter","model":"a","max_usd_per_m":2}),
+            json!({"provider":"openrouter","model":"b","max_usd_per_m":4}),
+            json!({"provider":"openrouter","model":"c","max_usd_per_m":1,"available":false}),
+        ];
+        let body = json!({"max_tokens":32});
+        let bound = |rows: &[Value], provider, model, covered| {
+            admission::reserve(&body, provider, covered, admission_row(rows, provider, model))
+        };
+        let a = bound(&rows, "openrouter", "a", false);
+        assert_eq!(a.cost_microusd, 2 * a.tokens);
+        assert_eq!(bound(&rows, "openrouter", "b", false).cost_microusd, 4 * a.tokens);
+        assert_eq!(bound(&rows, "openrouter", "b", true).cost_microusd, 0);
+        assert_eq!(bound(&rows, "openai-api", "a", false).cost_microusd, 1_000_000);
+        assert_eq!(bound(&rows, "openrouter", "c", false).cost_microusd, 1_000_000);
+        rows.push(rows[1].clone());
+        assert_eq!(bound(&rows, "openrouter", "a", false).cost_microusd, 1_000_000);
     }
 
     #[test]

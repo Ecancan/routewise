@@ -1,7 +1,28 @@
+import { setTimeout as sleep } from 'node:timers/promises'
+
 // Shared synthetic account for localhost smoke fixtures. Never inherits host credentials.
 export const dashboardEnv = {
   ROUTEWISE_DASHBOARD_EMAIL: 'smoke@example.test',
   ROUTEWISE_DASHBOARD_PASSWORD: 'smoke-initial-fixture-password',
+}
+
+export async function waitForRoutewise(child, origin) {
+  let stderr = ''
+  child.stderr?.on('data', data => { stderr = (stderr + data).slice(-4096) })
+  let spawnError
+  child.once('error', error => { spawnError = error })
+  const deadline = performance.now() + 10_000
+  while (performance.now() < deadline) {
+    if (spawnError || child.exitCode !== null || child.signalCode !== null) break
+    try {
+      const response = await fetch(origin + '/health', {
+        headers: { connection: 'close' }, signal: AbortSignal.timeout(500),
+      })
+      if ((await response.json()).status === 'ok' && response.ok && child.exitCode === null) return
+    } catch { /* poll only readiness, never inference */ }
+    await sleep(30)
+  }
+  throw new Error(`Routewise not ready at ${origin}: ${spawnError ?? child.exitCode ?? child.signalCode ?? 'timeout'}\n${stderr}`)
 }
 
 export async function dashboardSession(origin) {

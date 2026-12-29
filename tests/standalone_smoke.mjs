@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { dashboardEnv, dashboardSession } from './dashboard_fixture.mjs'
+import { dashboardEnv, dashboardSession, waitForRoutewise } from './dashboard_fixture.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const BIN = process.env.ROUTEWISE_BIN || join(ROOT, 'target/release/routewise')
@@ -111,9 +111,13 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
   assert.equal(tok.status, 0, String(tok.stderr))
   const token = readFileSync(join(xdg, 'routewise', 'routewise-token'), 'utf8').trim()
   const port = 20000 + Math.floor(Math.random() * 20000)
-  const child = spawn(BIN, ['serve', '--port', String(port)], { env: full, stdio: 'ignore' })
-  for (let i = 0; i < 100; i++) {
-    try { await fetch(`http://127.0.0.1:${port}/api/stats`); break } catch { await sleep(100) }
+  const child = spawn(BIN, ['serve', '--port', String(port)], { env: full, stdio: ['ignore', 'ignore', 'pipe'] })
+  const stop = () => { child.kill(); rmSync(dir, { recursive: true, force: true }) }
+  try {
+    await waitForRoutewise(child, `http://127.0.0.1:${port}`)
+  } catch (error) {
+    stop()
+    throw error
   }
   const ask = (extra = {}, session = `s-${Math.random()}`, signal) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
     signal,
@@ -121,8 +125,6 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-routewise-session': session },
     body: JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'Say hi' }], ...extra }),
   })
-  const stop = () => { child.kill(); rmSync(dir, { recursive: true, force: true }) }
-
   const models = (query = '', auth = true) => fetch(`http://127.0.0.1:${port}/v1/models${query}`, {
     headers: auth ? { authorization: `Bearer ${token}` } : {},
   })
@@ -299,6 +301,30 @@ test('authenticated Matrix discovery, strict direct calls and unchanged Auto', a
   assert.equal((await auto.json()).model, 'auto')
   events = (await rw.activity()).events.filter(e => e.kind === 'inference')
   assert.equal(events.length, 6)
+})
+
+test('priced legacy Auto and direct admit the same model under a small budget', async t => {
+  const mock = await startMock()
+  t.after(() => mock.server.close())
+  const route = { provider: 'openai-api', model: 'a' }
+  const rw = await boot({ route, env: { ROUTEWISE_OPENAI_API_KEY: 'fixture-only',
+    ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${mock.port}/v1` }, configure(cfg, vars) {
+    cfg.matrix_refresh = { max_age_seconds: 0 }
+    cfg.decision_backends = [{ provider: 'openrouter', model: 'unused' }]
+    cfg.swarm = { catalog: { allow: ['openai-api/a'] }, scheduler: { agent: { max_cost_microusd: 3000 } } }
+    writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: [
+      { ...route, max_usd_per_m: 2 },
+    ] }))
+  } })
+  t.after(rw.stop)
+  for (const model of ['openai-api/a', 'auto']) {
+    const before = mock.seen.length
+    const response = await rw.ask({ model, max_tokens: 32 })
+    const data = await response.json()
+    assert.equal(response.status, 200, `${model}: ${JSON.stringify(data)}`)
+    assert.equal(data.model, model)
+    assert.deepEqual(mock.seen.slice(before).map(r => r.body.model), ['a'])
+  }
 })
 
 test('OpenRouter direct honors live entitlement and free-only pricing', async (t) => {
