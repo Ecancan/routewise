@@ -2118,6 +2118,17 @@ fn merge_into(target: &mut Value, extra: Value) {
     }
 }
 
+fn auto_root(
+    scheduler: &crate::swarm_scheduler::Scheduler,
+    cfg: &Value,
+) -> Result<crate::swarm_scheduler::Agent, Failure> {
+    if cfg["swarm"].get("scheduler").is_none() {
+        scheduler.new_standalone_auto()
+    } else {
+        scheduler.new_swarm()
+    }.map_err(|_| admission::denied())
+}
+
 const ROLES: [&str; 6] = [
     "system",
     "developer",
@@ -2208,7 +2219,7 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink) -> Result<(), Fa
         client,
         eval_ctx,
     };
-    let root=app.runtime.scheduler.new_swarm().map_err(|_|admission::denied())?;
+    let root=auto_root(&app.runtime.scheduler, &cfg)?;
     let operation=std::cell::RefCell::new(admission::open(&root)?);
     let exec = Exec {
         operation:&operation,
@@ -2313,6 +2324,29 @@ mod tests {
         let err = Failure::runtime("https://example.org/private data:image/png;base64,AAAA");
         assert_eq!(images.detail(&err, None), "internal");
         assert!(!images.transport_ok(claude_worker::PROVIDER, &json!({})));
+    }
+
+    #[tokio::test]
+    async fn standalone_auto_long_history() {
+        use crate::swarm_scheduler::{Error, Scheduler, SchedulerConfig};
+        let body = json!({"model":"auto","messages":[{"role":"user","content":"abc ".repeat(26000)}],"max_tokens":64});
+        let mut bound = admission::reserve(&body, "openai-codex", true, &Value::Null);
+        assert!(bound.tokens > 100_000);
+        let p = "openai-codex";
+        let scheduler = Scheduler::new(Default::default(), [p]).unwrap();
+        let mut scoped = scheduler.new_swarm().unwrap().open(1).unwrap();
+        assert_eq!(scoped.acquire(p, bound).await.err(), Some(Error::BudgetLimit));
+        let policy = json!({"agent":{"max_tokens":100000}});
+        let explicit = Scheduler::new(SchedulerConfig::parse(&policy).unwrap(), [p]).unwrap();
+        let cfg = json!({"swarm":{"scheduler":policy}});
+        let mut limited = auto_root(&explicit, &cfg).unwrap().open(1).unwrap();
+        assert_eq!(limited.acquire(p, bound).await.err(), Some(Error::BudgetLimit));
+        let root = auto_root(&scheduler, &json!({})).unwrap();
+        let mut op = root.open(1).unwrap();
+        op.acquire(p, bound).await.unwrap().begin().unwrap();
+        bound.tokens = 1_000_001;
+        let mut next = root.open(2).unwrap();
+        assert_eq!(next.acquire(p, bound).await.err(), Some(Error::BudgetLimit));
     }
 
     #[test]
