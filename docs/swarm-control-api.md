@@ -1,6 +1,6 @@
 # Swarm control API
 
-This branch adds policy management only. The inference branch must bind the persisted policy to authenticated client identity; a client registration here is **not** a credential. No API accepts or returns provider credentials, bearer tokens, or client secrets as policy fields. Do not place sensitive values in rule text.
+Client registration is **not** a credential. No API accepts or returns provider credentials, bearer tokens, or client secrets as policy fields. Do not place sensitive values in rule text: the selected inference provider receives it.
 
 ## Sessions and ownership
 
@@ -32,14 +32,28 @@ Record IDs use 1–64 ASCII letters, digits, `-`, `_`, and are unique within eac
 | `scheduler` | Optional overrides for `max_concurrent`, `root_reserve`, `max_queue`, `queue_timeout_ms`, `agent`, `swarm`, `providers`. `agent` and `swarm` accept `max_tokens`, `max_cost_microusd`, `max_depth`; provider entries accept `max_concurrent`, `requests_per_minute`, `cooldown_ms`. Amounts are integers; 1 USD = 1,000,000 micro-USD. Missing fields use scheduler defaults. |
 | `clients/{id}` | `{ "enabled": true, "agents": ["agent1"], "orchestrations": ["graph1"] }`. The two reference lists are optional. No bearer/key field is accepted. |
 
-The request metadata `swarm_id`, `agent_id`, `parent_agent_id`, `role`, `depth`, `priority`, `task_type`, `independent_review`, and `subscription_only` never authorizes policy changes. The integration layer must resolve identity, roles, relationship and entitlements independently of such fields. This control branch does not execute DAGs, apply scheduler policy, or issue per-client bearers.
+## Scoped inference
+
+The shared inference bearer can discover models and request ordinary Auto, enabled profiles and direct completions, **not** run registered agents. For scoped POST `/v1/chat/completions`, independently provision a high-entropy random bearer (at least 32 characters) to the client. Set the server-only `ROUTEWISE_SWARM_BINDINGS` environment variable to a JSON object keyed by lowercase SHA-256 hex digest of each bearer, with values shaped like `{"owner":"user@example.test","client":"runner"}`. Never use the shared token, put bindings in routes.json, or send them as metadata. Rotate bindings on restart and before reusing deleted IDs. Client disable and agent grant changes affect new requests. No DAG execution or credential issuance.
+
+Use the assigned `model` exactly. Alongside `messages`, provide `metadata: {"agent_id":"lead"}` for a granted orchestrator root. Read `X-Routewise-Swarm` from its successful JSON or SSE response; wait for completion. For a child send `metadata: {"agent_id":"review","parent_agent_id":"lead","swarm_id":"<returned ID>"}`. Parent and child must be granted to the same enabled client and owner. An orchestrator can have workers and reviewers; a worker can have reviewers. Only a completed, recorded parent qualifies. One dispatch per agent ID per swarm, no client-selected root ID. In-memory registry: one hour per entry, 4096 entries, cleared on restart. A new root is a new operation, not an idempotent replay.
+
+Latest agent rule is prepended as system content. Optional `rule_version`, `depth` and `role` are assertions only. Scoped priority and identity overrides are rejected; `task_type` is not authority. `subscription_only:true` narrows transport and propagates to children. `independent_review:true` requires a parent and excludes its actual model (also mandatory for reviewers). Metadata keys can instead be top-level, never duplicated. Missing grants or invalid scope: 403; no eligible target: 404; scheduler denial: 429. Never blindly replay a failed or disconnected call.
+
+Profiles filter the effective catalog for transport, billing, modality, tools and context before deterministic ranking. Fast uses latency then a quota proxy if unavailable; quality uses general quality; economy minimizes quota cost; coding and reasoning use specialist benchmarks. Worker blends agentic/coding performance, speed and cost; orchestrator prioritizes reasoning, agentic and general quality plus tool support. Scoped `auto` uses role ranking (reviewer: reasoning). Ordinary `auto` retains legacy routing. The wire model is always the requested alias.
+
+## Monitoring and admission
+
+`GET /api/swarm/monitor` requires a ready dashboard session. `runs` contains the newest 200 owned inference events joined to `swarm_runs` by `event_id`, including `parent_event_id`, actual model/provider, role, depth, rule version and usage. Only the administrator receives the aggregate `scheduler` snapshot. The monitor does not expose rules, prompts, credentials or other accounts' runs.
+
+Scheduler and provider inventory load at startup. Restart after changing scheduler settings or registering a new provider; active budgets are never split by hot-swapping schedulers. The permit covers each answer attempt, not routing decisions, catalog probes or compaction. Queued disconnects cancel admission; running blocking transports retain capacity through cleanup. Missing output limit defaults to 4096. Reservations use serialized request bytes, framing and output cap, with context allowance for images and workers. For metered routes supply a trusted Matrix `max_usd_per_m` upper price (USD per million tokens); unknown prices reserve 1 USD. Unreported dimensions consume their reservation. These estimates are not vendor billing caps; worker multi-turn consumption and unpriced endpoints can exceed estimates. Use provider-side hard limits for those deployments.
 
 ## Offline verification
 
 ```sh
 cargo test --locked --offline
 cargo build --locked --offline
-node --test tests/swarm_control.mjs
+ROUTEWISE_BIN="$PWD/target/debug/routewise" node --test tests/swarm_control.mjs tests/standalone_smoke.mjs
 ```
 
 The HTTP fixture uses a fresh config, account, token and state directory under `target/`, a loopback listener on a fresh port, no real provider credentials, and no real inference.

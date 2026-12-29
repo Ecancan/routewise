@@ -1,6 +1,6 @@
 # Swarm scheduler: server integration contract
 
-This branch supplies a process-local Rust module, not a running feature. It does not change legacy `auto`, authentication, model eligibility, billing/free-only checks, tool/modality routing, endpoints or the UI.
+The server owns one process-local scheduler. See [runtime integration](swarm-control-api.md) for admission, scope lifetime and restart semantics.
 
 ## Configuration and ownership
 

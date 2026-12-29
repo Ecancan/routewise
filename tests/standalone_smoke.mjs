@@ -40,6 +40,10 @@ function startMock({ failModel, accountModels } = {}) {
           res.end(body.seed === 124 ? '' : 'data: [DONE]\n\n')
           return
         }
+        if (body.seed === 555) {
+          setTimeout(() => res.end(JSON.stringify({model:body.model, choices:[{message:{role:'assistant',content:'late'}}]})), 750)
+          return
+        }
         const marker = body.tools?.find(t => t.function.name === 'mcp__client__marker')
         const choice = marker ? { index: 0, finish_reason: 'tool_calls', message: {
           role: 'assistant', content: null, tool_calls: [{ id: 'marker-1', type: 'function', function: { name: marker.function.name, arguments: '{}' } }],
@@ -111,7 +115,8 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
   for (let i = 0; i < 100; i++) {
     try { await fetch(`http://127.0.0.1:${port}/api/stats`); break } catch { await sleep(100) }
   }
-  const ask = (extra = {}, session = `s-${Math.random()}`) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+  const ask = (extra = {}, session = `s-${Math.random()}`, signal) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    signal,
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-routewise-session': session },
     body: JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'Say hi' }], ...extra }),
@@ -130,8 +135,86 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
     assert.equal(response.status, 200)
     return response.json()
   }
-  return { ask, models, stop, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8') }
+  return { ask, models, stop, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8') }
 }
+
+test('shared admission survives disconnect, enforces budget and ranks seven profiles', async t => {
+  const mock = await startMock()
+  t.after(() => mock.server.close())
+  const profiles = ['fast','quality','economy','coding','reasoning','worker','orchestrator']
+  const rw = await boot({route:{provider:'openai-api',model:'fast'},env:{ROUTEWISE_OPENAI_API_KEY:'fixture',
+    ROUTEWISE_OPENAI_BASE_URL:`http://127.0.0.1:${mock.port}/v1`}, configure(cfg,vars){
+    cfg.matrix_refresh = {max_age_seconds:0}
+    cfg.swarm = {scheduler:{max_concurrent:1,root_reserve:0,max_queue:0,agent:{max_tokens:6000,max_cost_microusd:15000}},
+      profiles:Object.fromEntries(profiles.map(p=>['auto-'+p,{enabled:true}])),catalog:{allow:profiles.map(p=>'openai-api/'+p)}}
+    const models = profiles.map(model=>({provider:'openai-api',model,max_usd_per_m:2,latency_ms:model==='fast'?10:2000,
+      quota_cost:model==='economy'?0.01:0.5, tools:model==='orchestrator',
+      quality:model==='orchestrator'?{reasoning:0.9,general:0.9,agentic:0.65}:
+        {[({worker:'agentic',quality:'general'})[model]||model]:1,general:model==='quality'?1:0}}))
+    writeFileSync(join(vars,'capability_matrix.json'),JSON.stringify({models}))
+  }})
+  t.after(rw.stop)
+  const model='openai-api/fast'
+  assert.equal((await rw.ask({model,max_tokens:7000})).status,429)
+  const controller=new AbortController()
+  const blocked=rw.ask({model,seed:555},'fixture',controller.signal).catch(e=>e.name)
+  for(let i=0;!mock.seen.length && i<100;i++) await sleep(10)
+  assert.equal(mock.seen.length,1)
+  controller.abort()
+  assert.equal(await blocked,'AbortError')
+  assert.equal((await rw.ask({model})).status,429)
+  await sleep(850)
+  for (const name of profiles) {
+    const alias='auto-'+name
+    const response=await rw.ask({model:alias,stream:true})
+    assert.equal(response.status,200)
+    assert.match(await response.text(),new RegExp(`"model":"${alias}"`))
+  }
+  assert.deepEqual(mock.seen.slice(1).map(x=>x.body.model),profiles)
+})
+
+test('runtime profiles, scoped grants and actual reviewer linkage', async t => {
+  const mock = await startMock()
+  t.after(() => mock.server.close())
+  const owner = dashboardEnv.ROUTEWISE_DASHBOARD_EMAIL
+  const secret = crypto.randomUUID()
+  const { createHash } = await import('node:crypto')
+  const digest = createHash('sha256').update(secret).digest('hex')
+  const agent = role => ({ owner, role, model: 'auto-quality', rules: [{ version: 1, content: `private-${role}` }] })
+  const rw = await boot({route:{provider:'openai-api',model:'a'}, env:{ROUTEWISE_OPENAI_API_KEY:'fixture',
+    ROUTEWISE_OPENAI_BASE_URL:`http://127.0.0.1:${mock.port}/v1`, ROUTEWISE_SWARM_BINDINGS:JSON.stringify({[digest]:{owner,client:'local'}})},
+    configure(cfg, vars) {
+      cfg.matrix_refresh = { max_age_seconds: 0 }
+      cfg.swarm = {catalog:{allow:['openai-api/a','openai-api/b']},profiles:{'auto-quality':{enabled:true},'auto-fast':{enabled:true}},
+        agents:{lead:agent('orchestrator'),check:agent('reviewer')}, clients:{local:{owner,enabled:true,agents:['lead','check']}}}
+      writeFileSync(join(vars,'capability_matrix.json'),JSON.stringify({models:['a','b'].map((model,i)=>({provider:'openai-api',model,quality:{general:i},latency_ms:10+i*100,quota_cost:1, max_usd_per_m:2}))}))
+    }})
+  t.after(rw.stop)
+  for (const model of ['auto-fast','auto-quality']) {
+    const r = await rw.ask({model})
+    assert.equal(r.status,200)
+    assert.equal((await r.json()).model,model)
+  }
+  assert.deepEqual(mock.seen.map(x=>x.body.model),['a','b'])
+  assert.equal((await rw.ask({model:'auto-quality',metadata:{agent_id:'lead'}})).status,403)
+  const headers={authorization:`Bearer ${secret}`,'content-type':'application/json'}
+  const call = metadata => fetch(rw.origin+'/v1/chat/completions',{method:'POST',headers,body:JSON.stringify({model:'auto-quality',messages:[{role:'user',content:'hello'}],metadata})})
+  const root = await call({agent_id:'lead'})
+  assert.equal(root.status,200)
+  const swarm_id = root.headers.get('x-routewise-swarm')
+  assert.ok(swarm_id)
+  const child = {agent_id:'check',swarm_id,parent_agent_id:'lead'}
+  for (const bad of [{depth:0},{priority:1},{role:'orchestrator'},{parent_agent_id:'unknown'},{rule_version:2},{swarm_id:'fake'},{subscription_only:true}]) assert.ok(!(await call({...child,...bad})).ok)
+  assert.equal((await call(child)).status,200)
+  assert.deepEqual(mock.seen.slice(2).map(x=>[x.body.model,x.body.messages[0].content]),[['b','private-orchestrator'],['a','private-reviewer']])
+  const url=rw.origin+'/api/swarm/monitor'
+  assert.equal((await fetch(url,{headers})).status,401)
+  const monitor=await (await fetch(url,{headers:await dashboardSession(rw.origin)})).json()
+  assert.equal(monitor.scheduler.active,0)
+  assert.equal(monitor.runs.length,2)
+  assert.equal(monitor.runs[0].parent_event_id,monitor.runs[1].event_id)
+  assert.doesNotMatch(await (await fetch(rw.origin+'/api/stats')).text(),/private-|swarm_id|agent_id/)
+})
 
 test('authenticated Matrix discovery, strict direct calls and unchanged Auto', async (t) => {
   const mock = await startMock({ failModel: 'org/fail' })
@@ -176,7 +259,9 @@ test('authenticated Matrix discovery, strict direct calls and unchanged Auto', a
   assert.equal((await rw.ask({ model: id, tools: [{ type: 'function', function: { name: 'x' } }] })).status, 400)
   assert.equal(mock.seen.length, 0)
 
-  const direct = await rw.ask({ model: id, models: ['substitute'], metadata: { priority: 999, subscription_only: true }, swarm_id: 'untrusted' })
+  assert.equal((await rw.ask({model:id,swarm_id:'untrusted'})).status,403)
+  assert.equal((await rw.ask({model:id,metadata:{subscription_only:true}})).status,404)
+  const direct = await rw.ask({ model: id, models: ['substitute'], metadata: { priority: 999 } })
   assert.equal(direct.status, 200)
   assert.equal((await direct.json()).model, id)
   assert.equal(mock.seen[0].body.model, 'org/nested/model-v1')

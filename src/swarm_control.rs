@@ -140,39 +140,7 @@ fn agent(v: &Value) -> Check {
 }
 
 fn scheduler(v: &Value) -> Check {
-    // Mirror the scheduler contract until the integration branch can call
-    // SchedulerConfig::parse directly (there is no scheduler module here).
-    fn bounded(v: &Value, allowed: &[(&str, u64, u64)]) -> Check {
-        for (key, value) in object(v)? {
-            let (_, min, max) = allowed.iter().find(|(k, _, _)| *k == key.as_str()).ok_or("unknown scheduler limit")?;
-            if !value.as_u64().is_some_and(|n| (*min..=*max).contains(&n)) { return Err("invalid scheduler limit"); }
-        }
-        Ok(())
-    }
-    let o = object(v)?;
-    fields(o, &["max_concurrent", "root_reserve", "max_queue", "queue_timeout_ms", "agent", "swarm", "providers"])?;
-    for (key, limit) in o {
-        match key.as_str() {
-            "providers" => {
-                for (provider, p) in entries(limit, 1024)? {
-                    if !identifier(provider) { return Err("invalid provider ID"); }
-                    bounded(p, &[("max_concurrent", 1, 1024), ("requests_per_minute", 1, 1_000_000), ("cooldown_ms", 0, 3_600_000)])?;
-                }
-            }
-            "agent" | "swarm" => bounded(limit, &[("max_tokens", 0, 9_007_199_254_740_991), ("max_cost_microusd", 0, 9_007_199_254_740_991), ("max_depth", 0, 64)])?,
-            field => {
-                let (min, max) = match field {
-                    "max_concurrent" => (1, 1024),
-                    "root_reserve" => (0, 1023),
-                    "max_queue" => (0, 10_000),
-                    _ => (1, 3_600_000),
-                };
-                if !limit.as_u64().is_some_and(|n| (min..=max).contains(&n)) { return Err("invalid scheduler limit"); }
-            }
-        }
-    }
-    if v["root_reserve"].as_u64().unwrap_or(1) >= v["max_concurrent"].as_u64().unwrap_or(8) { return Err("root reserve must leave worker capacity"); }
-    Ok(())
+    crate::swarm_scheduler::SchedulerConfig::parse(v).map(|_|()).map_err(|_|"invalid scheduler policy")
 }
 
 /// Validates persisted data as well as HTTP candidates. Absent sections use defaults.
@@ -202,7 +170,11 @@ pub(crate) fn validate_config(cfg: &Value) -> Check {
                 fields(object(profile)?, &["enabled"])?;
                 required_bool(profile, "enabled")?;
             },
-            "scheduler" => scheduler(value)?,
+            "scheduler" => {
+                scheduler(value)?;
+                let known=crate::swarm_runtime::providers(cfg);
+                if value["providers"].as_object().is_some_and(|m|m.keys().any(|k|!known.contains(k))){return Err("unknown scheduler provider");}
+            },
             _ => for (id, record) in entries(value, 256)? {
                 if !identifier(id) { return Err("invalid record ID"); }
                 match section.as_str() {
@@ -259,6 +231,12 @@ pub(crate) fn handle(app: &App, req: &Req, sink: &Sink) {
     if !management::local_request(app, req) { return sink.error(403, "same-origin host required"); }
     if management::session_user(app, req).is_none() { return sink.error(401, "Sign in to continue"); }
     let path = req.route();
+    if path=="/api/swarm/monitor" {
+        if req.method!="GET" {return sink.error(405,"method not allowed");}
+        let Some(user)=management::session_user(app,req) else{return sink.error(401,"Sign in to continue")};
+        if !management::ready_account(&user){return sink.error(403,"Change your password to continue");}
+        return app.runtime.monitor(&user,sink);
+    }
     let (section, id) = match path.strip_prefix("/api/swarm/") {
         None => (None, None),
         Some(tail) => {

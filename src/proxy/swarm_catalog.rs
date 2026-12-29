@@ -66,6 +66,7 @@ pub(super) enum Transport {
 
 #[derive(Clone)]
 pub(super) struct Target {
+    pub row: Value,
     pub id: String,
     pub provider: String,
     pub model: String,
@@ -262,6 +263,7 @@ pub(super) fn targets(cfg: &Value, key: &str, only: Option<&str>) -> BTreeMap<St
                         v == true
                     });
             let target = Target {
+                row: row.clone(),
                 id: id.clone(),
                 provider: provider.into(),
                 model: model.into(),

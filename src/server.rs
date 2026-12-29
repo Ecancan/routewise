@@ -21,6 +21,7 @@ pub const MAX_REQUEST: usize = 16 * 1024 * 1024;
 
 /// Process-wide router state (the Python `Handler` class attributes plus management globals).
 pub struct App {
+    pub runtime: crate::swarm_runtime::Runtime,
     pub cfg: RwLock<Value>,
     pub key: RwLock<String>,
     pub local_token: String,
@@ -110,6 +111,7 @@ pub enum Msg {
 }
 
 struct SinkInner {
+    swarm: Arc<std::sync::OnceLock<String>>,
     tx: Sender<Msg>,
     sse_open: AtomicBool,
     responded: AtomicBool,
@@ -150,11 +152,16 @@ mod stream_tests {
 }
 
 impl Sink {
+    pub fn scope(&self,id:&str){let _=self.0.swarm.set(id.to_owned());}
+    pub async fn closed(&self){self.0.tx.closed().await}
+    pub fn disconnected(&self)->bool{self.0.tx.is_closed()}
+
     pub(crate) fn new() -> (Sink, Receiver<Msg>) {
         // Bound queued chunks so slow SSE clients backpressure the producer.
         let (tx, rx) = channel(16);
         (
             Sink(Arc::new(SinkInner {
+                swarm: Default::default(),
                 tx,
                 sse_open: AtomicBool::new(false),
                 responded: AtomicBool::new(false),
@@ -264,9 +271,10 @@ async fn handle(
         body: bytes,
     };
     let (sink, mut rx) = Sink::new();
+    let scope = sink.0.swarm.clone();
     let task = tokio::task::spawn_blocking(move || dispatch(&app, &r, &sink));
     let first = rx.recv().await;
-    let resp = match first {
+    let mut resp = match first {
         Some(Msg::Full {
             status,
             headers,
@@ -302,12 +310,15 @@ async fn handle(
             )
         }
     };
+    if let Some(id)=scope.get() {
+        resp.headers_mut().insert("x-routewise-swarm",id.parse().unwrap());
+    }
     info!(
         "routewise.proxy",
         "{} - \"{} {} HTTP/1.1\" {} -",
         peer.ip(),
         method,
-        path,
+        if path.starts_with("/api/swarm"){"/api/swarm"}else{path.split('?').next().unwrap_or("")},
         resp.status().as_u16()
     );
     resp
@@ -446,6 +457,7 @@ fn do_get(app: &App, req: &Req, sink: &Sink) {
 
 fn do_post(app: &App, req: &Req, sink: &Sink) {
     if let Err(f) = handle_post(app, req, sink) {
+        if f.type_name=="AdmissionDenied" && !sink.sse_open(){return sink.error(429,"Inference admission denied");}
         if f.is_value() {
             let message = if req.path.starts_with("/api/") {
                 f.message.clone()
@@ -468,7 +480,7 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
         return Ok(());
     }
     let authenticated = if req.route().starts_with("/v1/") {
-        management::bearer(app, req)
+        req.headers.get_all("authorization").iter().count()==1 && (management::bearer(app, req) || (req.route()=="/v1/chat/completions" && app.runtime.binding(req).is_some()))
     } else if management::session_only(req.route()) {
         management::session_user(app, req).is_some_and(|u| management::ready_account(&u))
     } else {
@@ -563,6 +575,7 @@ pub fn build_app(port: u16) -> Result<App, String> {
     info!("routewise.proxy", "key available={}", !key.is_empty());
     let _ = util::now();
     Ok(App {
+        runtime: crate::swarm_runtime::Runtime::new(&cfg,&token)?,
         cfg: RwLock::new(cfg),
         key: RwLock::new(key),
         local_token: token,

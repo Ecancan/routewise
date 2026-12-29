@@ -1,5 +1,6 @@
 //! Exact-model inference. This module cannot call Auto selection, its fallback
 //! loop, or provider transport resolution. Each accepted request gets one attempt.
+use super::admission;
 use super::swarm_catalog::{self, Target, Transport};
 use super::{
     elapsed_ms, error_class, record_inference, request_context, s, sse_line, stream_chunks, App,
@@ -320,6 +321,46 @@ impl Attempt<'_> {
     }
 }
 
+fn canonical(id: &str) -> String {
+    id.rsplit('/')
+        .next()
+        .unwrap_or(id)
+        .trim_end_matches(":free")
+        .to_ascii_lowercase()
+}
+fn score(profile: &str, t: &Target) -> f64 {
+    let row = &t.row;
+    let q = |k: &str| {
+        row["quality"][k]
+            .as_f64()
+            // A missing benchmark is weaker evidence than a measured specialty.
+            .or_else(|| row["quality"]["general"].as_f64().map(|v| v * 0.4))
+            .unwrap_or(0.)
+    };
+    let cost = if t.free {
+        0.
+    } else {
+        row["quota_cost"].as_f64().unwrap_or(1.).max(0.)
+    };
+    let speed = row["latency_ms"]
+        .as_f64()
+        .map_or(1. / (1. + cost), |ms| 1000. / (1000. + ms.max(0.)));
+    match profile {
+        "auto-fast" => speed,
+        "auto-economy" => -cost + q("general") * 0.001,
+        "auto-coding" => q("coding"),
+        "auto-reasoning" => q("reasoning"),
+        "auto-worker" => 0.55 * q("agentic") + 0.25 * q("coding") + 0.2 * speed - 0.15 * cost,
+        "auto-orchestrator" => {
+            0.5 * q("reasoning")
+                + 0.3 * q("agentic")
+                + 0.2 * q("general")
+                + if t.tools { 0.1 } else { 0. }
+        }
+        _ => q("general"),
+    }
+}
+#[allow(clippy::too_many_arguments)]
 pub(super) fn chat(
     app: &App,
     cfg: &Value,
@@ -328,40 +369,68 @@ pub(super) fn chat(
     requested: &str,
     client_only: bool,
     sink: &Sink,
+    scope: Option<&crate::swarm_runtime::Scope>,
+    subscription: bool,
 ) -> Result<(), Failure> {
-    if swarm_catalog::enabled_profile(cfg, requested).is_some() {
-        sink.error(503, "Routing profile is not available on this server");
-        return Ok(());
-    }
     let key = app.key();
-    let Some(mut target) = swarm_catalog::targets(cfg, &key, Some(requested)).remove(requested)
-    else {
-        sink.error(404, "Model not available");
+    let profile = if requested == "auto" {
+        match scope.map(|r| r.role.as_str()) {
+            Some("worker") => "auto-worker",
+            Some("orchestrator") => "auto-orchestrator",
+            Some("reviewer") => "auto-reasoning",
+            _ => "auto-quality",
+        }
+    } else {
+        requested
+    };
+    let ranked = requested == "auto" || swarm_catalog::enabled_profile(cfg, requested).is_some();
+    let mut account = None;
+    let mut reason = (404, "Model not available");
+    let mut best = None;
+    let mut high = f64::NEG_INFINITY;
+    for (_, mut t) in swarm_catalog::targets(cfg, &key, (!ranked).then_some(requested)) {
+        if subscription && !t.subscription
+            || scope
+                .and_then(|r| r.exclude.as_ref())
+                .is_some_and(|m| canonical(m) == canonical(&t.model))
+        {
+            continue;
+        }
+        if matches!(t.transport, Transport::OpenRouter) {
+            let Ok(rows) =
+                account.get_or_insert_with(|| swarm_catalog::openrouter_account(&key, true))
+            else {
+                reason = (503, "Model entitlement unavailable");
+                continue;
+            };
+            let Some(row) = rows
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| swarm_catalog::openrouter_caps(r, &t))
+            else {
+                continue;
+            };
+            swarm_catalog::narrow_openrouter(row, &mut t);
+        }
+        if let Err(e) = validate(body, &t, client_only) {
+            reason = (400, e);
+            continue;
+        }
+        let rank = score(profile, &t);
+        if rank > high {
+            high = rank;
+            best = Some(t)
+        }
+    }
+    let Some(mut target) = best else {
+        if let Some(r) = scope {
+            app.runtime.abandon(r)
+        }
+        sink.error(reason.0, reason.1);
         return Ok(());
     };
-    if matches!(target.transport, Transport::OpenRouter) {
-        let account = match swarm_catalog::openrouter_account(&key, true) {
-            Ok(rows) => rows,
-            Err(_) => {
-                sink.error(503, "Model entitlement unavailable");
-                return Ok(());
-            }
-        };
-        let Some(row) = account
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|r| swarm_catalog::openrouter_caps(r, &target))
-        else {
-            sink.error(404, "Model not available");
-            return Ok(());
-        };
-        swarm_catalog::narrow_openrouter(row, &mut target);
-    }
-    if let Err(reason) = validate(body, &target, client_only) {
-        sink.error(400, reason);
-        return Ok(());
-    }
+    target.id = requested.into();
     let stream = body["stream"] == true;
     let include_usage = body["stream_options"]["include_usage"] == true;
     let mut outbound = serde_json::Map::new();
@@ -383,7 +452,46 @@ pub(super) fn chat(
     let mut usage = None;
     let mut actual = target.model.clone();
     let started = Instant::now();
+    let root = match scope {
+        Some(r) => r.agent.clone(),
+        None => app
+            .runtime
+            .scheduler
+            .new_swarm()
+            .map_err(|_| admission::denied())?,
+    };
+    let mut op = admission::open(&root)?;
+    let provider = if matches!(target.transport, Transport::ClaudeCode) {
+        "claude-code"
+    } else {
+        &target.provider
+    };
+    let bound = admission::reserve(
+        &attempt.body,
+        provider,
+        target.free || target.subscription,
+        &target.row,
+    );
+    let Ok(send) = admission::begin(&mut op, sink, provider, bound) else {
+        if let Some(r) = scope {
+            app.runtime.abandon(r)
+        }
+        sink.error(429, "Inference admission denied");
+        return Ok(());
+    };
+    // A queued request must not survive grant revocation or a rule change.
+    if app.cfg()["swarm"] != cfg["swarm"] {
+        if let Some(r) = scope {
+            app.runtime.abandon(r);
+        }
+        sink.error(403, "Routing policy changed");
+        return Ok(());
+    }
+    if let Some(r) = scope {
+        sink.scope(&r.swarm);
+    }
     let result = attempt.run(&key, turn, &mut actual, &mut usage);
+    send.finish(usage.as_ref(), result.as_ref().err(), false)?;
     let failure = result.as_ref().err();
     let provider = if matches!(target.transport, Transport::ClaudeCode) {
         "claude-code"
@@ -397,7 +505,8 @@ pub(super) fn chat(
     } else {
         "api"
     };
-    record_inference(
+    let event = record_inference(
+        scope,
         turn,
         &json!({"route":"direct","reason":"explicit_model","model_reason":target.id}),
         provider,
@@ -421,6 +530,19 @@ pub(super) fn chat(
         }),
         elapsed_ms(started),
     );
+    if let Some(r) = scope {
+        if let Some(id) = event.filter(|_| result.is_ok() && !sink.disconnected()) {
+            app.runtime.complete(r, id, &actual)
+        }
+        if event.is_none() {
+            if sink.sse_open() {
+                sink.sse_error("Ledger unavailable")
+            } else {
+                sink.error(503, "Ledger unavailable")
+            }
+            return Ok(());
+        }
+    }
     match result {
         Ok(Some(reply)) if !stream => sink.send_json(200, &reply),
         Ok(Some(reply)) => {
