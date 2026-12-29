@@ -37,7 +37,7 @@ npx playwright install chromium   # once, downloads the pinned browser
 npm run test:e2e
 ```
 
-`playwright.config.ts` starts an isolated server itself through `e2e/fixtures/run_server.mjs` (Node 22.5+ for `node:sqlite`; it runs `bin/routewise`, so run `scripts/install.sh --no-restart` once first; `e2e/fixtures/paths.ts` picks a fixture `HERMES_HOME`/`ROUTEWISE_VAR_DIR` and an unused port), so e2e tests never touch the real `~/.hermes` state or the live LaunchAgent. The suite covers the public overview and activity, a rejected sign-in, a saved routing change that survives reload, and a password change followed by sign-out and sign-in with the new password; it fails on any browser console error or CSP violation. Full-page screenshots at 1440 and 375px land in `artifacts/e2e/screenshots/` (git-ignored) for manual visual review.
+`playwright.config.ts` starts an isolated server through `e2e/fixtures/run_server.mjs` (Node 22.5+ for `node:sqlite`). Run `cargo build --locked --offline` first, then in `dashboard/` run `npm run test:e2e` (set `E2E_BROWSER_CHANNEL=chrome` to use installed Google Chrome). The fixture uses fresh state under `target/`, a real account login and password change for bootstrap, and a loopback-only inference mock. Reserve three consecutive loopback ports starting at `E2E_PORT` (default 18867). The suite covers public aggregates, account-only activity, rejected sign-in, persisted settings, password rotation and idempotent DAG start retries. Full-page screenshots at 1440 and 375px land in `artifacts/e2e/screenshots/` by default; `E2E_ARTIFACTS_DIR` overrides the artifact root.
 
 ## What the panel manages
 

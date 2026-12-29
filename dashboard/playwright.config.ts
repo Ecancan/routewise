@@ -1,10 +1,6 @@
 import { defineConfig, devices } from '@playwright/test'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { BASE_URL, FIXTURE_HOME, FIXTURE_VAR, PORT, RUN_SERVER_SCRIPT } from './e2e/fixtures/paths'
-
-const HERE = path.dirname(fileURLToPath(import.meta.url))
-const ARTIFACTS_DIR = path.resolve(HERE, '..', 'artifacts', 'e2e')
+import { ARTIFACTS_DIR, BASE_URL, EMAIL, INITIAL_PASSWORD, PASSWORD, PORT, RUN_SERVER_SCRIPT } from './e2e/fixtures/paths'
 
 export default defineConfig({
   testDir: './e2e/tests',
@@ -16,20 +12,22 @@ export default defineConfig({
   outputDir: path.join(ARTIFACTS_DIR, 'test-results'),
   use: {
     baseURL: BASE_URL,
+    ...(process.env.E2E_BROWSER_CHANNEL && { channel: process.env.E2E_BROWSER_CHANNEL }),
     trace: 'retain-on-failure',
     screenshot: 'off', // tests take their own full-page screenshots explicitly
   },
   webServer: {
-    command: `node ${RUN_SERVER_SCRIPT}`,
+    command: `node ${JSON.stringify(RUN_SERVER_SCRIPT)}`,
     url: `${BASE_URL}/health`,
     reuseExistingServer: false,
+    gracefulShutdown: { signal: 'SIGTERM', timeout: 5000 },
     timeout: 30_000,
     stdout: 'pipe',
     stderr: 'pipe',
     env: {
-      ...process.env,
-      HERMES_HOME: FIXTURE_HOME,
-      ROUTEWISE_VAR_DIR: FIXTURE_VAR,
+      E2E_EMAIL: EMAIL,
+      E2E_INITIAL_PASSWORD: INITIAL_PASSWORD,
+      E2E_PASSWORD: PASSWORD,
       E2E_PORT: String(PORT),
     },
   },

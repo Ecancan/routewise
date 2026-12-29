@@ -407,9 +407,11 @@ export interface ApiErrorBody {
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  readonly hasErrorBody: boolean
+  constructor(status: number, message: string, hasErrorBody = false) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.hasErrorBody = hasErrorBody
   }
 }

@@ -51,7 +51,8 @@ export async function call<T>(path: string, body?: unknown, method = body === un
       data && typeof data === 'object' && 'error' in data
         ? (data as { error?: { message?: string } }).error?.message
         : undefined
-    throw new ApiError(response.status, message || `Request failed (HTTP ${response.status})`)
+    const hasErrorBody = typeof message === 'string' && message.length > 0
+    throw new ApiError(response.status, hasErrorBody ? message : `Request failed (HTTP ${response.status})`, hasErrorBody)
   }
   return data as T
 }

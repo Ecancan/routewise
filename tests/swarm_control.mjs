@@ -179,7 +179,7 @@ async function fixture(t, configure) {
 
 test('session boundary, origin, legacy denial, and revocation', async t => {
   const { req, login, change, bearer } = await fixture(t)
-  for (const path of ['/api/swarm', '/api/swarm/agents', '/api/config?x=1', '/api/worker/live?session=fixture', '/api/activity?limit=1']) {
+  for (const path of ['/api/swarm', '/api/swarm/agents', '/api/config?x=1', '/api/worker/live?session=fixture', '/api/activity?limit=1', '/api/evolution']) {
     await req(path, 401)
     await req(path, 401, { headers: bearer })
   }
@@ -192,6 +192,7 @@ test('session boundary, origin, legacy denial, and revocation', async t => {
   await req('/v1/chat/completions', 401, { method: 'POST', body: {}, headers: session })
   await req('/v1/chat/completions', 400, { method: 'POST', body: {}, headers: bearer })
   await req('/api/swarm', 200, { headers: session })
+  await req('/api/worker/live?session=fixture', 200, { headers: session })
   await req('/api/swarm', 403, { headers: { ...session, origin: 'https://foreign.example.test' } })
   await req('/api/swarm/scheduler', 403, { method: 'PUT', body: {}, headers: { ...session, origin: 'null' } })
   await req('/api/swarm/agents/test', 403, { method: 'DELETE', headers: session, sameOrigin: false })

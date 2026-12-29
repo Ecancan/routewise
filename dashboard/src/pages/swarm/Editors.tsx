@@ -1,6 +1,7 @@
 import { useState } from 'react'
+import { ApiError } from '@/api/client'
 import { profiles, recordPath, roles, swarmApi } from '@/api/swarm'
-import type { Agent, Budget, Client, Graph, Options, Provider, Role, Scheduler, Start, Swarm } from '@/api/swarm'
+import type { Agent, Budget, Client, Graph, Options, Provider, Role, Run, Scheduler, Start, Swarm } from '@/api/swarm'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -164,9 +165,19 @@ function Launch({ id, act, onRun, busy }: { id: string; act: Act; onRun: (id: st
   return <form className={box} onSubmit={e => {
     e.preventDefault()
     const request = pending ?? { id: crypto.randomUUID(), body: { orchestration: id, input, parallelism, subscription_only: subscription } }
-    setPending(request)
     void act(async signal => {
-      await swarmApi.put(recordPath('runs', request.id), request.body, signal)
+      setPending(request)
+      try {
+        const run = await swarmApi.put<Run>(recordPath('runs', request.id), request.body, signal)
+        if (run?.id !== request.id) throw new Error('Run start could not be confirmed. Retry the same request or check the run.')
+      } catch (err) {
+        // Only an explicit pre-start rejection on the first attempt releases this ID.
+        // A later rejection cannot rule out a start whose response was lost.
+        if (!signal.aborted && !pending && err instanceof ApiError && err.hasErrorBody && [400, 403, 404, 413, 415, 429].includes(err.status)) {
+          setPending(undefined)
+        }
+        throw err
+      }
       if (!signal.aborted) onRun(request.id)
     }, 'Run accepted')
   }}><h2 className="font-semibold">Run saved orchestration</h2>

@@ -12,6 +12,10 @@ All management requests require the configured loopback Host/port or allow-liste
 
 `/api/config`, `/api/activity`, `/api/worker/live`, and evolution logs require an account session with a changed password. Legacy config GET and POST never expose or accept `swarm`. The unauthenticated `/api/stats` response retains legacy overview aggregates, not individual log records or Swarm configuration. Existing bearer-authenticated aggregate `/api/usage` is unchanged.
 
+### Worker progress migration — release gate
+
+`GET /api/worker/live` remains account-session-only. Legacy Hermes and OpenCode integrations that poll it with an inference bearer receive HTTP 401 and lose their polling-based live worker progress. Chat Completions and its SSE stream are separate; a successful SSE response does not restore polling. Do not share the dashboard session cookie with clients or grant the inference bearer access to the panel. Before release, either deploy and verify a separate, securely scoped client progress migration or explicitly accept the polling progress loss as a release impact.
+
 ## Routes
 
 | Path | GET | PUT | DELETE |

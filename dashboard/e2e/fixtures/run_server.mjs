@@ -1,70 +1,114 @@
 #!/usr/bin/env node
 // Seed a throwaway router config + synthetic ledger, then serve it with the Rust binary.
-//
-// Must be launched with HERMES_HOME and ROUTEWISE_VAR_DIR already pointed at
-// an isolated directory (see paths.ts / playwright.config.ts). It refuses to
-// run without that, so an E2E run can never seed data into, or serve, a real
-// machine's state. Playwright's `webServer` starts it and kills it at the end.
+
 //
 // The schema is created by the binary itself (a short-lived instance on a side
 // port), so this file never duplicates the server's DDL; it only inserts rows.
 import { spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
-import os from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
-const BIN = process.env.ROUTEWISE_BIN || path.join(REPO_ROOT, 'bin', 'routewise')
-
-const home = process.env.HERMES_HOME ?? ''
-const varDir = process.env.ROUTEWISE_VAR_DIR ?? ''
-const port = Number(process.env.E2E_PORT ?? 18867)
-if (!home || !varDir) throw new Error('refusing to run without an isolated HERMES_HOME/ROUTEWISE_VAR_DIR')
-if ([os.homedir(), '/'].includes(path.resolve(home)) || path.resolve(varDir) === '/') {
-  throw new Error('refusing to run against what looks like a real home directory')
+const BIN = path.resolve(process.env.ROUTEWISE_BIN || path.join(REPO_ROOT, 'target/debug/routewise'))
+const port = Number(process.env.E2E_PORT)
+const { E2E_EMAIL: email, E2E_INITIAL_PASSWORD: initial, E2E_PASSWORD: password } = process.env
+if (!email || !initial || !password || !Number.isInteger(port) || port < 1024 || port > 65533) {
+  throw new Error('start this fixture through playwright.config.ts')
 }
-if (!existsSync(BIN)) throw new Error(`no binary at ${BIN}; run scripts/install.sh --no-restart first`)
+if (!existsSync(BIN)) throw new Error(`no binary at ${BIN}; run cargo build --locked --offline first`)
+mkdirSync(path.join(REPO_ROOT, 'target'), { recursive: true })
+const home = mkdtempSync(path.join(REPO_ROOT, 'target', 'dashboard-e2e-'))
+const origin = p => `http://127.0.0.1:${p}`
+const env = {
+  HOME: home, HERMES_HOME: home, XDG_CONFIG_HOME: home, ROUTEWISE_ROOT: REPO_ROOT,
+  ROUTEWISE_VAR_DIR: home, ROUTEWISE_CONFIG: path.join(home, 'routes.json'), PATH: path.join(home, 'empty'),
+  ROUTEWISE_DASHBOARD_EMAIL: email, ROUTEWISE_DASHBOARD_PASSWORD: initial,
+  ROUTEWISE_OPENAI_API_KEY: 'fixture', ROUTEWISE_OPENAI_BASE_URL: `${origin(port + 2)}/v1`,
+}
 
-// This script owns the fixture directories' lifecycle: wipe and recreate.
-for (const dir of [home, varDir]) rmSync(dir, { recursive: true, force: true })
-mkdirSync(home, { recursive: true })
-mkdirSync(varDir, { recursive: true })
-
-const env = { ...process.env, HERMES_HOME: home, ROUTEWISE_VAR_DIR: varDir }
-if (spawnSync(BIN, ['setup-token'], { env, stdio: 'inherit' }).status !== 0) throw new Error('setup-token failed')
-copyFileSync(path.join(REPO_ROOT, 'data', 'routes.example.json'), path.join(varDir, 'routes.json'))
+let calls = 0
+const mock = createServer(async (req, res) => {
+  if (req.method === 'GET' && req.url === '/calls') return res.end(String(calls))
+  if (req.method !== 'POST' || req.url !== '/v1/chat/completions') { res.writeHead(404).end(); return }
+  calls++
+  let text = ''
+  for await (const chunk of req) text += chunk
+  const { model } = JSON.parse(text)
+  res.setHeader('Content-Type', 'application/json')
+  res.end(JSON.stringify({ model, choices: [{ message: { role: 'assistant', content: 'loopback DAG result' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 2, completion_tokens: 3 } }))
+})
+let child, exited
+function start(p) {
+  child = spawn(BIN, ['serve', '--port', String(p)], { env, stdio: 'ignore' })
+  exited = once(child, 'exit')
+}
+async function stop() {
+  if (child?.exitCode === null && child.signalCode === null) child.kill()
+  await exited
+}
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => child?.kill())
 
 async function waitHealthy(p) {
   for (let i = 0; i < 100; i++) {
-    try { if ((await fetch(`http://127.0.0.1:${p}/health`)).ok) return } catch { /* not up yet */ }
+    if (child.exitCode !== null || child.signalCode !== null) break
+    try { if ((await fetch(`${origin(p)}/health`)).ok) return } catch { /* not up yet */ }
     await new Promise((r) => setTimeout(r, 100))
   }
   throw new Error(`server on ${p} never became healthy`)
 }
 
-// 1. Let the binary create the ledger + outcome tables, then stop it.
-const sidePort = port + 1
-const schema = spawn(BIN, ['serve', '--port', String(sidePort)], { env, stdio: 'ignore' })
-await waitHealthy(sidePort)
-const token = readFileSync(path.join(home, 'routewise-token'), 'utf8').trim()
-for (const route of ['/api/stats', '/api/evolution']) {
-  const res = await fetch(`http://127.0.0.1:${sidePort}${route}`, { headers: { Authorization: `Bearer ${token}` } })
-  if (!res.ok) throw new Error(`${route} returned ${res.status} while creating the schema`)
+const side = origin(port + 1)
+async function request(route, status, body, cookie) {
+  const res = await fetch(side + route, {
+    method: body ? 'POST' : 'GET',
+    headers: { ...(body && { origin: side, 'content-type': 'application/json' }), ...(cookie && { cookie }) },
+    body: body && JSON.stringify(body),
+  })
+  if (res.status !== status) throw new Error(`${route} returned ${res.status}; expected ${status}`)
+  return res
 }
-schema.kill()
 
-// 2. Synthetic rows. Every value is fabricated; no real prompt, account or cost.
-const db = new DatabaseSync(path.join(home, 'routewise-usage.sqlite3'))
-seedLedger(db)
-seedEvolutionOutcomes(db)
-db.close()
+try {
+  mock.listen(port + 2, '127.0.0.1')
+  await once(mock, 'listening')
+  mkdirSync(env.PATH)
+  if (spawnSync(BIN, ['setup-token'], { env, stdio: 'ignore' }).status !== 0) throw new Error('setup-token failed')
+  const cfg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'data', 'routes.example.json'), 'utf8'))
+  cfg.matrix_refresh = { max_age_seconds: 0 }
+  cfg.fallback_free_only = false
+  cfg.swarm = { catalog: { allow: ['openai-api/e2e-dag'] } }
+  writeFileSync(env.ROUTEWISE_CONFIG, JSON.stringify(cfg))
+  writeFileSync(path.join(home, 'capability_matrix.json'), JSON.stringify({ models: [
+    { provider: 'openai-api', model: 'e2e-dag', max_usd_per_m: 1, quota_cost: 1 },
+  ] }))
 
-// 3. The server Playwright talks to.
-const server = spawn(BIN, ['serve', '--port', String(port)], { env, stdio: 'inherit' })
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => server.kill(sig))
-server.on('exit', (code) => process.exit(code ?? 0))
+  start(port + 1)
+  await waitHealthy(port + 1)
+  await request('/api/stats', 200)
+  const session = await request('/api/session', 200, { email, password: initial })
+  const cookie = session.headers.get('set-cookie')?.split(';')[0]
+  if (!cookie || !(await session.json()).must_change_password) throw new Error('expected initial-password account session')
+  await request('/api/evolution', 401, undefined, cookie)
+  await request('/api/account/password', 200, { current_password: initial, new_password: password }, cookie)
+  await request('/api/evolution', 200, undefined, cookie)
+  await stop()
+
+  const db = new DatabaseSync(path.join(home, 'routewise-usage.sqlite3'))
+  try { seedLedger(db); seedEvolutionOutcomes(db) } finally { db.close() }
+  start(port)
+  const [code] = await exited
+  process.exitCode = code ?? 0
+} finally {
+  await stop()
+  mock.closeAllConnections()
+  mock.close()
+  rmSync(home, { recursive: true, force: true })
+}
 
 // Small seeded generator: the same fixture data on every run.
 function rng(seed) {
