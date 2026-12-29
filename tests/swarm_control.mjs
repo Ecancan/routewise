@@ -15,12 +15,13 @@ const other = 'other@example.test'
 const password = 'fixture-password-not-used-elsewhere'
 const changed = 'fixture-password-replacement'
 
-async function fixture(t) {
+import { createServer as upstream } from 'node:http'
+async function fixture(t, configure) {
   const dir = mkdtempSync(join(root, 'target/swarm-test-'))
   let child
-  async function stop() {
+  async function stop(signal = 'SIGTERM') {
     if (child?.exitCode === null && child.signalCode === null) {
-      const done = once(child, 'exit'); child.kill(); await done
+      const done = once(child, 'exit'); child.kill(signal); await done
     }
   }
   t.after(async () => { await stop(); rmSync(dir, { recursive: true, force: true }) })
@@ -30,6 +31,10 @@ async function fixture(t) {
   const env = { HOME: dir, XDG_CONFIG_HOME: dir, HERMES_HOME: dir, ROUTEWISE_ROOT: root,
     ROUTEWISE_VAR_DIR: dir, ROUTEWISE_CONFIG: path, PATH: join(dir, 'empty'),
     ROUTEWISE_DASHBOARD_EMAIL: email, ROUTEWISE_DASHBOARD_PASSWORD: password }
+  if (configure) {
+    configure(cfg, env, dir)
+    writeFileSync(path, JSON.stringify(cfg))
+  }
   mkdirSync(env.PATH)
   const setup = spawnSync(bin, ['setup-token'], { env })
   assert.equal(setup.status, 0, String(setup.error || setup.stderr))
@@ -65,7 +70,7 @@ async function fixture(t) {
   }
   const change = headers => req('/api/account/password', 200, { method: 'POST', headers,
     body: { current_password: password, new_password: changed } })
-  return { req, login, change, bearer, path, restart: async () => { await stop(); await start() } }
+  return { req, login, change, bearer, path, restart: async signal => { await stop(signal); await start() } }
 }
 
 test('session boundary, origin, legacy denial, and revocation', async t => {
@@ -142,6 +147,10 @@ test('owned CRUD, version history, DAG checks and atomic persistent config', asy
   await req('/api/swarm/clients/foreign', 400, { method: 'PUT', body: { enabled: true, agents: ['worker'] }, headers: foreign })
   await req('/api/swarm/clients/runner', 404, { method: 'DELETE', headers: foreign })
   assert.deepEqual((await req('/api/swarm/agents', 200, { headers: foreign })).data, {})
+  await write('/api/swarm/runs/private',{orchestration:'build',input:'owner only'},201)
+  await req('/api/swarm/runs/private',404,{headers:foreign})
+  await req('/api/swarm/runs/private/cancel',404,{method:'PUT',headers:foreign,body:{}})
+  assert.deepEqual((await req('/api/swarm/runs',200,{headers:foreign})).data,[])
   await restart()
   await req('/api/swarm', 401, { headers })
   headers = await login(email, changed)
@@ -157,4 +166,113 @@ test('owned CRUD, version history, DAG checks and atomic persistent config', asy
   }
   assert.deepEqual((await req('/api/swarm', 200, { headers })).data,
     { catalog: {}, profiles: {}, agents: {}, orchestrations: {}, scheduler: {}, clients: {} })
+})
+
+async function dag(t) {
+  const calls = []
+  const server = upstream(async (req, res) => {
+    let text = ''
+    for await (const chunk of req) text += chunk
+    const body = JSON.parse(text)
+    calls.push({ body, finish(content) {
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify({ model: body.model, choices: [{message: {role:'assistant', content}, finish_reason:'stop'}], usage:{prompt_tokens:2,completion_tokens:3} }))
+    } })
+  })
+  server.listen(0,'127.0.0.1'); await once(server,'listening')
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const {req,login,change,bearer,restart} = await fixture(t,(cfg,env,dir) => {
+    env.ROUTEWISE_OPENAI_API_KEY = 'fixture'
+    env.ROUTEWISE_OPENAI_BASE_URL = `http://127.0.0.1:${server.address().port}/v1`
+    cfg.matrix_refresh = { max_age_seconds: 0 }
+    cfg.fallback_free_only = false
+    cfg.swarm = {catalog:{allow:['openai-api/a','openai-api/b']}}
+    writeFileSync(join(dir,'capability_matrix.json'),JSON.stringify({models:['a','b'].map(model=>({provider:'openai-api',model,max_usd_per_m:1,quota_cost:1}))}))
+  })
+  let headers = await login(email); await change(headers)
+  const put = async (p,body,status=200) => (await req('/api/swarm/'+p,status,{headers,body,method:'PUT'})).data
+  const get = async (p='runs/demo') => (await req('/api/swarm/'+p,200,{headers})).data
+  for (const id of ['a','b']) await put('agents/'+id,{role:'worker',model:'openai-api/'+id,rule:'private-'+id},201)
+  await put('orchestrations/job',{nodes:{left:'a',right:'b',join:'b'},edges:[['left','join'],['right','join']]},201)
+  const start = {orchestration:'job',input:'task',parallelism:2}
+  return {put,get,req,bearer,start,calls,reboot:async signal=>{await restart(signal);headers=await login(email,changed)}}
+}
+async function until(predicate) {
+  for (let i=0;i<200;i++) {
+    if (await predicate()) return
+    await new Promise(resolve=>setTimeout(resolve,25))
+  }
+  assert.fail('DAG transition timed out')
+}
+test('DAG runs real isolated children, pins rules and aggregates only terminal outputs', async t => {
+  const {put,get,req,bearer,start,calls,reboot} = await dag(t)
+  await req('/api/swarm/runs',401,{headers:bearer})
+  await req('/api/swarm/runs/demo',401,{method:'PUT',headers:bearer,body:start})
+  await put('runs/demo',start,201)
+  await put('runs/demo',start)
+  await put('runs/demo',{...start,input:'different'},409)
+  await until(()=>calls.length===2)
+  for (const {body} of calls) {
+    assert.equal(body.messages[0].content,'private-'+body.model)
+    assert.equal(body.tools,undefined)
+    assert.equal(body.metadata,undefined)
+  }
+  await put('agents/b',{role:'worker',model:'openai-api/b',rule:'new'})
+  for (const c of calls.slice()) c.finish('result-'+c.body.model)
+  await until(()=>calls.length===3)
+  assert.equal(calls[2].body.messages[0].content,'private-b')
+  assert.deepEqual(JSON.parse(calls[2].body.messages[1].content).dependencies,{left:'result-a',right:'result-b'})
+  calls[2].finish('done')
+  await until(async()=>(await get()).status==='complete')
+  await reboot()
+  const run=await get()
+  assert.deepEqual(run.result,{join:'done'})
+  assert.equal(run.nodes.join.rule_version,1)
+  assert.equal(new Set(Object.values(run.nodes).map(n=>n.event_id)).size,3)
+  const rows=(await get('monitor')).runs.filter(r=>r.swarm_id===run.swarm_id)
+  assert.equal(rows.length,3)
+  assert.equal(rows.find(r=>r.agent_id==='join').parent_event_id,run.nodes.left.event_id)
+  assert.equal(calls.length,3)
+})
+
+test('DAG controls serialize with claim, cancel and restart without replay', async t => {
+  const {put,get,start,calls,reboot} = await dag(t)
+  const body={...start,parallelism:1}
+  await put('orchestrations/job',{nodes:{first:'a',second:'b',third:'b'},edges:[]})
+  await put('runs/demo',{...body,command:'not supported'},400)
+  await put('runs/demo',{...body,metadata:{priority:10}},400)
+  await put('runs/demo',{...body,parallelism:9},400)
+  await put('runs/demo',body,201)
+  await until(()=>calls.length===1)
+  await put('runs/demo/priority',{node:'first',priority:5},409)
+  await put('runs/demo/priority',{node:'third',priority:5})
+  await put('runs/demo/reassign',{node:'third',agent_id:'missing'},404)
+  await put('runs/demo/reassign',{node:'third',agent_id:'a'})
+  assert.equal(calls.length,1)
+  calls[0].finish('ok')
+  await until(()=>calls.length===2)
+  assert.equal(JSON.parse(calls[1].body.messages[1].content).node,'third')
+  assert.equal(calls[1].body.model,'a')
+  await put('runs/demo/cancel',{})
+  calls[1].finish('too late')
+  await put('runs/demo/cancel',{})
+  await put('runs/interrupted',body,201)
+  await until(()=>calls.length===3)
+  await reboot('SIGKILL')
+  const run=await put('runs/interrupted',body)
+  assert.equal(run.status,'interrupted')
+  assert.equal(run.nodes.first.status,'interrupted')
+  assert.equal((await get()).status,'cancelled')
+  assert.equal((await get()).nodes.third.output,undefined)
+  await put('runs/interrupted/reassign',{node:'third',agent_id:'b'},409)
+  await put('runs/covered',{...body,subscription_only:true},201)
+  await until(async()=>(await get('runs/covered')).status==='failed')
+  await put('agents/review',{role:'reviewer',model:'openai-api/a',rule:'review'},201)
+  await put('orchestrations/job',{nodes:{first:'a',check:'review'},edges:[['first','check']]})
+  await put('runs/review',body,201)
+  await until(()=>calls.length===4)
+  calls[3].finish('work')
+  await until(async()=>(await get('runs/review')).status==='failed')
+  assert.equal((await get('runs/review')).nodes.check.status,'failed')
+  assert.equal(calls.length,4)
 })

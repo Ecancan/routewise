@@ -35,6 +35,7 @@ mod storage;
 mod swarm_scheduler;
 mod management;
 mod swarm_control;
+mod swarm_dag;
 mod swarm_runtime;
 mod matrix;
 mod paths;

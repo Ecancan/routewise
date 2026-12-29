@@ -241,7 +241,7 @@ pub(crate) fn handle(app: &App, req: &Req, sink: &Sink) {
         None => (None, None),
         Some(tail) => {
             let (section, id) = tail.split_once('/').map_or((tail, None), |(s, id)| (s, Some(id)));
-            if !SECTIONS.contains(&section) || id.is_some_and(|id| !identifier(id) || !OWNED.contains(&section)) {
+            if section != "runs" && (!SECTIONS.contains(&section) || id.is_some_and(|id| !identifier(id) || !OWNED.contains(&section))) {
                 return sink.error(404, "not found");
             }
             (Some(section), id)
@@ -267,6 +267,10 @@ pub(crate) fn handle(app: &App, req: &Req, sink: &Sink) {
     if !management::local_request(app, req) { return sink.error(403, "same-origin host required"); }
     let mut cfg = app.cfg();
     let swarm = &cfg["swarm"];
+    if section == Some("runs") {
+        if id.is_some_and(|id| !id.split('/').all(identifier)) {return sink.error(404,"not found");}
+        return app.dag.panel(swarm, &user, id, &req.method, body, sink);
+    }
     if !writing {
         let data = match (section, id) {
             (None, _) => Value::Object(SECTIONS.iter().map(|s| ((*s).into(), view(swarm, s, &user))).collect()),

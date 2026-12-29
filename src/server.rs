@@ -21,6 +21,7 @@ pub const MAX_REQUEST: usize = 16 * 1024 * 1024;
 
 /// Process-wide router state (the Python `Handler` class attributes plus management globals).
 pub struct App {
+    pub dag: crate::swarm_dag::Engine,
     pub runtime: crate::swarm_runtime::Runtime,
     pub cfg: RwLock<Value>,
     pub key: RwLock<String>,
@@ -537,8 +538,9 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
 
 pub async fn serve(app: Arc<App>) -> std::io::Result<()> {
     let port = app.port;
-    let router = axum::Router::new().fallback(handle).with_state(app);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    app.dag.attach(&app);
+    let router = axum::Router::new().fallback(handle).with_state(app);
     tokio::spawn(crate::storage::monitor());
     info!("routewise.proxy", "listening on 127.0.0.1:{}", port);
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
@@ -575,6 +577,7 @@ pub fn build_app(port: u16) -> Result<App, String> {
     info!("routewise.proxy", "key available={}", !key.is_empty());
     let _ = util::now();
     Ok(App {
+        dag: Default::default(),
         runtime: crate::swarm_runtime::Runtime::new(&cfg,&token)?,
         cfg: RwLock::new(cfg),
         key: RwLock::new(key),

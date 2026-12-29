@@ -361,7 +361,7 @@ fn score(profile: &str, t: &Target) -> f64 {
     }
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) fn chat(
+pub(crate) fn chat(
     app: &App,
     cfg: &Value,
     turn: &Turn,
@@ -371,6 +371,7 @@ pub(super) fn chat(
     sink: &Sink,
     scope: Option<&crate::swarm_runtime::Scope>,
     subscription: bool,
+    mut child: Option<&mut crate::swarm_dag::Child>,
 ) -> Result<(), Failure> {
     let key = app.key();
     let profile = if requested == "auto" {
@@ -389,6 +390,13 @@ pub(super) fn chat(
     let mut best = None;
     let mut high = f64::NEG_INFINITY;
     for (_, mut t) in swarm_catalog::targets(cfg, &key, (!ranked).then_some(requested)) {
+        if child.as_ref().is_some_and(|c| {
+            c.excluded
+                .iter()
+                .any(|m| canonical(m) == canonical(&t.model))
+        }) {
+            continue;
+        }
         if subscription && !t.subscription
             || scope
                 .and_then(|r| r.exclude.as_ref())
@@ -490,6 +498,12 @@ pub(super) fn chat(
     if let Some(r) = scope {
         sink.scope(&r.swarm);
     }
+    if let Some(c) = child.as_ref() {
+        if !app.dag.authorize(c, provider, &actual) {
+            sink.error(403, "Run stopped");
+            return Ok(());
+        }
+    }
     let result = attempt.run(&key, turn, &mut actual, &mut usage);
     send.finish(usage.as_ref(), result.as_ref().err(), false)?;
     let failure = result.as_ref().err();
@@ -530,6 +544,10 @@ pub(super) fn chat(
         }),
         elapsed_ms(started),
     );
+    if let Some(c) = child.as_mut() {
+        c.event = event;
+        c.actual = actual.clone();
+    }
     if let Some(r) = scope {
         if let Some(id) = event.filter(|_| result.is_ok() && !sink.disconnected()) {
             app.runtime.complete(r, id, &actual)

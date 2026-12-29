@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 mod progress_tests;
 mod admission;
 mod swarm_catalog;
-mod swarm_direct;
+pub(crate) mod swarm_direct;
 
 #[cfg(test)]
 #[path = "proxy/rw29_capture.rs"]
@@ -2168,7 +2168,7 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink) -> Result<(), Fa
     };
     if requested != "auto" || scope.is_some() || subscription {
         let turn = if scope.is_some(){Turn{sid:util::uuid_hex(),turn_id:util::uuid_hex(),client:Value::Null,eval_ctx:None}}else{Turn { sid, turn_id, client, eval_ctx: None }};
-        return swarm_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription);
+        return swarm_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None);
     }
     if client_only && !client_routes(&mut cfg) {
         sink.error(400, claude_worker::CLIENT_ONLY);
