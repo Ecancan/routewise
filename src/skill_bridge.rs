@@ -331,6 +331,8 @@ fn request(wanted: &[(String, String)], tool: &str) -> Value {
            "created": util::now_i(), "model": "auto",
            "choices": [{"index": 0, "message": {"role": "assistant", "content": null, "tool_calls": calls},
                         "finish_reason": "tool_calls"}],
+           // Only this locally constructed reply bypasses inference. Never infer it from a call ID.
+           "_local_no_inference": true,
            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
 }
 

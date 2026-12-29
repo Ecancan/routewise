@@ -31,7 +31,8 @@ fn notes() -> &'static Mutex<HashMap<String, (f64, String)>> {
     N.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Remember what an interrupted worker had already done for this router session.
+/// Only tests may seed progress: an interrupted worker cannot be handed off safely.
+#[cfg(test)]
 pub fn note_progress(sid: &str, digest: &str) {
     if digest.trim().is_empty() {
         return;

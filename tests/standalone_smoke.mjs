@@ -1,9 +1,10 @@
-// End-to-end proof that Routewise serves requests with NO vendor CLI and NO Hermes:
-// the real binary runs with an empty PATH and API keys only, against a mock OpenAI /
-// Anthropic upstream. Run: `cargo build --release && node --test tests/standalone_smoke.mjs`
+// Run the real binary against isolated mock APIs or a fake CLI, without Hermes.
+// Run: `cargo build --release && node --test tests/standalone_smoke.mjs`
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+import { Readable } from 'node:stream'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -29,9 +30,13 @@ function startMock({ failModel } = {}) {
         return
       }
       if (req.url === '/v1/chat/completions') {
+        const marker = body.tools?.find(t => t.function.name === 'mcp__client__marker')
+        const choice = marker ? { index: 0, finish_reason: 'tool_calls', message: {
+          role: 'assistant', content: null, tool_calls: [{ id: 'marker-1', type: 'function', function: { name: marker.function.name, arguments: '{}' } }],
+        } } : { index: 0, message: { role: 'assistant', content: 'openai-mock-ok' }, finish_reason: 'stop' }
         res.end(JSON.stringify({
           id: 'chatcmpl-mock', object: 'chat.completion', created: 1, model: body.model,
-          choices: [{ index: 0, message: { role: 'assistant', content: 'openai-mock-ok' }, finish_reason: 'stop' }],
+          choices: [choice],
           usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
         }))
       } else if (req.url === '/v1/messages') {
@@ -53,7 +58,7 @@ function startMock({ failModel } = {}) {
   return new Promise((ok) => server.listen(0, '127.0.0.1', () => ok({ server, seen, port: server.address().port })))
 }
 
-async function boot({ route, env, pool = false }) {
+async function boot({ route, env, pool = false, worker = false }) {
   const dir = mkdtempSync(join(tmpdir(), 'rw-standalone-'))
   const home = join(dir, 'home')
   const xdg = join(dir, 'xdg')
@@ -61,13 +66,27 @@ async function boot({ route, env, pool = false }) {
   for (const d of [home, xdg, vars]) mkdirSync(d, { recursive: true })
   const cfg = JSON.parse(readFileSync(join(ROOT, 'data/routes.example.json'), 'utf8'))
   cfg.routing_mode = pool ? 'subscription_pool' : 'legacy'
-  cfg.routes.subscription = [route]
+  const seats = worker && route.provider !== 'anthropic' ? [{ provider: 'anthropic', model: 'claude-test' }, route] : [route]
+  cfg.routes.subscription = seats
   cfg.claude_worker = { ...cfg.claude_worker, enabled: false }
+  const runs = join(dir, 'worker-runs')
+  if (worker) {
+    const binary = join(dir, 'fake-worker')
+    writeFileSync(binary, `#!/bin/sh
+printf 'run\\n' >> "$HOME/../worker-runs"
+/bin/cat >/dev/null
+printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_id":"test"}'
+`, { mode: 0o700 })
+    cfg.claude_worker = { enabled: true, binary, workdir: join(dir, 'vm'), workloads: ['general', 'coding', 'agentic'], min_difficulty: 'simple', pool_with_tools: true }
+    cfg.decision_backends = [cfg.decision_backends[0]]
+    writeFileSync(runs, '')
+  }
   if (pool) {
-    cfg.pool = { ...cfg.pool, subscriptions: [{ provider: route.provider, credential: route.provider }], target_share: { [route.provider]: 1 } }
-    writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: [
-      { provider: route.provider, model: route.model, quality: { general: 0.9 }, quota_cost: 0.5 },
-    ] }))
+    cfg.pool = { ...cfg.pool, subscriptions: seats.map(({ provider }) => ({ provider, credential: provider })),
+      target_share: Object.fromEntries(seats.map(({ provider }) => [provider, 1 / seats.length])) }
+    writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: seats.map(seat => ({
+      ...seat, quality: { general: seat.provider === 'anthropic' ? 1 : 0.9 }, quota_cost: 0.5,
+    })) }))
   }
   writeFileSync(join(vars, 'routes.json'), JSON.stringify(cfg))
   // An empty PATH: no codex, no claude, no opencode, no hermes.
@@ -81,15 +100,155 @@ async function boot({ route, env, pool = false }) {
   for (let i = 0; i < 100; i++) {
     try { await fetch(`http://127.0.0.1:${port}/api/stats`); break } catch { await sleep(100) }
   }
-  const ask = (extra = {}) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+  const ask = (extra = {}, session = `s-${Math.random()}`) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
     method: 'POST',
-    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-routewise-session': `s-${Math.random()}` },
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-routewise-session': session },
     body: JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'Say hi' }], ...extra }),
   })
   const stop = () => { child.kill(); rmSync(dir, { recursive: true, force: true }) }
   const activity = async () => (await fetch(`http://127.0.0.1:${port}/api/activity`)).json()
-  return { ask, stop, env: full, activity }
+  return { ask, stop, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8') }
 }
+
+test('worker-only seat refuses client capabilities before execution, even for SSE', async () => {
+  const rw = await boot({ route: { provider: 'anthropic', model: 'claude-test' }, worker: true })
+  try {
+    const name = 'mcp__client__marker'
+    const tools = [{ type: 'function', function: { name, parameters: { type: 'object' } } }]
+    for (const request of [
+      { tools, tool_choice: { type: 'function', function: { name } } },
+      { stream: true, messages: [{ role: 'user', content: 'Read /Users/example/private-marker' }] },
+      { tools, tool_choice: 'required' },
+      { tools, tool_choice: 'auto' },
+      { tools, tool_choice: 'none' },
+      { messages: [{ role: 'tool', tool_call_id: 'only', content: 'already read' }] },
+      { tool_choice: 'required' },
+      { tools, tool_choice: { type: 'function', function: { name: 'missing' } } },
+    ]) {
+      const res = await rw.ask(request)
+      const text = await res.text()
+      assert.equal(res.status, 400, text)
+      assert.match(JSON.parse(text).error.message, /client tool/i)
+      assert.doesNotMatch(text, /private-marker|mcp__client__marker/)
+      assert.equal(rw.workerRuns(), '')
+    }
+    assert.equal((await rw.activity()).events.filter(e => e.kind === 'inference').length, 0)
+    const control = await rw.ask()
+    assert.equal((await control.json()).choices[0].message.content, 'vm-report')
+    assert.equal(rw.workerRuns(), 'run\n')
+  } finally { rw.stop() }
+})
+
+for (const pool of [false, true]) {
+  test(`client-only tool reads a read-only marker once despite prior VM affinity (pool=${pool})`, async () => {
+    const mock = await startMock()
+    const rw = await boot({
+      pool, worker: true, route: { provider: 'openai-codex', model: 'gpt-test' },
+      env: { ROUTEWISE_OPENAI_API_KEY: 'test-client-key', ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${mock.port}/v1` },
+    })
+    try {
+      const marker = join(rw.env.HOME, 'client-marker')
+      writeFileSync(marker, 'client-ok', { mode: 0o444 })
+      assert.equal(statSync(marker).mode & 0o222, 0)
+      const session = 'same-text'
+      const messages = [{ role: 'user', content: 'Read the marker' }]
+      const control = await rw.ask({ messages }, session)
+      assert.equal((await control.json()).choices[0].message.content, 'vm-report')
+      assert.equal(rw.workerRuns(), 'run\n')
+      const name = 'mcp__client__marker'
+      const tools = [{ type: 'function', function: { name, parameters: { type: 'object' } } }]
+      const tool_choice = { type: 'function', function: { name } }
+      const missing = await rw.ask({ messages, tool_choice, stream: true }, session)
+      assert.equal(missing.status, 400)
+      assert.match((await missing.json()).error.message, /client tool/i)
+      assert.equal(mock.seen.length, 0)
+      const res = await rw.ask({ messages, tools, tool_choice }, session)
+      assert.equal(res.status, 200, await res.clone().text())
+      const answer = (await res.json()).choices[0]
+      assert.equal(answer.finish_reason, 'tool_calls')
+      assert.equal(answer.message.tool_calls.length, 1)
+      const [call] = answer.message.tool_calls
+      assert.equal(call.function.name, name)
+      const client = { [name]: () => readFileSync(marker, 'utf8') }
+      const content = client[call.function.name]()
+      assert.equal(content, 'client-ok')
+      messages.push(answer.message, { role: 'tool', tool_call_id: call.id, content })
+      const final = await rw.ask({ messages }, session)
+      assert.equal((await final.json()).choices[0].finish_reason, 'stop')
+      const requests = mock.seen.filter(r => r.body?.model === 'gpt-test')
+      assert.equal(requests.length, 2)
+      assert.deepEqual(requests[0].body.tool_choice, tool_choice)
+      assert.equal(requests[1].body.messages.at(-1).content, 'client-ok')
+      assert.equal(rw.workerRuns(), 'run\n', 'no worker run beyond the control')
+    } finally { rw.stop(); mock.server.close() }
+  })
+}
+
+test('tool-free Codex streams only a fixed status before a single final answer', { timeout: 15000 }, async (t) => {
+  const bin = mkdtempSync(join(tmpdir(), 'rw-codex-'))
+  t.after(() => rmSync(bin, { recursive: true, force: true }))
+  const release = join(bin, 'release')
+  writeFileSync(join(bin, 'codex'), `#!${process.execPath}
+    if (process.argv[2] === 'login') { console.log('Logged in'); process.exit(0) }
+    const send = event => console.log(JSON.stringify(event))
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method } = JSON.parse(line)
+      if (!id) return
+      const results = {
+        'account/read': { account: { type: 'chatgpt' } },
+        'thread/start': { thread: { id: 'thread' }, model: 'gpt-test' },
+        'turn/start': { turn: { id: 'turn' } },
+      }
+      send({ id, result: results[method] || {} })
+      if (method !== 'turn/start') return
+      const note = { type: 'agentMessage', phase: 'commentary', text: 'PRIVATE-NOTE' }
+      send({ method: 'turn/started', params: { turn: { id: 'turn' } } })
+      send({ method: 'item/reasoning/textDelta', params: { delta: 'PRIVATE-THOUGHT' } })
+      send({ method: 'item/agentMessage/delta', params: { delta: 'PRIVATE-DRAFT' } })
+      send({ method: 'item/completed', params: { item: note } })
+      // Never finish until the client has actually received progress.
+      const timer = setInterval(() => {
+        if (!require('node:fs').existsSync(process.env.RELEASE)) return
+        clearInterval(timer)
+        const answer = { type: 'agentMessage', phase: 'final_answer', text: 'FINAL-OK' }
+        send({ method: 'item/completed', params: { item: answer } })
+        send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed', items: [note, answer] } } })
+      }, 20)
+      setTimeout(() => process.exit(1), 6000).unref()
+    })
+  `, { mode: 0o700 })
+  const rw = await boot({ route: { provider: 'openai-codex', model: 'gpt-test' }, env: { PATH: bin, RELEASE: release } })
+  t.after(rw.stop)
+  const res = await rw.ask({ stream: true })
+  assert.equal(res.status, 200)
+  const visible = []
+  for await (const line of createInterface({ input: Readable.fromWeb(res.body) })) {
+    assert.doesNotMatch(line, /PRIVATE-/)
+    if (!line.startsWith('data: ')) continue
+    if (line === 'data: [DONE]') { visible.push('done'); continue }
+    const chunk = JSON.parse(line.slice(6))
+    assert.ok(chunk.choices, 'stream failed before the fake worker was released')
+    const { delta, finish_reason } = chunk.choices[0]
+    assert.equal(delta.tool_calls, undefined)
+    if (delta.reasoning_content) {
+      assert.deepEqual(delta, { reasoning_content: 'Codex · working\n' })
+      visible.push('working')
+      writeFileSync(release, '', { flag: 'wx' })
+    }
+    if (delta.content) visible.push(delta.content)
+    if (finish_reason) visible.push(finish_reason)
+  }
+  assert.deepEqual(visible, ['working', 'FINAL-OK', 'stop', 'done'])
+  const vars = rw.env.ROUTEWISE_VAR_DIR
+  const journals = readdirSync(vars).filter(name => name.startsWith('live_v2.'))
+  assert.equal(journals.length, 1)
+  const journal = readFileSync(join(vars, journals[0]), 'utf8')
+  assert.doesNotMatch(journal, /PRIVATE-|FINAL-OK/)
+  const events = journal.trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(events.map(e => [e.source, e.kind, e.detail]), [
+    ['codex', 'turn_start', {}], ['codex', 'done', {}],
+  ])
+})
 
 test('Codex seat is served by an OpenAI API key when no codex CLI exists', async () => {
   const mock = await startMock()

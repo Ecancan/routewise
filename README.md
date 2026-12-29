@@ -251,7 +251,9 @@ Enable the worker in `var/routes.json`:
 }
 ```
 
-- Coding and agentic tasks of medium difficulty or harder go to Claude; everything else stays on Codex / Go / OpenRouter.
+- Coding and agentic tasks of medium difficulty or harder can go to Claude when the turn can run entirely on the worker host.
+- Client functions are not VM permissions. Requests advertising actions (even with `tool_choice: "auto"`), explicit tool choices including `none`, and client tool continuations stay on transports that return tool calls to the client. The `skill` / `skill_view` document bridge is the exception for automatic skill lookup. `pool_with_tools` does not override this boundary. For VM-only work, omit client actions.
+- A missing required function or a worker-only configuration with no client route returns HTTP 400 before worker execution, including for streaming requests. Literal `/Users/` and `/Volumes/` paths and `mcp__…` names in the latest user message are conservative hints, not filesystem probes. To require a specific tool, send its definition and a named `tool_choice`; the router cannot infer every local reference or verify the client's filesystem permissions.
 - Full access (`"permission_mode": "bypassPermissions"`, empty tool lists) lets Claude do anything the service user can — only use it on a dedicated VM and never give that user passwordless `sudo` unless you accept that.
 - For streaming clients Routewise sends a heartbeat every 15 s while Claude works, so agents do not drop the connection.
 
@@ -396,6 +398,8 @@ sudo journalctl -u routewise -n 30 --no-pager | grep -E 'route=|failed'
 sqlite3 ~/.config/routewise/routewise-usage.sqlite3 \
   "select provider, model, status, route, model_reason from events where kind='inference' order by id desc limit 5"
 ```
+
+For Claude Code and Codex, count `kind='inference'` rows for a `turn_id`, including errors. Each row `id` represents one attempt; replaying a shared Claude job does not add another. `input_tokens` is fresh input, `cache_read_tokens` and `cache_write_tokens` are separate, and `output_tokens` is generated output. `prompt_tokens` already includes cache usage. Use `total_tokens` for the provider total, never add cache counts to it. Codex can report a total without a cache-write count. Missing measurements and incomplete aggregate counters are `null`, not zero. Older rows retain their original input semantics; no historical cache split is inferred.
 
 | Subscription | Prompt that reaches it | Expect in the ledger |
 |---|---|---|

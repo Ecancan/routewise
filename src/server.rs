@@ -508,6 +508,7 @@ pub async fn serve(app: Arc<App>) -> std::io::Result<()> {
     let port = app.port;
     let router = axum::Router::new().fallback(handle).with_state(app);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    tokio::spawn(crate::storage::monitor());
     info!("routewise.proxy", "listening on 127.0.0.1:{}", port);
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async {

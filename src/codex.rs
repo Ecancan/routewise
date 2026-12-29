@@ -144,11 +144,11 @@ impl Server {
     }
 
     /// Run the turn until it completes or the model calls a dynamic tool.
-    fn wait_turn(&mut self, sid: &str) -> Result<TurnResult, Failure> {
+    fn wait_turn(&mut self, sid: &str, turn_id: &str) -> Result<TurnResult, Failure> {
         let mut out = TurnResult {
             completed: None,
             tool_calls: Vec::new(),
-            agent_text: String::new(),
+            answer: Answer::default(),
         };
         let start = Instant::now();
         let drain = 0.5;
@@ -186,7 +186,7 @@ impl Server {
                         elapsed,
                         events,
                         last_method,
-                        util::char_len(&out.agent_text),
+                        util::char_len(&out.answer.text),
                         self.diagnostics()
                     );
                     warn!(LOG, "codex wait_turn timeout: {}", detail);
@@ -197,11 +197,6 @@ impl Server {
                 }
             };
             events += 1;
-            let ev_method = recv
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            live_events::codex(sid, ev_method, recv.get("params").cloned().unwrap_or_else(|| json!({})));
             let method = recv
                 .get("method")
                 .and_then(Value::as_str)
@@ -220,22 +215,17 @@ impl Server {
             };
             match method.as_str() {
                 "thread/tokenUsage/updated" => {
-                    self.usage = params
-                        .pointer("/tokenUsage/last")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                }
-                "item/completed" => {
-                    let item = util::get(&params, "item");
-                    if util::get_str(item, "type") == Some("agentMessage") {
-                        if let Some(text) = item
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .filter(|t| !t.is_empty())
-                        {
-                            out.agent_text = text.to_string();
-                        }
+                    if params["turnId"].as_str().is_some_and(|id| id != turn_id) {
+                        continue;
                     }
+                    if let Some(usage) = params.get("tokenUsage").filter(|v| has_counts(v) || has_counts(&v["total"]) || has_counts(&v["last"])) {
+                        self.usage = usage.clone();
+                    }
+                }
+                "item/started" => live_events::codex(sid, &method, params),
+                "item/completed" => {
+                    out.answer.consider(&params["item"]);
+                    live_events::codex(sid, &method, params);
                 }
                 "item/tool/call" if recv.get("id").is_some() => out.tool_calls.push(params),
                 "turn/completed" => {
@@ -285,7 +275,66 @@ impl Drop for Server {
 struct TurnResult {
     completed: Option<Value>,
     tool_calls: Vec<Value>,
-    agent_text: String,
+    answer: Answer,
+}
+
+/// The same answer can arrive in item/completed and again in turn/completed.
+/// Older servers omit phase; never let those messages override an explicit final.
+#[derive(Default)]
+struct Answer {
+    text: String,
+    explicit: bool,
+}
+
+impl Answer {
+    fn consider(&mut self, item: &Value) {
+        if item["type"] != "agentMessage" {
+            return;
+        }
+        let explicit = item["phase"] == "final_answer";
+        if !explicit && (self.explicit || !item["phase"].is_null()) {
+            return;
+        }
+        if let Some(text) = item["text"].as_str().filter(|s| !s.is_empty()) {
+            self.text = text.to_owned();
+            self.explicit = explicit;
+        }
+    }
+}
+
+fn has_counts(u: &Value) -> bool {
+    ["inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteInputTokens", "totalTokens"]
+        .iter().any(|k| u[*k].as_i64().is_some_and(|n| n >= 0))
+}
+
+/// A fresh ephemeral thread per attempt: total covers all its model calls.
+/// Never add repeated snapshots or fill a cumulative count from a single call.
+fn turn_usage(update: &Value, completed: &Value) -> Value {
+    let mut usage = normalize(&[completed, &completed["total"], update, &update["total"]]);
+    if let Some(last) = [&completed["last"], &update["last"]].into_iter().find(|v| has_counts(v)) {
+        let step = normalize(&[last]);
+        if !usage.as_object().unwrap().values().any(Value::is_number) {
+            usage = step.clone();
+            usage["_last_only"] = json!(true);
+        }
+        usage["_last_step"] = step;
+    }
+    usage
+}
+
+fn normalize(sources: &[&Value]) -> Value {
+    let n = |key: &str| sources.iter().find_map(|u| u[key].as_i64().filter(|n| *n >= 0));
+    let prompt = n("inputTokens");
+    let read = n("cachedInputTokens");
+    let output = n("outputTokens");
+    // Reads are part of inputTokens, reasoning is part of outputTokens.
+    let input = prompt.and_then(|p| p.checked_sub(read?)).filter(|n| *n >= 0);
+    json!({
+        "input_tokens": input, "cache_read_tokens": read, "cache_write_tokens": n("cacheWriteInputTokens"),
+        "prompt_tokens": prompt, "completion_tokens": output,
+        "raw_total_tokens": n("totalTokens"),
+        "total_tokens": n("totalTokens").or_else(|| prompt?.checked_add(output?)),
+    })
 }
 
 /// Return an OpenAI ChatCompletion dict for the request (buffered, never streamed).
@@ -345,57 +394,56 @@ pub fn complete(body: &Value, model: &str, sid: &str) -> Result<Value, Failure> 
     let turn_id = turn
         .pointer("/turn/id")
         .and_then(Value::as_str)
-        .ok_or_else(|| Failure::new("KeyError", Kind::Other, "'turn'"))?
-        .to_string();
-    let result = server.wait_turn(sid)?;
-    let (agent, tool_calls) = match &result.completed {
-        None => {
-            let agent = (!result.agent_text.is_empty())
-                .then(|| json!({"type": "agentMessage", "text": result.agent_text}));
-            let calls: Vec<Value> = result
-                .tool_calls
-                .iter()
-                .map(tool_call_from_request)
-                .collect();
-            (agent, calls)
-        }
+        .ok_or_else(|| Failure::new("KeyError", Kind::Other, "'turn'"))?;
+    // Use the acknowledged start: turn/started can arrive before the RPC response.
+    live_events::codex(sid, "turn_start", json!({}));
+    let reply = finish_turn(&mut server, sid, turn_id, selected_model);
+    live_events::codex(sid, if reply.is_ok() { "done" } else { "error" }, json!({}));
+    reply
+}
+
+fn finish_turn(
+    server: &mut Server,
+    sid: &str,
+    turn_id: &str,
+    selected_model: Value,
+) -> Result<Value, Failure> {
+    let mut result = server.wait_turn(sid, turn_id)
+        .map_err(|e| e.with_usage(turn_usage(&server.usage, &Value::Null)))?;
+    let completed = result.completed.as_ref().unwrap_or(&Value::Null);
+    if result.completed.is_some() && completed["turn"]["id"] != turn_id {
+        return Err(Failure::runtime("Turn ID mismatch")
+            .with_usage(turn_usage(&server.usage, &Value::Null)));
+    }
+    let usage = turn_usage(&server.usage, &completed["turn"]["tokenUsage"]);
+    let tool_calls: Vec<Value> = match &result.completed {
+        None => result.tool_calls.iter().map(tool_call_from_request).collect(),
         Some(completed) => {
             let t = util::get(completed, "turn");
-            if util::get_str(t, "id") != Some(turn_id.as_str()) {
-                return Err(Failure::runtime("Turn ID mismatch"));
-            }
             if util::str_or(t, "status", "completed") != "completed" {
                 let err = util::str_or(util::get(t, "error"), "message", "");
                 return Err(Failure::runtime(format!(
                     "Codex turn failed: {}",
                     util::take_chars(err, 200)
-                )));
+                )).with_usage(usage));
             }
-            let items: Vec<Value> = util::get(t, "items")
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            let agent = items
-                .iter()
-                .find(|i| util::get_str(i, "type") == Some("agentMessage"))
-                .cloned();
-            let calls = items
-                .into_iter()
-                .filter(|i| {
-                    util::get_str(i, "type") == Some("toolCall")
-                        && util::get_str(i, "toolCallType") == Some("function")
-                })
-                .collect();
-            (agent, calls)
+            let mut calls = Vec::new();
+            for item in t["items"].as_array().into_iter().flatten() {
+                result.answer.consider(item);
+                if item["type"] == "toolCall" && item["toolCallType"] == "function" {
+                    calls.push(item.clone());
+                }
+            }
+            calls
         }
     };
-    if agent.is_none() && tool_calls.is_empty() {
-        return Err(Failure::runtime("Codex turn produced no assistant output"));
+    if result.answer.text.is_empty() && tool_calls.is_empty() {
+        return Err(Failure::runtime("Codex turn produced no assistant output").with_usage(usage));
     }
     let mut message = Map::new();
     message.insert("role".into(), json!("assistant"));
-    if let Some(agent) = &agent {
-        message.insert("content".into(), json!(util::str_or(agent, "text", "")));
+    if !result.answer.text.is_empty() {
+        message.insert("content".into(), Value::String(result.answer.text));
     }
     if !tool_calls.is_empty() {
         let calls: Vec<Value> = tool_calls
@@ -415,19 +463,9 @@ pub fn complete(body: &Value, model: &str, sid: &str) -> Result<Value, Failure> 
             .collect();
         message.insert("tool_calls".into(), Value::Array(calls));
     }
-    let usage = if util::truthy(&server.usage) {
-        server.usage.clone()
-    } else {
-        result
-            .completed
-            .as_ref()
-            .and_then(|c| c.pointer("/turn/tokenUsage").cloned())
-            .unwrap_or_else(|| json!({}))
-    };
-    let inp = util::num(util::get(&usage, "inputTokens")).unwrap_or(0.0) as i64;
-    let outp = util::num(util::get(&usage, "outputTokens")).unwrap_or(0.0) as i64;
+
     Ok(json!({
-        "id": format!("chatcmpl-{}", util::take_chars(&turn_id, 28)),
+        "id": format!("chatcmpl-{}", util::take_chars(turn_id, 28)),
         "object": "chat.completion",
         "created": util::now_i(),
         "model": selected_model,
@@ -436,7 +474,7 @@ pub fn complete(body: &Value, model: &str, sid: &str) -> Result<Value, Failure> 
             "message": Value::Object(message),
             "finish_reason": if tool_calls.is_empty() { "stop" } else { "tool_calls" },
         }],
-        "usage": {"prompt_tokens": inp, "completion_tokens": outp, "total_tokens": inp + outp},
+        "usage": usage,
     }))
 }
 
@@ -724,6 +762,22 @@ pub fn fetch_rate_limits() -> Option<Value> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn only_final_or_legacy_agent_messages_can_supply_the_answer() {
+        let mut answer = Answer::default();
+        for phase in ["commentary", "unknown"] {
+            answer.consider(&json!({"type":"agentMessage", "phase":phase, "text":"private"}));
+        }
+        answer.consider(&json!({"type":"reasoning", "text":"private"}));
+        assert!(answer.text.is_empty());
+        let legacy = json!({"type":"agentMessage", "text":"legacy"});
+        answer.consider(&legacy);
+        assert_eq!(answer.text, "legacy");
+        answer.consider(&json!({"type":"agentMessage", "phase":"final_answer", "text":"final"}));
+        answer.consider(&legacy);
+        assert_eq!(answer.text, "final");
+    }
+
+    #[test]
     fn ordered_user_images() {
         let input = json!([{"type":"text","text":"a"}, {"type":"image_url","image_url":{"url":"u"}},
                            {"type":"text","text":"b"}]);
@@ -745,6 +799,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn usage_preserves_zero_and_unknown_without_mixing_scopes() {
+        let partial = turn_usage(&json!({"last":{"inputTokens":7,"outputTokens":0}}), &Value::Null);
+        assert_eq!(partial["prompt_tokens"], 7);
+        assert_eq!(partial["completion_tokens"], 0);
+        assert_eq!(partial["total_tokens"], 7);
+        assert!(partial["input_tokens"].is_null() && partial["cache_read_tokens"].is_null());
+        let usage = turn_usage(&json!({"last":{"outputTokens":8},"total":{"inputTokens":5}}),
+            &json!({"cachedInputTokens":0}));
+        assert_eq!(usage["input_tokens"], 5);
+        assert_eq!(usage["cache_read_tokens"], 0);
+        assert!(usage["completion_tokens"].is_null() && usage["total_tokens"].is_null());
+        let empty = turn_usage(&Value::Null, &Value::Null);
+        assert!(empty.as_object().unwrap().values().all(Value::is_null));
+    }
 
     #[test]
     fn history_patches_orphans() {

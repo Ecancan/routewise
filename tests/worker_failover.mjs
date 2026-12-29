@@ -1,0 +1,144 @@
+// cargo build --locked && node --test tests/worker_failover.mjs
+// No client tools: the worker can mutate state even if no tool menu was sent.
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../', import.meta.url))
+const bin = process.env.ROUTEWISE_BIN || join(root, 'target/debug/routewise')
+const worker = `#!/bin/sh
+case "$1" in
+  --help) echo '  auth status'; exit 0 ;;
+  auth) echo '{"loggedIn":true}'; exit 0 ;;
+  -p) ;;
+  *) exit 1 ;;
+esac
+/bin/cat >/dev/null
+echo start >> "$HOME/starts"
+[ "$CUT" = silent ] || echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Write","input":{}}]}}'
+echo worker >> "$HOME/effects"
+[ "$CUT" = silent ] && exit 42
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]}}'
+case "$CUT" in
+  success) echo '{"type":"result","result":"done","is_error":false}'; exit 0 ;;
+  # Exercise RunError::Timeout after EOF; open pipes can block run_live's reader joins.
+  timeout) exec /bin/sleep 60 >/dev/null 2>&1 ;;
+  quota) echo '{"type":"result","result":"usage limit","is_error":true}' ;;
+esac
+exit 42
+`
+
+async function listen(server) {
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  return server.address().port
+}
+
+async function exercise(t, mode, stream, cut) {
+  const home = mkdtempSync(join(tmpdir(), 'rw-worker-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const file = name => join(home, name)
+  for (const name of ['bin', 'var', 'xdg']) mkdirSync(file(name))
+  for (const name of ['effects', 'starts']) writeFileSync(file(name), '')
+  const cli = file('bin/claude')
+  writeFileSync(cli, cut === 'spawn' ? '#!/nonexistent/rw-interpreter\n' : worker, { mode: 0o700 })
+  const calls = []
+  const mock = http.createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    calls.push(JSON.parse(raw).model)
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ id: 'mock', model: 'gpt-test', created: 1, object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'alternate' }, finish_reason: 'stop' }] }))
+  })
+  const upstream = await listen(mock)
+  t.after(() => mock.close())
+  const cfg = JSON.parse(readFileSync(join(root, 'data/routes.example.json')))
+  cfg.routing_mode = mode
+  cfg.decision_backends = [{ provider: 'openrouter', model: 'unused' }]
+  cfg.matrix_refresh = { max_age_seconds: 0 }
+  cfg.anthropic_direct = false
+  cfg.fallback_free_only = cut === 'free'
+  Object.assign(cfg.claude_worker, { enabled: true, binary: cli, timeout_seconds: 30 })
+  const routes = [{ provider: 'anthropic', model: 'claude-test' }]
+  if (!['free', 'budget'].includes(cut)) routes.push({ provider: 'openai-codex', model: 'gpt-test' })
+  cfg.routes.subscription = routes
+  cfg.pool.subscriptions = routes.map(({ provider }) => ({ provider, credential: provider }))
+  cfg.pool.target_share = Object.fromEntries(routes.map(r => [r.provider, 1 / routes.length]))
+  cfg.pool.shortlist_size = 1
+  writeFileSync(file('var/routes.json'), JSON.stringify(cfg))
+  writeFileSync(file('var/capability_matrix.json'), JSON.stringify({ models:
+    routes.map((r, i) => ({ ...r, quality: { general: i ? 0.1 : 1 } })) }))
+  const env = { PATH: file('bin'), HOME: home, XDG_CONFIG_HOME: file('xdg'), TMPDIR: home,
+    CUT: cut, ROUTEWISE_ROOT: root, ROUTEWISE_VAR_DIR: file('var'), ROUTEWISE_OPENAI_API_KEY: 'fixture-only',
+    ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${upstream}/v1` }
+  assert.equal(spawnSync(bin, ['setup-token'], { env }).status, 0)
+  const token = readFileSync(file('xdg/routewise/routewise-token'), 'utf8').trim()
+  const probe = http.createServer()
+  const port = await listen(probe)
+  await new Promise(resolve => probe.close(resolve))
+  const url = `http://127.0.0.1:${port}`
+  const child = spawn(bin, ['serve', '--port', String(port)], { env, stdio: 'ignore' })
+  try {
+    for (let i = 0; i < 100; i++) {
+      assert.equal(child.exitCode, null)
+      try { await (await fetch(url + '/health')).text(); break } catch { await sleep(30) }
+    }
+    const response = await fetch(url + '/v1/chat/completions', {
+      method: 'POST', signal: AbortSignal.timeout(45000),
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'auto', stream, messages: [{ role: 'user', content: 'Increment once' }] }),
+    })
+    const raw = await response.text()
+    const { events } = await (await fetch(url + '/api/activity')).json()
+    const attempts = events.filter(e => e.kind === 'inference')
+    assert.equal(readFileSync(file('starts'), 'utf8'), cut === 'spawn' ? '' : 'start\n')
+    assert.equal(readFileSync(file('effects'), 'utf8'), cut === 'spawn' ? '' : 'worker\n')
+    assert.deepEqual(calls, cut === 'spawn' ? ['gpt-test'] : [])
+    assert.equal(response.headers.get('content-type').includes('text/event-stream'), stream)
+    const data = stream ? raw.split('\n').filter(s => s.startsWith('data:')).map(s => s.slice(5).trim()) : [raw]
+    if (stream) assert.equal(data.pop(), '[DONE]')
+    const frames = data.map(s => JSON.parse(s))
+    assert.doesNotMatch(raw, /tool_calls/)
+    if (cut === 'spawn' || cut === 'success') {
+      assert.equal(response.status, 200)
+      assert.equal(attempts.length, cut === 'spawn' ? 2 : 1)
+      assert.equal(attempts.find(e => e.status === 'complete').provider, cut === 'spawn' ? 'openai-api' : 'claude-code')
+      assert.equal(frames.map(f => (f.choices[0].message ?? f.choices[0].delta).content).join(''),
+        cut === 'spawn' ? 'alternate' : 'done')
+    } else {
+      assert.equal(attempts.length, 1)
+      assert.equal(attempts[0].provider, 'claude-code')
+      assert.equal(attempts[0].error_class, 'worker_outcome_unknown')
+      assert.equal(response.status, stream ? 200 : 422)
+      assert.equal(frames.filter(f => f.error).length, 1)
+      const { error } = frames.at(-1)
+      assert.equal(error.code, 'worker_outcome_unknown')
+      assert.equal(error.retryable, false)
+      assert.match(error.message, /may have.*check.*before retrying/i)
+      if (stream && cut === 'after') assert.match(raw, /finished/)
+      if (cut === 'timeout') assert.ok(frames.some(f => f.choices?.[0].delta.content === ''))
+    }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL')
+      await once(child, 'exit')
+    }
+  }
+}
+
+for (const mode of ['legacy', 'subscription_pool']) {
+  for (const stream of [false, true]) {
+    for (const cut of ['spawn', 'silent', 'after', 'budget', 'free', 'quota', 'success']) {
+      test(`${mode} ${stream ? 'SSE' : 'JSON'} worker ${cut}`, t => exercise(t, mode, stream, cut))
+    }
+  }
+}
+test('worker timeout after SSE heartbeat', t => exercise(t, 'subscription_pool', true, 'timeout'))

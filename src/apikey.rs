@@ -288,6 +288,7 @@ pub fn to_anthropic_request(body: &Value, model: &str) -> Value {
 pub fn from_anthropic_response(resp: &Value, model: &str) -> Result<Value, Failure> {
     let blocks = resp.get("content").and_then(Value::as_array).ok_or_else(|| {
         Failure::new("AnthropicApiError", Kind::Other, "Invalid Anthropic response")
+            .with_usage(crate::claude_worker::worker_usage(&resp["usage"]))
     })?;
     let text = blocks
         .iter()
@@ -333,6 +334,7 @@ pub fn from_anthropic_response(resp: &Value, model: &str) -> Result<Value, Failu
         "created": util::now_i(),
         "model": model,
         "choices": [{"index": 0, "message": Value::Object(message), "finish_reason": finish}],
+        "_provider_usage": crate::claude_worker::worker_usage(usage),
         "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
                   "total_tokens": prompt + completion},
     }))
@@ -460,6 +462,14 @@ mod tests {
         );
         assert_eq!(r["messages"][0]["role"], "user");
         assert_eq!(r["messages"][1]["role"], "assistant");
+    }
+
+    #[test]
+    fn translated_wire_zero_is_not_provider_usage() {
+        let out = from_anthropic_response(&json!({"content":[]}), "fixture").unwrap();
+        assert_eq!(out["usage"]["prompt_tokens"], 0);
+        assert!(out["_provider_usage"]["input_tokens"].is_null());
+        assert!(out["_provider_usage"]["completion_tokens"].is_null());
     }
 
     #[test]

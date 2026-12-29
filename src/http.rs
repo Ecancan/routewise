@@ -18,6 +18,10 @@ pub enum Kind {
     Connection,
     /// Python `ValueError`: bad input or an invalid upstream payload.
     Value,
+    /// Positive proof that the tool-capable worker never started this job.
+    WorkerNotStarted,
+    /// Execution cannot be ruled out. Never replay based on the HTTP status.
+    WorkerOutcomeUnknown,
     Other,
 }
 
@@ -30,6 +34,8 @@ pub struct Failure {
     pub detail: Option<String>,
     pub upstream_message: Option<String>,
     pub retry_after: Option<String>,
+    /// Normalized counters already reported before a worker failed.
+    pub usage: Option<Box<Value>>,
 }
 
 impl Failure {
@@ -42,6 +48,7 @@ impl Failure {
             detail: None,
             upstream_message: None,
             retry_after: None,
+            usage: None,
         }
     }
 
@@ -55,6 +62,11 @@ impl Failure {
 
     pub fn timeout(message: impl Into<String>) -> Self {
         Self::new("TimeoutError", Kind::Timeout, message)
+    }
+
+    pub fn with_usage(mut self, usage: Value) -> Self {
+        self.usage = Some(Box::new(usage));
+        self
     }
 
     pub fn with_status(mut self, status: Option<u16>) -> Self {
@@ -141,6 +153,7 @@ fn status_failure(code: u16, resp: ureq::Response) -> Failure {
         detail: None,
         upstream_message: upstream.filter(|s| !s.is_empty()),
         retry_after,
+        usage: None,
     }
 }
 

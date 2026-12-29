@@ -2,15 +2,16 @@
 //!
 //! Only allowlisted lifecycle metadata is persisted and relayed.
 
-use crate::paths;
+use crate::{paths, storage};
 use crate::util;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io;
 use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::time::Duration;
 
@@ -18,8 +19,16 @@ use std::time::Duration;
 /// stream readers use it as their cursor, so trimming old lines never shifts what is "new".
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// One shared counter per active stream, including its worker's reader thread.
+/// Neither the counter nor the SID is serialized into the journal.
+pub struct StreamTurn {
+    tag: String,
+    sid: String,
+    pending: Mutex<usize>,
+}
+
 thread_local! {
-    static TURN: RefCell<Option<String>> = const { RefCell::new(None) };
+    static TURN: RefCell<Option<Arc<StreamTurn>>> = const { RefCell::new(None) };
 }
 
 fn next_seq() -> u64 {
@@ -35,12 +44,22 @@ fn next_seq() -> u64 {
 }
 
 /// Turn tag of events emitted from this thread (set by the streaming relay around a worker call).
+#[cfg(test)]
 pub fn current_turn() -> Option<String> {
+    current_context().map(|turn| turn.tag.clone())
+}
+
+pub fn current_context() -> Option<Arc<StreamTurn>> {
     TURN.with(|t| t.borrow().clone())
 }
 
 /// Run `f` with every event emitted on this thread tagged as belonging to `turn`.
+#[cfg(test)]
 pub fn with_turn<T>(turn: Option<String>, f: impl FnOnce() -> T) -> T {
+    with_context(turn.map(|tag| StreamTurn::new("", tag)), f)
+}
+
+pub fn with_context<T>(turn: Option<Arc<StreamTurn>>, f: impl FnOnce() -> T) -> T {
     let prev = TURN.with(|t| t.replace(turn));
     let out = f();
     TURN.with(|t| *t.borrow_mut() = prev);
@@ -54,7 +73,7 @@ pub fn file_for(sid: &str) -> PathBuf {
     paths::var_dir().join(format!("live_v2.{}.jsonl", util::sha256_hex(sid.as_bytes())))
 }
 
-fn tool_name(name: &str) -> &str {
+pub(crate) fn tool_name(name: &str) -> &str {
     match name {
         "Bash" | "Read" | "Write" | "Edit" | "Glob" | "Grep" | "Agent" | "WebFetch"
         | "WebSearch" | "terminal" | "read_file" | "write_file" | "patch" | "command"
@@ -104,27 +123,61 @@ fn metadata(source: &str, kind: &str, detail: &Value) -> Option<Value> {
 
 /// Append one event. Best-effort: failures never break the worker run.
 pub fn emit(sid: &str, source: &str, kind: &str, detail: Value) {
+    emit_until(sid, source, kind, detail, None);
+}
+
+pub fn emit_until(sid: &str, source: &str, kind: &str, detail: Value, deadline: Option<std::time::Instant>) {
     let Some(detail) = metadata(source, kind, &detail) else { return; };
-    let path = file_for(sid);
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
+    if let Err(e) = commit(sid, file_for(sid), source, kind, detail, deadline) {
+        storage::JOURNAL_WRITE.record(e);
     }
+}
+
+#[test]
+fn contended_journal_obeys_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = std::fs::File::create(dir.path().join(".live.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        drop(lock);
+    });
+    let start = std::time::Instant::now();
+    let result = commit("sid", dir.path().join("log"), "claude-code", "stream", json!({}), Some(start + std::time::Duration::from_millis(50)));
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    release.join().unwrap();
+}
+
+fn commit(sid: &str, path: PathBuf, source: &str, kind: &str, detail: Value, deadline: Option<std::time::Instant>) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    fs::create_dir_all(dir)?;
     // A stable sibling lock survives atomic journal replacement. Serialize the
     // directory sweep with appends as it can remove a different session's file.
-    let Ok(lock) = OpenOptions::new().create(true).append(true).mode(0o600)
-        .open(path.with_file_name(".live.lock")) else { return; };
-    // SAFETY: lock owns this descriptor until the end of emit; close releases it.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 { return; }
+    let lock = OpenOptions::new().create(true).append(true).mode(0o600)
+        .open(path.with_file_name(".live.lock"))?;
+    // SAFETY: lock owns this descriptor until the end of commit; close releases it.
+    let flags = if deadline.is_some() { libc::LOCK_EX | libc::LOCK_NB } else { libc::LOCK_EX };
+    loop {
+        if unsafe { libc::flock(lock.as_raw_fd(), flags) } == 0 { break; }
+        let err = io::Error::last_os_error();
+        let Some(end) = deadline else { return Err(err) };
+        if err.kind() != io::ErrorKind::WouldBlock { return Err(err); }
+        let remaining = end.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+    }
     // Under the same lock, honor the last committed cursor even across a
     // restart or clock rollback. Ignore a partial trailing record.
-    let previous = match fs::read_to_string(&path) {
-        Ok(text) => text.lines().rev().find_map(|line| {
-            serde_json::from_str::<Value>(line).ok()?["seq"].as_u64()
-        }).unwrap_or(0),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(_) => return,
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
     };
-    let Some(min_seq) = previous.checked_add(1) else { return; };
+    let previous = text.lines().rev().find_map(|line| {
+        serde_json::from_str::<Value>(line).ok()?["seq"].as_u64()
+    }).unwrap_or(0);
+    let min_seq = previous.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
     let mut event = json!({
         "ts": util::now(),
         "seq": next_seq().max(min_seq),
@@ -132,56 +185,44 @@ pub fn emit(sid: &str, source: &str, kind: &str, detail: Value) {
         "kind": kind,
         "detail": detail,
     });
-    if let Some(turn) = current_turn() {
-        event["turn"] = json!(turn);
+    let turn = current_context();
+    if let Some(turn) = &turn {
+        event["turn"] = json!(turn.tag);
     }
-    let line = format!("{}\n", event);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).mode(0o600).open(&path) {
-        let _ = f.write_all(line.as_bytes());
+    // Cap and append as one commit: no torn tail or sweep after a failed write.
+    let mut lines: Vec<_> = text.lines().rev().take(MAX_EVENTS - 1).collect();
+    lines.reverse();
+    let line = event.to_string();
+    lines.push(&line);
+    let mut keep = lines.join("\n");
+    keep.push('\n');
+    {
+        // The progress snapshot takes this same lock. Count only a successfully
+        // committed renderable event for the session that owns this turn.
+        let pending = turn.as_ref()
+            .filter(|t| t.sid == sid && render(&event).is_some())
+            .map(|t| t.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        util::atomic_write_until(&path, keep.as_bytes(), false, deadline)?;
+        if let Some(mut count) = pending { *count += 1; }
     }
-    trim(path);
+    if let Err(e) = prune(dir) {
+        storage::JOURNAL_PRUNE.record(e);
+    }
+    Ok(())
 }
 
-/// Drop old files and cap each journal at MAX_EVENTS lines.
-fn trim(path: PathBuf) {
-    // Cheap age prune of sibling journals, then cap this file.
-    if let Ok(entries) = fs::read_dir(path.parent().unwrap_or_else(|| std::path::Path::new("."))) {
-        let now = util::now();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with("live_") && name.ends_with(".jsonl") {
-                if let Ok(md) = entry.metadata() {
-                    if let Ok(modified) = md.modified() {
-                        if now
-                            - modified
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs_f64())
-                                .unwrap_or(0.0)
-                            > MAX_AGE_SECS
-                        {
-                            let _ = fs::remove_file(&p);
-                        }
-                    }
-                }
-            }
+fn prune(dir: &std::path::Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("live_") && name.ends_with(".jsonl")
+            && entry.metadata()?.modified()?.elapsed().unwrap_or_default().as_secs_f64() > MAX_AGE_SECS
+        {
+            fs::remove_file(p)?;
         }
     }
-    let Ok(text) = fs::read_to_string(&path) else {
-        return;
-    };
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= MAX_EVENTS {
-        return;
-    }
-    let mut keep = lines[lines.len() - MAX_EVENTS..].join("\n");
-    keep.push('\n');
-    let tmp = path.with_extension(format!("{}.tmp", util::uuid_hex()));
-    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
-        else { return; };
-    if file.write_all(keep.as_bytes()).and_then(|_| fs::rename(&tmp, &path)).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
+    Ok(())
 }
 
 /// Keep legacy offsets; new clients echo the microsecond sequence from next_after.
@@ -205,12 +246,38 @@ pub fn read(sid: &str, after: usize) -> Value {
 }
 
 
-/// Events of one streaming turn with `seq` greater than `after_seq`. Filtering by turn keeps
-/// concurrent requests on the same session apart; the seq cursor survives the line-count trim.
-pub fn since(sid: &str, turn: &str, after_seq: u64) -> Vec<Value> {
-    let Ok(text) = fs::read_to_string(file_for(sid)) else {
-        return Vec::new();
-    };
+impl StreamTurn {
+    pub fn new(sid: &str, tag: String) -> Arc<Self> {
+        Arc::new(Self { tag, sid: sid.into(), pending: Mutex::new(0) })
+    }
+
+    /// Compare actual committed progress with the retained suffix, never seq
+    /// distances. Snapshot before releasing the lock; never hold it on Sink I/O.
+    pub fn progress(&self, seen: &mut u64) -> Vec<String> {
+        let (text, expected) = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if *pending == 0 { return Vec::new(); }
+            let text = match fs::read_to_string(file_for(&self.sid)) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(_) => return Vec::new(), // Keep pending progress for retry.
+            };
+            (text, std::mem::take(&mut *pending))
+        };
+        let events = events_since(&text, &self.tag, *seen);
+        if let Some(max) = events.iter().filter_map(|e| e["seq"].as_u64()).max() {
+            *seen = max;
+        }
+        let mut updates: Vec<_> = events.iter().filter_map(render).collect();
+        if updates.len() < expected {
+            updates.insert(0, "[Progress gap: some worker updates were skipped.]\n".into());
+        }
+        updates
+    }
+}
+
+/// Filter the same snapshot that supplied the pending count.
+fn events_since(text: &str, turn: &str, after_seq: u64) -> Vec<Value> {
     text.lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|e| util::get_str(e, "turn") == Some(turn))
@@ -220,6 +287,9 @@ pub fn since(sid: &str, turn: &str, after_seq: u64) -> Vec<Value> {
 
 /// Render only the lifecycle fields produced by metadata().
 pub fn render(ev: &Value) -> Option<String> {
+    if ev["source"] == "codex" && ev["kind"] == "turn_start" {
+        return Some("Codex · working\n".into());
+    }
     let detail = &ev["detail"];
     let mut out = String::new();
     for call in detail["calls"].as_array().into_iter().flatten() {
@@ -373,6 +443,10 @@ mod tests {
         assert_eq!(render(&json!({"detail":detail})).unwrap(), "▸ Bash\n");
         let answer = metadata("claude-code", "stream", &json!({"parts":[{"type":"text","text_head":"final"}]})).unwrap();
         assert!(render(&json!({"detail":answer})).is_none());
+    }
+
+    fn since(sid: &str, turn: &str, after_seq: u64) -> Vec<Value> {
+        events_since(&fs::read_to_string(file_for(sid)).unwrap(), turn, after_seq)
     }
 
     #[test]

@@ -286,7 +286,27 @@ pub fn atomic_json(path: &Path, value: &Value) -> std::io::Result<()> {
     atomic_write(path, text.as_bytes(), true)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub static WRITE_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn expired_write_preserves_existing_journal() {
+    let path = std::env::temp_dir().join(uuid_hex());
+    fs::write(&path, b"existing").unwrap();
+    let result = atomic_write_until(&path, b"late", false, Some(std::time::Instant::now()));
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert!(result.is_err());
+    assert_eq!(bytes, b"existing");
+}
+
 pub fn atomic_write(path: &Path, data: &[u8], private_dir: bool) -> std::io::Result<()> {
+    atomic_write_until(path, data, private_dir, None)
+}
+
+pub fn atomic_write_until(path: &Path, data: &[u8], private_dir: bool, deadline: Option<std::time::Instant>) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     if !parent.exists() {
         fs::create_dir_all(parent)?;
@@ -295,18 +315,25 @@ pub fn atomic_write(path: &Path, data: &[u8], private_dir: bool) -> std::io::Res
         }
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = parent.join(format!(".{}{}", name, &uuid_hex()[..8]));
+    let tmp = parent.join(format!(".{}{}", name, uuid_hex()));
+    use std::os::unix::fs::OpenOptionsExt;
+    // Never clean up someone else's file on a failed exclusive create.
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
     let result = (|| {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
         f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        #[cfg(test)]
+        if let Some(errno) = WRITE_FAULT.with(|v| v.take()) {
+            f.write_all(&data[..data.len() / 2])?;
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
         f.write_all(data)?;
         f.sync_all()?;
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         fs::rename(&tmp, path)
     })();
-    if tmp.exists() {
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
