@@ -1,39 +1,21 @@
-"""Read-only live event polling for Routewise sessions.
+"""Opt-in public progress for a single Routewise completion.
 
-Talks to the Routewise management API (``GET /api/worker/live``) and yields
-events as they arrive. Intended to be used alongside the routewise provider
-plugin during streaming completions so Claude Code / Codex thinking steps,
-tool calls, and agent messages surface in the client without re-executing
-any tool.
-
-Configuration (environment):
-  ROUTEWISE_BASE_URL   Base URL of the Routewise server (default http://127.0.0.1:8766)
-  ROUTEWISE_API_KEY    Bearer token for the management API (ROUTEWISE_REMOTE_API_KEY also accepted)
-  ROUTEWISE_LIVE_POLL_INTERVAL  Seconds between polls (default 2)
-  ROUTEWISE_LIVE_TIMEOUT        HTTP timeout in seconds (default 8)
-  ROUTEWISE_LIVE_MAX_IDLE       Consecutive empty polls before stopping (default 15)
-
-Usage::
-
-    from integrations.hermes.routewise.live_events import poll_live_events
-
-    for ev in poll_live_events(session_id, after=0):
-        # ev is a dict with method/type/params/data fields
-        display_live_event(ev)
-
-The session id must match the X-Routewise-Session header sent with the
-completion request (or the server-derived hash). Events are emitted by the
-Routewise worker (var/live_<sid>.jsonl) during the run; this module only
-reads them back, never re-executing any tool.
+Create a new ProgressScope for every HTTP completion, pass scope.headers()
+as extra headers, and consume poll_live_events(scope) concurrently. Use the
+same server (ROUTEWISE_BASE_URL, without /v1) and same inference bearer
+(ROUTEWISE_API_KEY or ROUTEWISE_REMOTE_API_KEY) for both requests.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from typing import Iterator
 
 BASE_URL = os.environ.get("ROUTEWISE_BASE_URL", "http://127.0.0.1:8766").rstrip("/")
@@ -43,41 +25,51 @@ TIMEOUT = float(os.environ.get("ROUTEWISE_LIVE_TIMEOUT", "8"))
 MAX_IDLE = int(os.environ.get("ROUTEWISE_LIVE_MAX_IDLE", "15"))
 
 
-def _headers() -> dict:
-    h: dict[str, str] = {"Accept": "application/json"}
-    if API_KEY:
-        h["Authorization"] = f"Bearer {API_KEY}"
-    return h
+@dataclass(frozen=True)
+class ProgressScope:
+    session_id: str
+    _nonce: str = field(default_factory=lambda: secrets.token_hex(32), init=False, repr=False)
+
+    def headers(self) -> dict[str, str]:
+        return {"X-Routewise-Session": self.session_id, "X-Routewise-Progress": self._nonce}
 
 
-def fetch_live_events(session_id: str, after: int = 0) -> tuple[list[dict], bool, int]:
-    """Fetch live events for a session.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
-    Returns ``(events, done, next_after)``.
-    """
-    url = f"{BASE_URL}/api/worker/live?session={session_id}&after={after}"
-    req = urllib.request.Request(url, headers=_headers(), method="GET")
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def fetch_live_events(scope: ProgressScope, after: int = 0) -> tuple[list[dict], bool, int]:
+    """Fetch (events, done, next_after) for the paired completion."""
+    if not API_KEY or not isinstance(scope, ProgressScope):
+        return [], True, after
+    query = urllib.parse.urlencode({"session": scope.session_id, "after": after})
+    req = urllib.request.Request(f"{BASE_URL}/v1/worker/live?{query}", headers={
+        "Accept": "application/json", "Authorization": f"Bearer {API_KEY}",
+        "X-Routewise-Progress": scope._nonce,
+    })
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        with _OPENER.open(req, timeout=TIMEOUT) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as error:
+        error.close()
+        # A poll can precede chat admission. The idle budget bounds retries.
+        return [], error.code != 404, after
     except (urllib.error.URLError, OSError, ValueError):
         return [], True, after
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or not isinstance(data.get("events"), list):
         return [], True, after
-    events = data.get("events", [])
-    if not isinstance(events, list):
-        events = []
-    done = bool(data.get("done", True))
-    next_after = data.get("next_after", after + len(events))
-    try:
-        next_after = int(next_after)
-    except (TypeError, ValueError):
-        next_after = after + len(events)
-    return events, done, next_after
+    cursor = data.get("next_after")
+    if type(cursor) is not int or cursor < after:
+        return [], True, after
+    return data["events"], data.get("done") is not False, cursor
 
 
 def poll_live_events(
-    session_id: str,
+    scope: ProgressScope,
     after: int = 0,
     max_idle: int | None = None,
 ) -> Iterator[dict]:
@@ -90,14 +82,10 @@ def poll_live_events(
     limit = MAX_IDLE if max_idle is None else max_idle
     idle = 0
     while idle < limit:
-        time.sleep(POLL_INTERVAL)
-        events, done, next_after = fetch_live_events(session_id, after)
-        for ev in events:
-            yield ev
-        if events:
-            idle = 0
-        else:
-            idle += 1
-        after = next_after
+        events, done, after = fetch_live_events(scope, after)
+        yield from events
         if done:
             break
+        idle = 0 if events else idle + 1
+        if idle < limit:
+            time.sleep(POLL_INTERVAL)

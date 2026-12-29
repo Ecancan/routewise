@@ -1,14 +1,11 @@
 """Routewise loopback provider. The visible model stays auto.
 
-Live events: the Routewise management API (``GET /api/worker/live?session=&
-after=``) emits Claude Code / Codex progress events during a run. Use
-``integrations.hermes.routewise.live_events.poll_live_events`` alongside a
-streaming completion to surface thinking steps, tool calls, and agent
-messages in the client without re-executing any tool.
+See ``live_events.ProgressScope`` for optional request-bound worker progress.
+It is separate from SSE and this provider registration does not enable it.
 
 Configuration (environment):
   ROUTEWISE_BASE_URL   Base URL of the Routewise server (default http://127.0.0.1:8766)
-  ROUTEWISE_API_KEY    Bearer token for the management API
+  ROUTEWISE_API_KEY    Routewise inference bearer
 """
 
 from providers import register_provider

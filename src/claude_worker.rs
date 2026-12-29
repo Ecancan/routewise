@@ -741,6 +741,7 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
     };
     // Share the turn tag and its progress counter with the reader thread.
     let turn = live_events::current_context();
+    let progress = crate::client_progress::current();
     let mut pending = HashMap::new();
     let counters = std::sync::Arc::new(std::sync::Mutex::new(WorkerCounters::default()));
     let observed = counters.clone();
@@ -750,7 +751,9 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
         let Ok(event) = serde_json::from_str::<Value>(line) else { return };
         observed.lock().unwrap_or_else(|e| e.into_inner()).observe(&event);
         if let Some(ev) = live_event(&event, &mut pending) {
-            live_events::with_context(turn.clone(), || live_events::emit_until(&stream_sid, "claude-code", "stream", ev, Some(deadline)));
+            crate::client_progress::with(progress.clone(), || {
+                live_events::with_context(turn.clone(), || live_events::emit_until(&stream_sid, "claude-code", "stream", ev, Some(deadline)));
+            });
         }
     }) {
         Ok(o) => o,

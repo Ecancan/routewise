@@ -1,6 +1,7 @@
 // cargo build --locked && node --test tests/swarm_control.mjs
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import * as modules from 'node:module'
 import { once } from 'node:events'
 import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -149,13 +150,15 @@ async function fixture(t, configure) {
   await new Promise(resolve => socket.close(resolve))
   const origin = `http://127.0.0.1:${port}`
   async function start() {
-    child = spawn(bin, ['serve', '--port', String(port)], { env, stdio: 'ignore' })
+    child = spawn(bin, ['serve', '--port', String(port)], { env, stdio: ['ignore', 'ignore', 'pipe'] })
+    let stderr = ''
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096) })
     for (let i = 0; i < 400; ++i) {
       try { if ((await fetch(origin + '/health')).ok) return } catch {}
       if (child.exitCode !== null) break
       await new Promise(r => setTimeout(r, 30))
     }
-    assert.fail('isolated router did not start')
+    assert.fail(`isolated router did not start: ${stderr}`)
   }
   await start()
   async function req(route, status, { method = 'GET', body, headers = {}, sameOrigin = method !== 'GET' } = {}) {
@@ -174,8 +177,149 @@ async function fixture(t, configure) {
   }
   const change = headers => req('/api/account/password', 200, { method: 'POST', headers,
     body: { current_password: password, new_password: changed } })
-  return { origin, req, login, change, bearer, path, restart: async signal => { await stop(signal); await start() } }
+  return { origin, req, login, change, bearer, path, env, dir, restart: async signal => { await stop(signal); await start() } }
 }
+
+async function progressFixture(t) {
+  const f = await fixture(t, (cfg, env, dir) => {
+    const cli = join(dir, 'claude-fixture')
+    writeFileSync(cli, `#!/bin/sh
+case "$1" in
+  --help) printf '  auth status\n'; exit 0 ;;
+  auth) printf '%s\n' '{"loggedIn":true}'; exit 0 ;;
+  -p) ;;
+  *) exit 1 ;;
+esac
+/bin/cat >/dev/null
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Read","input":{"path":"fixture-private-arg"}}]}}'
+for i in $(/usr/bin/seq 1 200); do
+  [ -f "$HOME/release" ] && break
+  /bin/sleep 0.1
+done
+[ -f "$HOME/release" ] || exit 1
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"fixture-private-result"}]}}'
+printf '%s\n' '{"type":"result","result":"FINAL-OK","is_error":false}'
+`, { mode: 0o700 })
+    cfg.routing_mode = 'legacy'
+    cfg.anthropic_direct = false
+    cfg.matrix_refresh = { max_age_seconds: 0 }
+    cfg.routes.subscription = [{ provider: 'anthropic', model: 'claude-test' }]
+    Object.assign(cfg.claude_worker, { enabled: true, binary: cli, timeout_seconds: 30 })
+    writeFileSync(join(dir, 'capability_matrix.json'), JSON.stringify({ models: cfg.routes.subscription }))
+    env.ROUTEWISE_LIVE_STREAM = '1'
+  })
+  const release = () => writeFileSync(join(f.dir, 'release'), '')
+  const clientEnv = { ...f.env, ROUTEWISE_BASE_URL: f.origin, ROUTEWISE_API_KEY: f.bearer.authorization.slice(7) }
+  const complete = (stream, headers = {}, body = {}) => fetch(f.origin + '/v1/chat/completions', {
+    method: 'POST', headers: { ...f.bearer, 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'fixture-private-prompt' }], stream, ...body }),
+    signal: AbortSignal.timeout(26000),
+  })
+  return { ...f, release, clientEnv, complete }
+}
+
+test('Hermes polls the running completion before final and drains its own cursor', { timeout: 35000 }, async t => {
+  const { clientEnv, release } = await progressFixture(t)
+  const python = spawn(process.env.ROUTEWISE_PYTHON || 'python3', ['-B', join(root, 'tests/hermes_progress.py')], {
+    env: { ...clientEnv, PATH: process.env.PATH, ROUTEWISE_LIVE_POLL_INTERVAL: '0.05', ROUTEWISE_LIVE_MAX_IDLE: '200' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let output = '', errors = ''
+  python.stdout.on('data', chunk => {
+    output += chunk
+    if (output.includes('progress before final')) release()
+  })
+  python.stderr.on('data', chunk => { errors += chunk })
+  const [code] = await once(python, 'close')
+  assert.equal(code, 0, errors)
+  assert.match(output, /progress before final\ncursor and done verified/)
+})
+
+test('OpenCode polls before final; shared bearer, session and metadata alone grant no access', { timeout: 35000 }, async t => {
+  const { clientEnv, release, complete, req, bearer } = await progressFixture(t)
+  const keys = ['ROUTEWISE_BASE_URL', 'ROUTEWISE_API_KEY']
+  const prior = keys.map(k => process.env[k])
+  keys.forEach(k => { process.env[k] = clientEnv[k] })
+  // Only the legacy switching plugin's SDK loader is stubbed, never the polling or HTTP transport.
+  function resolve(specifier, context, next) {
+    if (specifier === '@opencode/plugin' && context.parentURL?.endsWith('/integrations/opencode/index.js')) {
+      return { shortCircuit: true, url: 'data:text/javascript,export const Plugin={define:x=>x}' }
+    }
+    return next(specifier, context)
+  }
+  const hooks = modules.registerHooks?.({ resolve })
+  if (!hooks) modules.register('data:text/javascript,' + encodeURIComponent(`export ${resolve.toString()}`))
+  const adapters = await import('../integrations/opencode/index.js').finally(() => {
+    hooks?.deregister()
+    keys.forEach((k, i) => { if (prior[i] === undefined) delete process.env[k]; else process.env[k] = prior[i] })
+  })
+  const scope = adapters.createProgressScope('same+fixture&session')
+  const other = adapters.createProgressScope('same+fixture&session')
+  const secret = scope.headers['X-Routewise-Progress']
+  const route = '/v1/worker/live?' + new URLSearchParams({ session: scope.headers['X-Routewise-Session'], after: 0 })
+  assert.deepEqual(await adapters.fetchLiveEvents(scope), { events: [], done: false, nextAfter: 0 })
+  let final = false
+  const response = complete(false, scope.headers).then(res => { final = true; return res })
+  const seen = []
+  const polling = adapters.pollLiveEventsLoop(scope, event => seen.push(event), { interval: 50, maxIdle: 200 })
+  try {
+    await until(() => seen.some(e => e.detail.calls.includes('Read')))
+    assert.equal(final, false)
+    const cursor = seen.at(-1).seq
+    assert.deepEqual(await adapters.fetchLiveEvents(scope, cursor), { events: [], done: false, nextAfter: cursor })
+    const offset = await adapters.fetchLiveEvents(scope, 1)
+    assert.deepEqual(offset, { events: [], done: false, nextAfter: 1 })
+    await req(route, 404, { headers: bearer })
+    await req(route, 404, { headers: { ...bearer, 'x-routewise-progress': other.headers['X-Routewise-Progress'] } })
+    await req(route.replace(/session=[^&]+/, 'session=other'), 404, { headers: { ...bearer, 'x-routewise-progress': secret } })
+    await req(route, 401, { headers: { 'x-routewise-progress': secret } })
+    await req(route, 401, { headers: { authorization: 'Bearer unrecognized-fixture', 'x-routewise-progress': secret } })
+    assert.equal((await complete(false, scope.headers)).status, 409)
+    assert.equal((await complete(false, { 'X-Routewise-Session': scope.headers['X-Routewise-Session'] }, {
+      messages: [], metadata: { progress: other.headers['X-Routewise-Progress'] },
+    })).status, 400)
+    await req(route, 404, { headers: { ...bearer, 'x-routewise-progress': other.headers['X-Routewise-Progress'] } })
+  } finally { release() }
+  const res = await response
+  assert.equal(res.status, 200)
+  const answer = await res.json()
+  assert.equal(answer.model, 'auto')
+  assert.equal(answer.choices[0].message.content, 'FINAL-OK')
+  await polling
+  assert.deepEqual(seen.map(e => e.detail.calls), [['Read'], []])
+  assert.deepEqual(seen[1].detail.finished, [{ name: 'Read', failed: false }])
+  const serialized = JSON.stringify(seen)
+  for (const value of [secret, clientEnv.ROUTEWISE_API_KEY, 'fixture-private', 'FINAL-OK', '"turn"']) assert.ok(!serialized.includes(value))
+  assert.deepEqual(await adapters.fetchLiveEvents(scope, seen[1].seq), { events: [], done: true, nextAfter: seen[1].seq })
+})
+
+test('separate SSE worker request has progress before a single final, stop and DONE', { timeout: 35000 }, async t => {
+  const { release, complete } = await progressFixture(t)
+  const response = await complete(true)
+  assert.equal(response.status, 200)
+  assert.match(response.headers.get('content-type'), /text\/event-stream/)
+  let text = ''
+  const decoder = new TextDecoder()
+  for await (const chunk of response.body) {
+    text += decoder.decode(chunk, { stream: true })
+    if (text.includes('▸ Read')) {
+      if (!text.includes('finished')) {
+        assert.ok(!text.includes('FINAL-OK'))
+        release()
+      }
+    }
+  }
+  const data = text.split('\n').filter(line => line.startsWith('data: ')).map(line => line.slice(6))
+  assert.equal(data.at(-1), '[DONE]')
+  assert.equal(data.filter(line => line === '[DONE]').length, 1)
+  const chunks = data.slice(0, -1).map(line => JSON.parse(line).choices[0])
+  const progressIndex = chunks.findIndex(c => c.delta.reasoning_content?.includes('▸ Read'))
+  const finalIndex = chunks.findIndex(c => c.delta.content === 'FINAL-OK')
+  assert.ok(progressIndex >= 0 && progressIndex < finalIndex)
+  assert.deepEqual(chunks.map(c => c.delta.content).filter(Boolean), ['FINAL-OK'])
+  assert.deepEqual(chunks.map(c => c.finish_reason).filter(Boolean), ['stop'])
+  assert.doesNotMatch(text, /fixture-private|tool_calls/)
+})
 
 test('session boundary, origin, legacy denial, and revocation', async t => {
   const { req, login, change, bearer } = await fixture(t)
@@ -193,6 +337,9 @@ test('session boundary, origin, legacy denial, and revocation', async t => {
   await req('/v1/chat/completions', 400, { method: 'POST', body: {}, headers: bearer })
   await req('/api/swarm', 200, { headers: session })
   await req('/api/worker/live?session=fixture', 200, { headers: session })
+  await req('/v1/worker/live?session=fixture&after=0', 401, { headers: session })
+  await req('/v1/worker/live?session=fixture&after=0', 401)
+  await req('/v1/worker/live?session=fixture&after=0', 404, { headers: bearer })
   await req('/api/swarm', 403, { headers: { ...session, origin: 'https://foreign.example.test' } })
   await req('/api/swarm/scheduler', 403, { method: 'PUT', body: {}, headers: { ...session, origin: 'null' } })
   await req('/api/swarm/agents/test', 403, { method: 'DELETE', headers: session, sameOrigin: false })

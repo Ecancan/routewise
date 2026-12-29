@@ -21,6 +21,7 @@ pub const MAX_REQUEST: usize = 16 * 1024 * 1024;
 
 /// Process-wide router state (the Python `Handler` class attributes plus management globals).
 pub struct App {
+    pub progress: crate::client_progress::Registry,
     pub dag: crate::swarm_dag::Engine,
     pub runtime: crate::swarm_runtime::Runtime,
     pub cfg: RwLock<Value>,
@@ -444,6 +445,9 @@ fn do_get(app: &App, req: &Req, sink: &Sink) {
     if !management::local_request(app, req) {
         return sink.error(403, "loopback host required");
     }
+    if req.route() == "/v1/worker/live" {
+        return crate::client_progress::get(app, req, sink);
+    }
     if req.path.starts_with("/api/") && management::get(app, req, sink) {
         return;
     }
@@ -530,7 +534,7 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
             sink.error(400, reason);
             return Ok(());
         }
-        return proxy::chat(app, req, body, sink);
+        return crate::client_progress::run(app, req, sink, || proxy::chat(app, req, body, sink));
     }
     sink.error(404, "not found");
     Ok(())
@@ -577,6 +581,7 @@ pub fn build_app(port: u16) -> Result<App, String> {
     info!("routewise.proxy", "key available={}", !key.is_empty());
     let _ = util::now();
     Ok(App {
+        progress: Default::default(),
         dag: Default::default(),
         runtime: crate::swarm_runtime::Runtime::new(&cfg,&token)?,
         cfg: RwLock::new(cfg),
