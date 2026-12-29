@@ -16,6 +16,104 @@ const password = 'fixture-password-not-used-elsewhere'
 const changed = 'fixture-password-replacement'
 
 import { createServer as upstream } from 'node:http'
+
+test('signed-in Swarm browser flow persists edits and purges private content', { skip: !process.env.ROUTEWISE_BROWSER }, async t => {
+  const { chromium, expect } = await import('../dashboard/node_modules/@playwright/test/index.mjs')
+  const { calls, configure } = await dagUpstream(t)
+  const { origin, login, change, req, bearer, restart } = await fixture(t, configure)
+  await change(await login(email))
+  const browser = await chromium.launch({ executablePath: process.env.ROUTEWISE_BROWSER })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 375, height: 812 } })
+  const pageErrors = []
+  page.on('pageerror', err => pageErrors.push(err.message))
+  const signIn = async () => {
+    await page.getByLabel('E-mail').fill(email)
+    await page.getByLabel('Password', { exact: true }).fill(changed)
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await expect(page.getByRole('heading', { name: 'Swarm', exact: true })).toBeVisible({ timeout: 10000 })
+  }
+  await page.goto(origin + '/dashboard#/swarm')
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible()
+  await req('/api/swarm', 401)
+  await req('/api/swarm/options', 401, { headers: bearer })
+  await req('/api/swarm/monitor', 401)
+  await req('/api/swarm/agents/helper', 401, { method: 'PUT', headers: bearer, body: {} })
+  await signIn()
+  const button = name => page.getByRole('button', { name, exact: true })
+  await page.getByLabel('Enable direct catalog').check()
+  await button('Save catalog').click()
+  await expect(page.getByRole('status')).toHaveText('Saved')
+  await page.getByLabel('auto-fast', { exact: true }).check()
+  await button('Save profiles').click()
+  await expect(page.getByRole('status')).toHaveText('Saved')
+  await page.getByRole('button', { name: 'Agents', exact: true }).click()
+  await page.getByLabel('Agent ID').fill('helper')
+  await page.getByLabel('Requested model').fill('auto-fast')
+  await page.getByLabel('Rule text').fill('synthetic-private-rule')
+  await page.getByRole('button', { name: 'Save agent' }).click()
+  await expect(page.getByText('Version 1', { exact: true })).toBeVisible()
+  await restart()
+  await page.reload()
+  await signIn()
+  await page.getByRole('button', { name: 'Agents', exact: true }).click()
+  await page.getByRole('button', { name: 'helper', exact: true }).click()
+  await expect(page.getByLabel('Rule text')).toHaveValue('synthetic-private-rule')
+  await page.getByLabel('Rule text').fill('synthetic-private-rule-2')
+  await page.getByRole('button', { name: 'Save agent' }).click()
+  await expect(page.getByText('Version 2', { exact: true })).toBeVisible()
+  await button('Models').click()
+  await expect(page.getByText('helper (worker)', { exact: true })).toBeVisible()
+  await button('Scheduler').click()
+  await page.getByLabel('Maximum queue length').fill('9')
+  await button('Save scheduler').click()
+  await expect(page.getByRole('status')).toHaveText('Saved')
+  await button('Orchestrations').click()
+  await page.getByLabel('Orchestration ID').fill('job')
+  await button('Add node').click()
+  await button('Add node').click()
+  await button('Add dependency').click()
+  await button('Save orchestration').click()
+  await expect(button('Start run')).toBeVisible()
+  await button('Clients').click()
+  await page.getByLabel('Client ID').fill('fixture-runner')
+  await page.getByLabel('Client enabled').check()
+  await page.getByLabel('helper', { exact: true }).check()
+  await page.getByLabel('job', { exact: true }).check()
+  await button('Save client').click()
+  await expect(page.getByRole('status')).toHaveText('Saved')
+  await button('Orchestrations').click()
+  await button('job').click()
+  await expect(page.getByRole('combobox', { name: 'Dependent', exact: true })).toHaveValue('node-2')
+  await page.getByLabel('Run input').fill('fixture test input')
+  await button('Start run').click()
+  const first = page.getByRole('article', { name: 'Node node-1', exact: true })
+  const second = page.getByRole('article', { name: 'Node node-2', exact: true })
+  await expect(first.getByRole('heading')).toHaveText('node-1 · running', { timeout: 10000 })
+  await second.getByLabel('Priority for node-2').fill('80')
+  await second.getByRole('button', { name: 'Set priority' }).click()
+  await expect(second.getByText(/Priority 80/)).toBeVisible()
+  await until(() => calls.length === 1)
+  calls[0].finish('first result')
+  await until(() => calls.length === 2)
+  assert.deepEqual(JSON.parse(calls[1].body.messages[1].content).dependencies, { 'node-1': 'first result' })
+  calls[1].finish('last result')
+  await expect(page.getByRole('heading', { name: 'job · complete' })).toBeVisible()
+  await expect(second.getByText(/Requested: auto-fast · Actual: .+/)).toBeVisible()
+  await expect(second.getByText(/5 tokens/)).toBeVisible()
+  await expect(page.getByText(/Requested: auto-fast · worker/).first()).toBeAttached()
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.getByRole('button', { name: email }).click()
+  await page.getByRole('menuitem', { name: 'Sign out' }).click()
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible()
+  await expect(page.getByLabel('Rule text')).toHaveCount(0)
+  await expect(page.getByText('last result')).toHaveCount(0)
+  assert.equal(await page.evaluate(async () => (await fetch('/api/swarm')).status), 401)
+  assert.equal(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('synthetic-private-rule')), false)
+  assert.deepEqual(pageErrors, [])
+})
+
 async function fixture(t, configure) {
   const dir = mkdtempSync(join(root, 'target/swarm-test-'))
   let child
@@ -70,7 +168,7 @@ async function fixture(t, configure) {
   }
   const change = headers => req('/api/account/password', 200, { method: 'POST', headers,
     body: { current_password: password, new_password: changed } })
-  return { req, login, change, bearer, path, restart: async signal => { await stop(signal); await start() } }
+  return { origin, req, login, change, bearer, path, restart: async signal => { await stop(signal); await start() } }
 }
 
 test('session boundary, origin, legacy denial, and revocation', async t => {
@@ -168,7 +266,7 @@ test('owned CRUD, version history, DAG checks and atomic persistent config', asy
     { catalog: {}, profiles: {}, agents: {}, orchestrations: {}, scheduler: {}, clients: {} })
 })
 
-async function dag(t) {
+async function dagUpstream(t) {
   const calls = []
   const server = upstream(async (req, res) => {
     let text = ''
@@ -181,14 +279,19 @@ async function dag(t) {
   })
   server.listen(0,'127.0.0.1'); await once(server,'listening')
   t.after(() => { server.closeAllConnections(); server.close() })
-  const {req,login,change,bearer,restart} = await fixture(t,(cfg,env,dir) => {
+  return { calls, configure: (cfg,env,dir) => {
     env.ROUTEWISE_OPENAI_API_KEY = 'fixture'
     env.ROUTEWISE_OPENAI_BASE_URL = `http://127.0.0.1:${server.address().port}/v1`
     cfg.matrix_refresh = { max_age_seconds: 0 }
     cfg.fallback_free_only = false
     cfg.swarm = {catalog:{allow:['openai-api/a','openai-api/b']}}
     writeFileSync(join(dir,'capability_matrix.json'),JSON.stringify({models:['a','b'].map(model=>({provider:'openai-api',model,max_usd_per_m:1,quota_cost:1}))}))
-  })
+  } }
+}
+
+async function dag(t) {
+  const { calls, configure } = await dagUpstream(t)
+  const {req,login,change,bearer,restart} = await fixture(t, configure)
   let headers = await login(email); await change(headers)
   const put = async (p,body,status=200) => (await req('/api/swarm/'+p,status,{headers,body,method:'PUT'})).data
   const get = async (p='runs/demo') => (await req('/api/swarm/'+p,200,{headers})).data

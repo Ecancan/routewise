@@ -23,12 +23,13 @@ import { ApiError } from './types'
 
 // Thin fetch wrapper matching the server's contract: JSON body, cookie
 // session, no-store, 401 means "sign in again". Never caches.
-async function call<T>(path: string, body?: unknown): Promise<T> {
+export async function call<T>(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', signal?: AbortSignal): Promise<T> {
   const init: RequestInit = {
-    method: body === undefined ? 'GET' : 'POST',
+    method,
     cache: 'no-store',
     credentials: 'same-origin',
   }
+  if (signal) init.signal = signal
   if (body !== undefined) {
     init.headers = { 'Content-Type': 'application/json' }
     init.body = JSON.stringify(body)

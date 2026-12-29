@@ -231,6 +231,17 @@ pub(crate) fn handle(app: &App, req: &Req, sink: &Sink) {
     if !management::local_request(app, req) { return sink.error(403, "same-origin host required"); }
     if management::session_user(app, req).is_none() { return sink.error(401, "Sign in to continue"); }
     let path = req.route();
+    if path == "/api/swarm/options" {
+        if req.method != "GET" { return sink.error(405, "method not allowed"); }
+        let Some(user) = management::session_user(app, req) else { return sink.error(401, "Sign in to continue"); };
+        if !management::ready_account(&user) { return sink.error(403, "Change your password to continue"); }
+        let models = crate::pool::load_matrix(&crate::proxy::matrix_path(&app.cfg()))
+            .unwrap_or_default().iter().filter_map(|row| {
+                let id = format!("{}/{}", row["provider"].as_str()?, row["model"].as_str()?);
+                direct_model(&id).then_some(id)
+            }).collect::<std::collections::BTreeSet<_>>();
+        return sink.send_json(200, &json!({"models": models, "administrator": user == dashboard_users::administrator_email()}));
+    }
     if path=="/api/swarm/monitor" {
         if req.method!="GET" {return sink.error(405,"method not allowed");}
         let Some(user)=management::session_user(app,req) else{return sink.error(401,"Sign in to continue")};

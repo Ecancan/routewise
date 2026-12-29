@@ -6,6 +6,7 @@ export const PAGES = [
   'limits',
   'evolution',
   'routing',
+  'swarm',
   'pool',
   'matrix',
   'worker',

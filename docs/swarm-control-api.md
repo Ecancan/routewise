@@ -17,6 +17,7 @@ All management requests require the configured loopback Host/port or allow-liste
 | Path | GET | PUT | DELETE |
 | --- | --- | --- | --- |
 | `/api/swarm` | Six sections filtered to the current account | — | — |
+| `/api/swarm/options` | `{administrator,models}`: Matrix model IDs for the editor, not an entitlement or live provider probe | — | — |
 | `/api/swarm/{catalog,profiles,scheduler}` | Shared section | Replace section with JSON object | Reset section to defaults |
 | `/api/swarm/{agents,orchestrations,clients}` | Current account's records keyed by ID | — | — |
 | `/api/swarm/{agents,orchestrations,clients}/{id}` | Get owned record | Create (201) or replace (200) | Delete owned record (200) |
@@ -44,7 +45,7 @@ Profiles filter the effective catalog for transport, billing, modality, tools an
 
 ## Monitoring and admission
 
-`GET /api/swarm/monitor` requires a ready dashboard session. `runs` contains the newest 200 owned inference events joined to `swarm_runs` by `event_id`, including `parent_event_id`, actual model/provider, role, depth, rule version and usage. Only the administrator receives the aggregate `scheduler` snapshot. The monitor does not expose rules, prompts, credentials or other accounts' runs.
+`GET /api/swarm/monitor` requires a ready dashboard session. `runs` contains the newest 200 owned inference events joined to `swarm_runs` by `event_id`, including `parent_event_id`, the validated `requested_model` alias where recorded, actual model/provider, role, depth, rule version, usage, `cost_basis`, `latency_ms` and `error_class`. Only the administrator receives the aggregate `scheduler` snapshot. The monitor does not expose rules, prompts, credentials or other accounts' runs.
 
 Scheduler and provider inventory load at startup. Restart after changing scheduler settings or registering a new provider; active budgets are never split by hot-swapping schedulers. The permit covers each answer attempt, not routing decisions, catalog probes or compaction. Queued disconnects cancel admission; running blocking transports retain capacity through cleanup. Missing output limit defaults to 4096. Reservations use serialized request bytes, framing and output cap, with context allowance for images and workers. For metered routes supply a trusted Matrix `max_usd_per_m` upper price (USD per million tokens); unknown prices reserve 1 USD. Unreported dimensions consume their reservation. These estimates are not vendor billing caps; worker multi-turn consumption and unpriced endpoints can exceed estimates. Use provider-side hard limits for those deployments.
 

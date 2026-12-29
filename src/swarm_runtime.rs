@@ -233,7 +233,8 @@ impl Runtime {
         }
     }
     pub fn monitor(&self, user: &str, sink: &Sink) {
-        let Ok(rows)=ledger::connect().and_then(|db|ledger::query_dicts(&db,"SELECT r.event_id,r.parent_event_id,r.swarm_id,r.agent_id,r.client_id,r.role,r.depth,r.rule_version,e.ts,e.status,e.provider,e.model,e.total_tokens,e.cost_usd FROM swarm_runs r JOIN events e ON r.event_id=e.id WHERE r.owner=? AND e.kind='inference' ORDER BY r.event_id DESC LIMIT 200", &[user.to_owned().into()])) else{return sink.error(503,"Monitor unavailable")};
+        // Scoped direct inference stores the validated request alias (not client metadata) in model_reason.
+        let Ok(rows)=ledger::connect().and_then(|db|ledger::query_dicts(&db,"SELECT r.event_id,r.parent_event_id,r.swarm_id,r.agent_id,r.client_id,r.role,r.depth,r.rule_version,e.ts,e.status,e.provider,e.model,e.total_tokens,e.cost_usd,e.cost_basis,e.latency_ms,e.error_class,CASE WHEN e.route='direct' AND e.reason='explicit_model' THEN NULLIF(e.model_reason,'') END AS requested_model FROM swarm_runs r JOIN events e ON r.event_id=e.id WHERE r.owner=? AND e.kind='inference' ORDER BY r.event_id DESC LIMIT 200", &[user.to_owned().into()])) else{return sink.error(503,"Monitor unavailable")};
         let mut result = json!({"runs":rows});
         if user == dashboard_users::administrator_email() {
             let s = self.scheduler.snapshot();
