@@ -223,7 +223,8 @@ pub fn record(ev: &Event<'_>) -> DbResult<()> {
         SqlValue::Text(ev.workload.into()),
         SqlValue::Text(ev.status.into()),
         SqlValue::Text(cut(ev.reason, 200)),
-        SqlValue::Text(cut(ev.model_reason, 200)),
+        // Direct model_reason contains the complete public model ID.
+        SqlValue::Text(cut(ev.model_reason, if ev.route == "direct" { 256 } else { 200 })),
         SqlValue::Text(cut(ev.route, 200)),
         input.into(),
         output.into(),

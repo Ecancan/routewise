@@ -15,7 +15,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const BIN = process.env.ROUTEWISE_BIN || join(ROOT, 'target/release/routewise')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-function startMock({ failModel } = {}) {
+function startMock({ failModel, accountModels } = {}) {
   const seen = []
   const server = http.createServer((req, res) => {
     let raw = ''
@@ -29,7 +29,16 @@ function startMock({ failModel } = {}) {
         res.end(JSON.stringify({ error: { message: 'test quota exceeded' } }))
         return
       }
-      if (req.url === '/v1/chat/completions') {
+      if (req.url === '/v1/models/user' && accountModels) {
+        res.end(JSON.stringify({ data: accountModels() }))
+      } else if (req.url === '/v1/chat/completions') {
+        if (body.stream) {
+          res.setHeader('content-type', 'text/event-stream')
+          const reportedModel = body.seed === 123 ? 'fixture/substitution' : body.model
+          res.write(`data: ${JSON.stringify({ id: 'fixture', model: reportedModel, choices: [{ index: 0, delta: { content: 'live' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } })}\n\n`)
+          res.end(body.seed === 124 ? '' : 'data: [DONE]\n\n')
+          return
+        }
         const marker = body.tools?.find(t => t.function.name === 'mcp__client__marker')
         const choice = marker ? { index: 0, finish_reason: 'tool_calls', message: {
           role: 'assistant', content: null, tool_calls: [{ id: 'marker-1', type: 'function', function: { name: marker.function.name, arguments: '{}' } }],
@@ -58,8 +67,8 @@ function startMock({ failModel } = {}) {
   return new Promise((ok) => server.listen(0, '127.0.0.1', () => ok({ server, seen, port: server.address().port })))
 }
 
-async function boot({ route, env, pool = false, worker = false }) {
-  const dir = mkdtempSync(join(tmpdir(), 'rw-standalone-'))
+async function boot({ route, env, pool = false, worker = false, configure = () => {} }) {
+  const dir = mkdtempSync(join(process.env.ROUTEWISE_FIXTURE_TMP || tmpdir(), 'rw-standalone-'))
   const home = join(dir, 'home')
   const xdg = join(dir, 'xdg')
   const vars = join(dir, 'var')
@@ -88,6 +97,7 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
       ...seat, quality: { general: seat.provider === 'anthropic' ? 1 : 0.9 }, quota_cost: 0.5,
     })) }))
   }
+  configure(cfg, vars)
   writeFileSync(join(vars, 'routes.json'), JSON.stringify(cfg))
   // An empty PATH: no codex, no claude, no opencode, no hermes.
   const base = { HOME: home, XDG_CONFIG_HOME: xdg, ROUTEWISE_VAR_DIR: vars, ROUTEWISE_ROOT: ROOT, PATH: join(dir, 'empty-bin') }
@@ -107,8 +117,132 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
   })
   const stop = () => { child.kill(); rmSync(dir, { recursive: true, force: true }) }
   const activity = async () => (await fetch(`http://127.0.0.1:${port}/api/activity`)).json()
-  return { ask, stop, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8') }
+  const models = (query = '', auth = true) => fetch(`http://127.0.0.1:${port}/v1/models${query}`, {
+    headers: auth ? { authorization: `Bearer ${token}` } : {},
+  })
+  return { ask, models, stop, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8') }
 }
+
+test('authenticated Matrix discovery, strict direct calls and unchanged Auto', async (t) => {
+  const mock = await startMock({ failModel: 'org/fail' })
+  t.after(() => mock.server.close())
+  const id = 'openai-api/org/nested/model-v1'
+  const denied = 'openai-api/org/denied'
+  const failed = 'openai-api/org/fail'
+  let replaceMatrix
+  const rw = await boot({
+    route: { provider: 'openai-api', model: 'org/nested/model-v1' },
+    env: { ROUTEWISE_OPENAI_API_KEY: 'fixture-key', ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${mock.port}/v1` },
+    configure(cfg, vars) {
+      cfg.matrix_refresh = { max_age_seconds: 0 }
+      cfg.decision_backends = [{ provider: 'openai-api', model: 'fixture-decider' }]
+      cfg.swarm = { catalog: { allow: [id, denied, failed], deny: [denied] }, profiles: {
+        'auto-fast': { enabled: true, private: 'profile-private' }, 'auto-slow': { enabled: false },
+      } }
+      const row = { provider: 'openai-api', model: 'org/nested/model-v1', vision: false, tools: false, probe_error: 'probe-private' }
+      replaceMatrix = (available) => writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: [
+        { ...row, available }, { ...row, model: 'org/denied' }, { ...row, model: 'org/fail' },
+        { provider: 'anthropic-api', model: 'claude-no-key' },
+      ] }))
+      replaceMatrix(true)
+    },
+  })
+  t.after(rw.stop)
+  assert.equal((await rw.models('', false)).status, 401)
+  const found = await rw.models()
+  assert.equal(found.status, 200)
+  assert.equal(found.headers.get('cache-control'), 'no-store')
+  const raw = await found.text()
+  assert.doesNotMatch(raw, /probe-private|profile-private|fixture-key/)
+  const listing = JSON.parse(raw)
+  assert.equal(listing.object, 'list')
+  assert.deepEqual(listing.data.map(m => m.id), ['auto', 'auto-fast', failed, id])
+  assert.deepEqual((await (await rw.models('?provider=openai-api&tools=true')).json()).data, [])
+  for (const model of [denied, 'unknown', 'openai-api/org/not-in-matrix']) assert.equal((await rw.ask({ model })).status, 404)
+  assert.equal((await rw.ask({ model: id, modalities: ['audio'] })).status, 400)
+  assert.equal((await rw.ask({ model: id, messages: [{ role: 'user', content: [
+    { type: 'image_url', image_url: { url: 'https://example.invalid/image.png' } },
+  ] }] })).status, 400)
+  assert.equal((await rw.ask({ model: id, tools: [{ type: 'function', function: { name: 'x' } }] })).status, 400)
+  assert.equal(mock.seen.length, 0)
+
+  const direct = await rw.ask({ model: id, models: ['substitute'], metadata: { priority: 999, subscription_only: true }, swarm_id: 'untrusted' })
+  assert.equal(direct.status, 200)
+  assert.equal((await direct.json()).model, id)
+  assert.equal(mock.seen[0].body.model, 'org/nested/model-v1')
+  for (const field of ['models', 'swarm_id', 'metadata']) assert.equal(field in mock.seen[0].body, false)
+  const streaming = await rw.ask({ model: id, stream: true })
+  assert.equal(streaming.status, 200)
+  assert.match(streaming.headers.get('content-type'), /text\/event-stream/)
+  const frames = (await streaming.text()).trim().split('\n\n').map(s => s.slice(6))
+  assert.equal(frames.pop(), '[DONE]')
+  assert.equal(JSON.parse(frames[0]).model, id)
+  assert.equal(mock.seen[1].body.stream, true)
+  assert.equal((await rw.ask({ model: failed })).status, 429)
+  assert.deepEqual(mock.seen.map(r => r.body.model), ['org/nested/model-v1', 'org/nested/model-v1', 'org/fail'])
+  let events = (await rw.activity()).events.filter(e => e.kind === 'inference')
+  assert.equal(events.length, 3)
+  assert(events.every(e => e.provider === 'openai-api' && e.route === 'direct'))
+  assert(events.some(e => e.model === 'org/nested/model-v1' && e.model_reason === id))
+  assert(events.some(e => e.model === 'org/fail' && e.status === 'error'))
+
+  for (const seed of [123, 124]) {
+    const errored = await (await rw.ask({ model: id, stream: true, seed })).text()
+    assert.match(errored, /Direct upstream stream interrupted/)
+    assert.doesNotMatch(errored, /fixture\/substitution/)
+  }
+  events = (await rw.activity()).events.filter(e => e.kind === 'inference')
+  assert.equal(events.length, 5)
+  assert(events.some(e => e.model === 'fixture/substitution' && e.model_reason === id && e.status === 'error'))
+
+  replaceMatrix(false)
+  assert(!(await (await rw.models('?refresh=1')).json()).data.some(m => m.id === id))
+  assert.equal((await rw.ask({ model: id })).status, 404)
+  assert.equal(mock.seen.length, 5)
+  const auto = await rw.ask()
+  assert.equal(auto.status, 200)
+  assert.equal((await auto.json()).model, 'auto')
+  events = (await rw.activity()).events.filter(e => e.kind === 'inference')
+  assert.equal(events.length, 6)
+})
+
+test('OpenRouter direct honors live entitlement and free-only pricing', async (t) => {
+  const model = 'fixture/nested/free:free'
+  const id = `openrouter/${model}`
+  let paid = false
+  const mock = await startMock({ accountModels: () => [{ id: model,
+    architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+    supported_parameters: ['tools'], context_length: 8192,
+    pricing: { prompt: paid ? '0.001' : '0', completion: '0', request: '0' },
+  }] })
+  t.after(() => mock.server.close())
+  const rw = await boot({
+    route: { provider: 'openai-codex', model: 'gpt-test' },
+    env: { ROUTEWISE_OPENROUTER_API_KEY: 'fixture-only', ROUTEWISE_OPENROUTER_BASE_URL: `http://127.0.0.1:${mock.port}/v1` },
+    configure(cfg, vars) {
+      cfg.matrix_refresh = { max_age_seconds: 0 }
+      cfg.fallback_free_only = true
+      writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: [
+        { provider: 'openrouter', model, free: true, tools: true },
+        { provider: 'openrouter', model: 'fixture/not-entitled:free', free: true },
+      ] }))
+    },
+  })
+  t.after(rw.stop)
+  const found = await rw.models('?provider=openrouter')
+  assert.deepEqual((await found.json()).data.map(m => [m.id, m.context_length, m.supports_tools]), [[id, 8192, true]])
+  const response = await rw.ask({ model: id, provider: { allow_fallbacks: true }, plugins: [{ id: 'web' }] })
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).model, id)
+  const calls = () => mock.seen.filter(r => r.method === 'POST')
+  assert.deepEqual(calls()[0].body.provider, { allow_fallbacks: false, require_parameters: true,
+    max_price: { prompt: 0, completion: 0, request: 0 } })
+  assert.equal(calls()[0].body.plugins, undefined)
+  paid = true
+  assert.deepEqual((await (await rw.models('?provider=openrouter&refresh=1')).json()).data, [])
+  assert.equal((await rw.ask({ model: id, stream: true })).status, 404)
+  assert.equal(calls().length, 1)
+})
 
 test('worker-only seat refuses client capabilities before execution, even for SSE', async () => {
   const rw = await boot({ route: { provider: 'anthropic', model: 'claude-test' }, worker: true })

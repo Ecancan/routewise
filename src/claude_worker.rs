@@ -546,7 +546,7 @@ pub fn complete(body: &Value, model: &str, sid: &str, cfg: &Value, replayed: &mu
             .clone()
             .unwrap_or_else(|| worker_error("claude worker job did not finish", 504)));
     }
-    let outcome = run(&body, model, sid, cfg);
+    let outcome = run_inner(&body, model, sid, cfg, false);
     if outcome.is_err() {
         if let Ok(mut map) = jobs().lock() {
             map.remove(&key);
@@ -591,7 +591,19 @@ fn worker_input(messages: &[Value], prompt: String, args: &mut Vec<String>) -> R
     Ok(format!("{event}\n"))
 }
 
-fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failure> {
+pub fn complete_exact(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failure> {
+    if requires_client(body) != Ok(false) {
+        return Err(not_started(CLIENT_ONLY, 400));
+    }
+    let pin = config(cfg);
+    let pin = util::str_or(&pin, "model", "");
+    if model.is_empty() || model == PROVIDER || (!pin.is_empty() && pin != model) {
+        return Err(not_started("Claude worker cannot serve the exact model", 400));
+    }
+    run_inner(body, model, sid, cfg, true)
+}
+
+fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> Result<Value, Failure> {
     let wcfg = config(cfg);
     if !util::truthy(util::get(&wcfg, "enabled")) {
         return Err(not_started("claude worker disabled", 403));
@@ -601,7 +613,7 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let state = {
+    let state = if exact { Value::Null } else {
         let _g = state_lock().lock();
         load().and_then(|mut db| db.remove(sid)).unwrap_or_else(|| json!({}))
     };
@@ -670,7 +682,11 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
     ];
     let prompt = worker_input(&messages[consumed..], prompt, &mut args)?;
     let allowed = str_list(util::get(&wcfg, "allowed_tools"));
-    if !allowed.is_empty() {
+    if exact {
+        // Direct chat is not a delegated VM task. No child agents or local tools
+        // may start additional inference or mutate the workspace.
+        args.extend(["--tools".into(), "".into(), "--no-session-persistence".into()]);
+    } else if !allowed.is_empty() {
         args.push("--allowedTools".into());
         args.push(allowed.join(","));
     }
@@ -797,14 +813,16 @@ fn run(body: &Value, model: &str, sid: &str, cfg: &Value) -> Result<Value, Failu
     let history = fingerprint(&messages);
     let reply_history = fingerprint(std::slice::from_ref(&reply));
     // Do not replay a completed, potentially side-effecting worker on a storage failure.
-    update_session(sid, json!({"claude_session": session, "consumed": messages.len() + 1,
-        "history": history, "reply_history": reply_history, "ts": util::now_i(),
-        "context_tokens": context_tokens(&out.stdout)}));
+    if !exact {
+        update_session(sid, json!({"claude_session": session, "consumed": messages.len() + 1,
+            "history": history, "reply_history": reply_history, "ts": util::now_i(),
+            "context_tokens": context_tokens(&out.stdout)}));
+    }
     Ok(json!({
         "id": format!("chatcmpl-rw-{}", util::uuid_hex()), "object": "chat.completion",
         "created": util::now_i(), "model": "auto",
         "_execution_model": data["_execution_model"].as_str()
-            .or_else(|| (!chosen.is_empty()).then_some(chosen.as_str())),
+            .or_else(|| (!exact && !chosen.is_empty()).then_some(chosen.as_str())),
         "choices": [{"index": 0, "message": reply, "finish_reason": "stop"}],
         "usage": finish(),
     }))

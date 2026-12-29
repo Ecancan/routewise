@@ -459,7 +459,11 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
         return Ok(());
     }
     if !management::UNAUTHENTICATED_POSTS.contains(&req.path.as_str())
-        && !management::authorized(app, req)
+        && !(if req.path == "/v1/chat/completions" {
+            management::bearer(app, req)
+        } else {
+            management::authorized(app, req)
+        })
     {
         sink.error(401, "invalid local bearer token");
         return Ok(());

@@ -105,6 +105,12 @@ pub fn complete(body: &Value, model: &str) -> Result<Value, Failure> {
     Err(last.unwrap_or_else(|| go_err("No provider-scoped OpenCode Go credential", None)))
 }
 
+pub fn complete_exact(body: &Value, model: &str) -> Result<Value, Failure> {
+    let (_, key) = go_credentials().into_iter().next()
+        .ok_or_else(|| go_err("No provider-scoped OpenCode Go credential", None))?;
+    complete_with(body, model, &key)
+}
+
 fn complete_with(body: &Value, model: &str, key: &str) -> Result<Value, Failure> {
     let usage = request(USAGE_URL, key, None)?;
     let usage = util::get(&usage, "usage");

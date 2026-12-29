@@ -382,6 +382,8 @@ pub fn build(key: &str) -> Result<Value, Failure> {
     let mut free_ids: BTreeSet<String> = BTreeSet::new();
     let models = catalog::fetch("https://openrouter.ai/api/v1/models", key)?;
     let mut vision = HashMap::new();
+    let openrouter_caps: HashMap<&str, &Value> = models["data"].as_array().into_iter().flatten()
+        .filter_map(|model| Some((model["id"].as_str()?, model))).collect();
     let openrouter_ids: Vec<String> = util::get(&models, "data")
         .as_array()
         .into_iter()
@@ -500,12 +502,24 @@ pub fn build(key: &str) -> Result<Value, Failure> {
                 .map(|p| util::get(p, "probe_error").clone())
                 .filter(|e| !e.is_null())
                 .unwrap_or(json!(""));
-            rows.push(json!({
+            let mut row = json!({
                 "provider": provider, "model": model, "available": ok, "probe_error": err,
                 "vision": row_vision(&vision, provider, model, slugs),
                 "benchmark_slugs": slugs, "quality": quality, "imputed": imputed,
                 "blended_usd_per_m": price.map(|p| util::round_to(p, 4)),
-            }));
+            });
+            if let Some(caps) = (provider == "openrouter").then(|| openrouter_caps.get(model.as_str())).flatten() {
+                row["tools"] = json!(caps["supported_parameters"].as_array().is_some_and(|p| p.iter().any(|v| v == "tools")));
+                for name in ["input_modalities", "output_modalities"] {
+                    if caps["architecture"][name].is_array() {
+                        row[name] = caps["architecture"][name].clone();
+                    }
+                }
+                if let Some(limit) = caps["context_length"].as_u64() {
+                    row["context_length"] = json!(limit);
+                }
+            }
+            rows.push(row);
         }
     }
     let mut known: Vec<f64> = rows

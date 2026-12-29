@@ -339,6 +339,14 @@ fn normalize(sources: &[&Value]) -> Value {
 
 /// Return an OpenAI ChatCompletion dict for the request (buffered, never streamed).
 pub fn complete(body: &Value, model: &str, sid: &str) -> Result<Value, Failure> {
+    complete_inner(body, model, sid, false)
+}
+
+pub fn complete_exact(body: &Value, model: &str, sid: &str) -> Result<Value, Failure> {
+    complete_inner(body, model, sid, true)
+}
+
+fn complete_inner(body: &Value, model: &str, sid: &str, exact: bool) -> Result<Value, Failure> {
     ensure_codex_available()?;
     let mut server = Server::start()?;
     server.initialize()?;
@@ -373,6 +381,9 @@ pub fn complete(body: &Value, model: &str, sid: &str) -> Result<Value, Failure> 
         .get("model")
         .cloned()
         .ok_or_else(|| Failure::new("KeyError", Kind::Other, "'model'"))?;
+    if exact && (selected_model.as_str() != Some(model) || thread["modelProvider"].as_str().is_some_and(|p| p != "openai")) {
+        return Err(Failure::runtime("Codex did not accept the exact model and provider"));
+    }
     let (history, turn_input) = conversation_from_body(body)?;
     if !history.is_empty() {
         server.request(

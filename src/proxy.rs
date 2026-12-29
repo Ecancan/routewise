@@ -1,7 +1,7 @@
 //! Loopback-only OpenAI Chat Completions provider for any OpenAI-compatible client
 //! (Hermes, OpenCode, curl, SDKs).
 //!
-//! The visible model stays `auto`; Jev selects an upstream per user turn.
+//! Jev selects an upstream for `auto`; explicit catalog IDs take a separate path.
 
 use crate::evolution::live;
 use crate::http::{Failure, Kind, Request};
@@ -20,6 +20,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(test)]
 mod progress_tests;
+mod swarm_catalog;
+mod swarm_direct;
 
 #[cfg(test)]
 #[path = "proxy/rw29_capture.rs"]
@@ -1345,7 +1347,8 @@ pub fn subscription_payload(result: Value) -> Result<Value, Failure> {
 }
 
 pub fn stream_chunks(payload: &Value) -> Vec<Value> {
-    let base = json!({"id": payload["id"], "object": "chat.completion.chunk", "created": payload["created"], "model": "auto"});
+    let base = json!({"id": payload["id"], "object": "chat.completion.chunk", "created": payload["created"],
+        "model": payload["model"].as_str().unwrap_or("auto")});
     let chunk = |delta: Value, finish: Value| {
         util::merged(
             &base,
@@ -2016,8 +2019,21 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                 merge_into(&mut out, matrix::matrix_status(&cfg));
                 sink.send_json(200, &out);
             }
-            "/v1/models" => {
-                sink.send_json(200, &json!({"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "routewise", "input_modalities": ["text", "image"]}]}))
+            _ if route == "/v1/models" => {
+                if !management::bearer(app, req) {
+                    sink.error(401, "invalid local bearer token");
+                    return Ok(());
+                }
+                let key = app.key();
+                if !key.is_empty() && std::env::var_os("ROUTEWISE_MATRIX").is_none()
+                    && matrix_path(&cfg) == paths::matrix_json()
+                    && cfg["swarm"]["catalog"]["enabled"] != false {
+                    matrix::maybe_refresh(&cfg, &key);
+                }
+                match swarm_catalog::listing(&cfg, &key, req) {
+                    Ok(data) => sink.send_json(200, &data),
+                    Err(reason) => sink.error(400, reason),
+                }
             }
             p if p.starts_with("/api/limits") => {
                 let mut providers: Vec<String> = util::get(util::get(&cfg, "pool"), "target_share")
@@ -2072,8 +2088,9 @@ const ROLES: [&str; 6] = [
 pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failure> {
     let client = clients::identify(&req.headers, &req.peer);
     let msgs = messages(&body);
-    if util::get_str(&body, "model") != Some("auto") || msgs.is_empty() {
-        sink.error(400, "model must be auto and messages nonempty");
+    let requested = s(&body, "model");
+    if requested.is_empty() || msgs.is_empty() {
+        sink.error(400, "model and nonempty messages required");
         return Ok(());
     }
     let sid = util::sha256_hex(session_key(&body, &req.headers).as_bytes())[..12].to_string();
@@ -2102,6 +2119,10 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
         }
     };
     let mut cfg = app.cfg();
+    if requested != "auto" {
+        let turn = Turn { sid, turn_id, client, eval_ctx: None };
+        return swarm_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink);
+    }
     if client_only && !client_routes(&mut cfg) {
         sink.error(400, claude_worker::CLIENT_ONLY);
         return Ok(());

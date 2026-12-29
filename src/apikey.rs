@@ -349,12 +349,24 @@ fn anthropic_request<'a>(url: &'a str, key: &str) -> Request<'a> {
 
 /// Buffered Messages API call with the caller's own Anthropic API key.
 pub fn anthropic_complete(body: &Value, model: &str) -> Result<Value, Failure> {
+    anthropic_round_trip(body, model, false)
+}
+
+pub fn anthropic_complete_exact(body: &Value, model: &str) -> Result<Value, Failure> {
+    anthropic_round_trip(body, model, true)
+}
+
+fn anthropic_round_trip(body: &Value, model: &str, exact: bool) -> Result<Value, Failure> {
     let key = require_key(Api::Anthropic)?;
     let url = format!("{}/v1/messages", credentials::base_url(Api::Anthropic));
     let resp = anthropic_request(&url, &key)
         .post_json(&to_anthropic_request(body, model))
         .map_err(|f| api_error(Api::Anthropic, f))?;
-    from_anthropic_response(&resp, model)
+    let mut result = from_anthropic_response(&resp, model)?;
+    if exact {
+        result["model"] = resp["model"].clone();
+    }
+    Ok(result)
 }
 
 /// Cheap authenticated read proving the key works (no tokens are spent).
