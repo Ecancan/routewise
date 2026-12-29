@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { dashboardEnv, dashboardSession } from './dashboard_fixture.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const BIN = process.env.ROUTEWISE_BIN || join(ROOT, 'target/release/routewise')
@@ -101,7 +102,7 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
   writeFileSync(join(vars, 'routes.json'), JSON.stringify(cfg))
   // An empty PATH: no codex, no claude, no opencode, no hermes.
   const base = { HOME: home, XDG_CONFIG_HOME: xdg, ROUTEWISE_VAR_DIR: vars, ROUTEWISE_ROOT: ROOT, PATH: join(dir, 'empty-bin') }
-  const full = { ...base, ...env }
+  const full = { ...base, ...dashboardEnv, ...env }
   const tok = spawnSync(BIN, ['setup-token'], { env: full })
   assert.equal(tok.status, 0, String(tok.stderr))
   const token = readFileSync(join(xdg, 'routewise', 'routewise-token'), 'utf8').trim()
@@ -116,10 +117,19 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
     body: JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'Say hi' }], ...extra }),
   })
   const stop = () => { child.kill(); rmSync(dir, { recursive: true, force: true }) }
-  const activity = async () => (await fetch(`http://127.0.0.1:${port}/api/activity`)).json()
+
   const models = (query = '', auth = true) => fetch(`http://127.0.0.1:${port}/v1/models${query}`, {
     headers: auth ? { authorization: `Bearer ${token}` } : {},
   })
+
+  let session
+  const activity = async () => {
+    const origin = `http://127.0.0.1:${port}`
+    session ??= dashboardSession(origin)
+    const response = await fetch(origin + '/api/activity', { headers: await session })
+    assert.equal(response.status, 200)
+    return response.json()
+  }
   return { ask, models, stop, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8') }
 }
 
@@ -137,7 +147,7 @@ test('authenticated Matrix discovery, strict direct calls and unchanged Auto', a
       cfg.matrix_refresh = { max_age_seconds: 0 }
       cfg.decision_backends = [{ provider: 'openai-api', model: 'fixture-decider' }]
       cfg.swarm = { catalog: { allow: [id, denied, failed], deny: [denied] }, profiles: {
-        'auto-fast': { enabled: true, private: 'profile-private' }, 'auto-slow': { enabled: false },
+        'auto-fast': { enabled: true }, 'auto-quality': { enabled: false },
       } }
       const row = { provider: 'openai-api', model: 'org/nested/model-v1', vision: false, tools: false, probe_error: 'probe-private' }
       replaceMatrix = (available) => writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: [

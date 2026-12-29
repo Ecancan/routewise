@@ -124,17 +124,12 @@ pub fn error_detail(f: &Failure, failover_to: Option<&str>) -> String {
 
 /// Failure messages are operator diagnostics, shown to signed-in users only.
 fn redact_details(app: &App, req: &Req, mut data: Value, key: &str) -> Value {
-    let visible = management::authorized(app, req);
+    let visible = management::session_user(app, req).is_some_and(|u| management::ready_account(&u));
     if let Some(o) = data.as_object_mut() {
         o.insert("details_visible".into(), json!(visible));
         if !visible {
-            if let Some(events) = o.get_mut(key).and_then(Value::as_array_mut) {
-                for e in events {
-                    if util::truthy(util::get(e, "error_detail")) {
-                        e["error_detail"] = json!("");
-                    }
-                }
-            }
+            // Keep public overview aggregates, never the underlying event log.
+            o.insert(key.into(), json!([]));
         }
     }
     data
@@ -1980,7 +1975,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
             return Ok(());
         }
         let cfg = app.cfg();
-        match req.path.as_str() {
+        match route {
             "/api/stats" => {
                 let mut stats = ledger::snapshot().map_err(|e| e.to_string())?;
                 let machine = management::machine_label().unwrap_or_else(|| "—".into());
@@ -1988,7 +1983,6 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                                            "routing_mode": util::str_or(&cfg, "routing_mode", "legacy")});
                 sink.send_json(200, &redact_details(app, req, stats, "recent"));
             }
-            "/api/config" => sink.send_json(200, &cfg),
             "/api/matrix" => {
                 let data = std::fs::read_to_string(matrix_path(&cfg))
                     .ok()

@@ -33,6 +33,7 @@ mod ledger;
 mod live_events;
 mod storage;
 mod management;
+mod swarm_control;
 mod matrix;
 mod paths;
 mod pool;

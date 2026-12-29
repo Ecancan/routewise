@@ -32,6 +32,8 @@ pub struct App {
     pub lock: Mutex<()>,
     /// Dashboard cookie -> (email, expiry).
     pub sessions: Mutex<HashMap<String, (String, f64)>>,
+    /// Serialize login against password resets and account removal.
+    pub account_lock: Mutex<()>,
     pub throttle: LoginThrottle,
     pub verified_keys: Mutex<HashMap<String, f64>>,
 }
@@ -242,8 +244,12 @@ async fn handle(
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".into());
-    // Body is read later (after Content-Length checks) only for POST.
-    let bytes = if method == "POST" {
+    let bytes = if method == "PUT" && crate::swarm_control::handles(parts.uri.path()) {
+        let max = crate::swarm_control::MAX_BODY;
+        axum::body::to_bytes(body, max)
+            .await
+            .unwrap_or_else(|_| Bytes::from(vec![0; max + 1]))
+    } else if method == "POST" {
         axum::body::to_bytes(body, MAX_REQUEST + 1)
             .await
             .unwrap_or_default()
@@ -308,6 +314,9 @@ async fn handle(
 }
 
 fn dispatch(app: &App, req: &Req, sink: &Sink) {
+    if crate::swarm_control::handles(req.route()) {
+        return crate::swarm_control::handle(app, req, sink);
+    }
     match req.method.as_str() {
         "GET" => do_get(app, req, sink),
         "POST" => do_post(app, req, sink),
@@ -458,14 +467,20 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
         sink.error(403, "same-origin loopback required");
         return Ok(());
     }
-    if !management::UNAUTHENTICATED_POSTS.contains(&req.path.as_str())
-        && !(if req.path == "/v1/chat/completions" {
-            management::bearer(app, req)
+    let authenticated = if req.route().starts_with("/v1/") {
+        management::bearer(app, req)
+    } else if management::session_only(req.route()) {
+        management::session_user(app, req).is_some_and(|u| management::ready_account(&u))
+    } else {
+        management::authorized(app, req)
+    };
+    if !management::UNAUTHENTICATED_POSTS.contains(&req.path.as_str()) && !authenticated {
+        let message = if management::session_only(req.route()) {
+            "Sign in to continue"
         } else {
-            management::authorized(app, req)
-        })
-    {
-        sink.error(401, "invalid local bearer token");
+            "invalid local bearer token"
+        };
+        sink.error(401, message);
         return Ok(());
     }
     let length = req.header("Content-Length");
@@ -556,6 +571,7 @@ pub fn build_app(port: u16) -> Result<App, String> {
         states: Mutex::new(Map::new()),
         lock: Mutex::new(()),
         sessions: Mutex::new(HashMap::new()),
+        account_lock: Mutex::new(()),
         throttle: LoginThrottle::default(),
         verified_keys: Mutex::new(HashMap::new()),
     })
