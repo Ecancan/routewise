@@ -447,6 +447,13 @@ fn resume_point(state: &Value, messages: &[Value]) -> Option<(String, usize)> {
     (reply == fingerprint(std::slice::from_ref(next))).then(|| (session.to_owned(), consumed))
 }
 
+fn billing_rejected(result: &Value) -> bool {
+    let text = result["result"].as_str().unwrap_or("").to_ascii_lowercase();
+    result["type"] == "result" && result["is_error"] == true
+        && text.contains("claude code can't use your claude subscription")
+        && text.contains("payment is past due")
+}
+
 fn classify(text: &str) -> Option<u16> {
     let low = text.to_lowercase();
     BINARY_ERRORS
@@ -730,6 +737,23 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
         .unwrap_or_default();
     env.retain(|(k, _)| k != "PATH");
     env.push(("PATH".into(), format!("{}:{}", exe_dir, path)));
+    // Check the subscription with an isolated, tool-free prompt before the user's
+    // job is started. Only an explicit billing rejection is safe to fail over:
+    // timeouts and all other errors leave the normal unknown-outcome guard intact.
+    let probe = proc::Spec {
+        program: &exe,
+        args: vec!["-p".into(), "Reply OK".into(), "--output-format".into(), "json".into(),
+                   "--tools".into(), "".into(), "--no-session-persistence".into()],
+        stdin: None,
+        cwd: Some(&workdir),
+        env: Some(env.clone()),
+        timeout: Duration::from_secs(20),
+    };
+    if let Ok(out) = proc::run(probe) {
+        if serde_json::from_str::<Value>(&out.stdout).ok().is_some_and(|v| billing_rejected(&v)) {
+            return Err(not_started("Claude subscription billing unavailable", 402));
+        }
+    }
     let timeout = util::num(util::get(&wcfg, "timeout_seconds")).unwrap_or(3600.0);
     let spec = proc::Spec {
         program: &exe,
@@ -1175,6 +1199,14 @@ pub fn last_limits() -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn billing_preflight_requires_explicit_provider_error() {
+        let msg = "Claude Code can't use your Claude subscription, usually because a payment is past due";
+        assert!(super::billing_rejected(&serde_json::json!({"type":"result","is_error":true,"result":msg})));
+        assert!(!super::billing_rejected(&serde_json::json!({"type":"result","is_error":false,"result":msg})));
+        assert!(!super::billing_rejected(&serde_json::json!({"type":"result","is_error":true,"result":"temporary error"})));
+        assert!(!super::billing_rejected(&serde_json::json!({"type":"assistant","is_error":true,"result":msg})));
+    }
     #[test]
     fn storage_faults() {
         // Child process isolates var_dir, counters and actual warning output.
