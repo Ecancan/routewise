@@ -25,6 +25,12 @@ CREATE TABLE IF NOT EXISTS events (
   cost_usd REAL,
   cost_basis TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS swarm_runs (
+  event_id INTEGER PRIMARY KEY REFERENCES events(id), parent_event_id INTEGER REFERENCES events(id),
+  owner TEXT NOT NULL, client_id TEXT NOT NULL, swarm_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+  role TEXT NOT NULL, depth INTEGER NOT NULL, rule_version INTEGER NOT NULL, UNIQUE(swarm_id,agent_id)
+);
+CREATE INDEX IF NOT EXISTS swarm_owner ON swarm_runs(owner,event_id);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 ";
 
@@ -167,7 +173,9 @@ fn cut(s: &str, n: usize) -> String {
     util::take_chars(s, n)
 }
 
-pub fn record(ev: &Event<'_>) -> DbResult<()> {
+pub fn record(ev: &Event<'_>) -> DbResult<()> { record_linked(ev,None).map(|_|()) }
+
+pub fn record_linked(ev: &Event<'_>,link:Option<&crate::swarm_runtime::Scope>) -> DbResult<i64> {
     let empty = Value::Object(Map::new());
     let local = ev.provider == "claude-code" && ev.cost_basis == "local";
     let usage = ev.usage.filter(|u| !local && u.is_object()).unwrap_or(&empty);
@@ -223,7 +231,8 @@ pub fn record(ev: &Event<'_>) -> DbResult<()> {
         SqlValue::Text(ev.workload.into()),
         SqlValue::Text(ev.status.into()),
         SqlValue::Text(cut(ev.reason, 200)),
-        SqlValue::Text(cut(ev.model_reason, 200)),
+        // Direct model_reason contains the complete public model ID.
+        SqlValue::Text(cut(ev.model_reason, if ev.route == "direct" { 256 } else { 200 })),
         SqlValue::Text(cut(ev.route, 200)),
         input.into(),
         output.into(),
@@ -268,7 +277,8 @@ pub fn record(ev: &Event<'_>) -> DbResult<()> {
             .unwrap_or(SqlValue::Null),
     );
     values.push(SqlValue::Text(cut(ev.error_detail, 2000)));
-    let db = connect()?;
+    let mut conn = connect()?;
+    let db = conn.transaction()?;
     db.execute(
         "INSERT INTO events (ts, session, kind, provider, model, workload, status, reason, model_reason, route,
                              input_tokens, output_tokens, prompt_tokens, cache_read_tokens,
@@ -283,7 +293,13 @@ pub fn record(ev: &Event<'_>) -> DbResult<()> {
                  ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params_from_iter(values.iter()),
     )?;
-    Ok(())
+    let id=db.last_insert_rowid();
+    if let Some(r)=link {
+        db.execute("INSERT INTO swarm_runs(event_id,parent_event_id,owner,client_id,swarm_id,agent_id,role,depth,rule_version) VALUES(?,?,?,?,?,?,?,?,?)",
+          rusqlite::params![id,r.parent,r.owner,r.client,r.swarm,r.id,r.role,r.depth,r.version])?;
+    }
+    db.commit()?;
+    Ok(id)
 }
 
 pub const SUBSCRIPTION_PROVIDERS: [&str; 5] = [

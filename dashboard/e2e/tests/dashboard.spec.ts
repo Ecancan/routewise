@@ -1,16 +1,7 @@
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
-import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-
-const HERE = path.dirname(fileURLToPath(import.meta.url))
-const ARTIFACTS_DIR = path.resolve(HERE, '..', '..', '..', 'artifacts', 'e2e', 'screenshots')
-fs.mkdirSync(ARTIFACTS_DIR, { recursive: true })
-
-// run_server.mjs wipes the fixture home, so the router seeds this default account.
-const EMAIL = 'admin@routewise.local'
-const PASSWORD = 'routewise'
+import { ARTIFACTS_DIR, BASE_URL, EMAIL, MOCK_URL, PASSWORD } from '../fixtures/paths'
 
 // Console errors and CSP violations both arrive as console 'error'; a crash is 'pageerror'.
 function trackPageHealth(page: Page) {
@@ -28,20 +19,104 @@ function assertNoUnexpectedProblems(problems: string[]) {
   expect(unexpected, unexpected.join('\n')).toEqual([])
 }
 
-async function signIn(page: Page, password = PASSWORD) {
+async function signIn(page: Page, password = PASSWORD, email = EMAIL) {
   await page.goto('/dashboard#/login')
-  await page.getByLabel('E-mail').fill(EMAIL)
+  await page.getByLabel('E-mail').fill(email)
   await page.getByLabel('Password').fill(password)
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
 }
 
 async function shot(page: Page, name: string, project: string) {
-  await page.screenshot({ path: path.join(ARTIFACTS_DIR, `${project}-${name}.png`), fullPage: true })
+  await page.screenshot({ path: path.join(ARTIFACTS_DIR, 'screenshots', `${project}-${name}.png`), fullPage: true })
+}
+
+async function openSavedGraph(page: Page, id: string) {
+  await signIn(page)
+  const headers = { origin: BASE_URL }
+  const agent = await page.request.put(`/api/swarm/agents/${id}`, { headers,
+    data: { role: 'worker', model: 'openai-api/e2e-dag', rule: 'Return the fixture result.' } })
+  expect(agent.status()).toBe(201)
+  const graph = await page.request.put(`/api/swarm/orchestrations/${id}`, { headers, data: { nodes: { only: id }, edges: [] } })
+  expect(graph.status()).toBe(201)
+  await page.goto('/dashboard#/swarm')
+  await page.getByRole('button', { name: 'Orchestrations', exact: true }).click()
+  await page.getByRole('button', { name: id, exact: true }).click()
+  return page.getByRole('textbox', { name: 'Run input' })
+}
+
+const runStart = (url: string) => /\/api\/swarm\/runs\/[^/?]+$/.test(url)
+const calls = async (page: Page) => Number(await (await page.request.get(`${MOCK_URL}/calls`)).text())
+
+async function expectRunResult(page: Page) {
+  await page.getByRole('article', { name: 'Node only' }).getByText('Node output', { exact: true }).click()
+  await expect(page.getByText('loopback DAG result', { exact: true }).filter({ visible: true })).toBeVisible()
+}
+
+test('DAG definitive 400 leaves the saved run form editable for a new request', async ({ page }, info) => {
+  const input = await openSavedGraph(page, `reject-${info.project.name}`)
+  const parallelism = page.getByRole('spinbutton', { name: 'Parallelism' })
+  const subscription = page.getByRole('checkbox', { name: 'Subscription only' })
+  const before = await calls(page)
+  await input.fill('x'.repeat(16385))
+  const rejected = page.waitForResponse(r => runStart(r.url()) && r.request().method() === 'PUT')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  const invalid = await rejected
+  expect(invalid.status()).toBe(400)
+  expect(invalid.request().postDataJSON().input).toHaveLength(16385)
+  expect((await page.request.get(invalid.url())).status()).toBe(404)
+  expect(await calls(page)).toBe(before)
+  await expect(page.getByRole('alert')).toBeVisible()
+  await expect(input).toBeEditable()
+  await expect(parallelism).toBeEditable()
+  await expect(subscription).toBeEnabled()
+  await input.fill('corrected input')
+  await parallelism.fill('1')
+  await subscription.check()
+  await subscription.uncheck() // The loopback model uses the API transport.
+  const accepted = page.waitForResponse(r => runStart(r.url()) && r.request().method() === 'PUT')
+  await page.getByRole('button', { name: 'Start run' }).click()
+  const valid = await accepted
+  expect(valid.status()).toBe(201)
+  expect(valid.url()).not.toBe(invalid.url())
+  expect(valid.request().postDataJSON()).toMatchObject({ input: 'corrected input', parallelism: 1, subscription_only: false })
+  await expectRunResult(page)
+  expect(await calls(page)).toBe(before + 1)
+})
+
+for (const loss of ['network abort', 'unreadable success']) {
+  test(`DAG ${loss} retries the same start without duplicate inference`, async ({ page }, info) => {
+    const input = await openSavedGraph(page, `retry-${loss.replace(' ', '-')}-${info.project.name}`)
+    const before = await calls(page)
+    const attempts: { url: string; body: string | null; status: number }[] = []
+    await page.route(url => runStart(url.href), async route => {
+      if (route.request().method() !== 'PUT') return route.continue()
+      const response = await route.fetch({ maxRetries: 0, maxRedirects: 0 })
+      attempts.push({ url: route.request().url(), body: route.request().postData(), status: response.status() })
+      if (attempts.length > 1) return route.fulfill({ response })
+      // The real router has already persisted the start when the response is lost.
+      if (loss === 'network abort') return route.abort('connectionreset')
+      return route.fulfill({ status: response.status(), contentType: 'application/json', body: '{' })
+    })
+    await input.fill('persisted before the response was lost')
+    await page.getByRole('button', { name: 'Start run' }).click()
+    const retry = page.getByRole('button', { name: 'Retry same start request' })
+    await expect(retry).toBeEnabled()
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0].status).toBe(201)
+    await expect.poll(() => calls(page)).toBe(before + 1)
+    await expect(input).toBeDisabled()
+    await expect(page.getByRole('spinbutton', { name: 'Parallelism' })).toBeDisabled()
+    await expect(page.getByRole('checkbox', { name: 'Subscription only' })).toBeDisabled()
+    await retry.click()
+    await expectRunResult(page)
+    expect(attempts).toEqual([attempts[0], { ...attempts[0], status: 200 }])
+    expect(await calls(page)).toBe(before + 1)
+  })
 }
 
 test.describe('dashboard', () => {
-  test('public overview renders seeded data without signing in', async ({ page }, info) => {
+  test('public overview renders aggregates; activity filters require an account', async ({ page }, info) => {
     const problems = trackPageHealth(page)
     await page.goto('/dashboard')
     await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
@@ -50,8 +125,12 @@ test.describe('dashboard', () => {
     await expect(totals).not.toContainText(/Model calls\s*0\b/)
     await shot(page, 'public', info.project.name)
     await page.goto('/dashboard#/activity')
+    await expect(page.getByText('Sign in to continue')).toBeVisible()
+    await expect(page.getByRole('row')).toHaveCount(0)
+    await signIn(page)
+    await page.goto('/dashboard#/activity')
     await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible()
-    await expect(page.getByRole('row').nth(1)).toBeVisible()
+    await expect(page.getByRole('cell').filter({ hasText: 'studio-mac' }).first()).toBeVisible()
     // Clients panel is collapsed by default; expand, then select a client to filter the log.
     const toggle = page.getByRole('button', { name: /^Clients\b/ })
     await expect(toggle).toHaveAttribute('aria-expanded', 'false')
@@ -80,13 +159,10 @@ test.describe('dashboard', () => {
 
   test('a failed call opens its error details in a modal', async ({ page }, info) => {
     const problems = trackPageHealth(page)
-    // Anonymous viewers see the failure but not its message.
+    // Anonymous viewers no longer receive the individual failure at all.
     await page.goto('/dashboard#/activity')
-    await page.getByRole('combobox', { name: 'Status' }).click()
-    await page.getByRole('option', { name: 'Failed' }).click()
-    await page.getByRole('button', { name: 'Show error details' }).first().click()
-    await expect(page.getByRole('dialog').getByTestId('error-detail')).toHaveText('Sign in to see the error message.')
-    await page.getByRole('dialog').getByRole('button', { name: 'Close' }).first().click()
+    await expect(page.getByText('Sign in to continue')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Show error details' })).toHaveCount(0)
     await signIn(page)
     await page.goto('/dashboard#/activity')
     await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible()
@@ -117,13 +193,9 @@ test.describe('dashboard', () => {
     await expect(page.getByRole('alert')).toHaveText('E-mail or password is incorrect')
   })
 
-  test('signed-in routing edit persists and the initial password is flagged', async ({ page }, info) => {
+  test('signed-in routing edit persists', async ({ page }, info) => {
     const problems = trackPageHealth(page)
     await signIn(page)
-    // Only the first project sees the seed state; the password test below rotates it.
-    if (info.project.name === 'desktop-1440') {
-      await expect(page.getByText('This account still uses its initial password')).toBeVisible()
-    }
     await page.goto('/dashboard#/routing')
     const toggle = page.getByRole('switch', { name: 'Delegation hints' })
     const before = await toggle.getAttribute('aria-checked')
@@ -164,23 +236,39 @@ test.describe('dashboard', () => {
     assertNoUnexpectedProblems(problems)
   })
 
-  test('password change works, then is reverted', async ({ page }) => {
+  test('initial password is flagged; rotation enables account-only reads and fresh login', async ({ page }, info) => {
+    test.setTimeout(60_000) // Real password verification and hashing can outlast the locator timeout.
     await signIn(page)
+    const email = `${info.project.name}@example.test`
+    const user = await page.request.post('/api/users', { headers: { origin: BASE_URL }, data: { action: 'add', email, password: PASSWORD } })
+    expect(user.status()).toBe(200)
+    const signOut = async (account: string) => {
+      const trigger = page.getByRole('button', { name: 'Toggle Sidebar' })
+      if (await trigger.isVisible()) await trigger.click()
+      await page.getByRole('button', { name: account }).click()
+      await page.getByRole('menuitem', { name: 'Sign out' }).click()
+      await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible()
+    }
+    await signOut(EMAIL)
+    await signIn(page, PASSWORD, email)
+    await expect(page.getByText(/This account still uses its initial password/)).toBeVisible()
+    expect((await page.request.get('/api/evolution')).status()).toBe(401)
     const change = async (from: string, to: string) => {
       await page.goto('/dashboard#/account')
       await page.getByLabel('Current password').fill(from)
       await page.getByLabel('New password', { exact: true }).fill(to)
       await page.getByLabel('Repeat new password').fill(to)
+      const changed = page.waitForResponse(r => new URL(r.url()).pathname === '/api/account/password' && r.request().method() === 'POST')
       await page.getByRole('button', { name: 'Change password' }).click()
+      expect((await changed).status()).toBe(200)
       await expect(page.getByText(/Password changed/)).toBeVisible()
     }
     await change(PASSWORD, 'a-new-e2e-password')
+    expect((await page.request.get('/api/evolution')).status()).toBe(200)
     await page.goto('/dashboard#/overview')
-    const trigger = page.getByRole('button', { name: 'Toggle Sidebar' })
-    if (await trigger.isVisible()) await trigger.click()
-    await page.getByRole('button', { name: EMAIL }).click()
-    await page.getByRole('menuitem', { name: 'Sign out' }).click()
-    await signIn(page, 'a-new-e2e-password')
-    await change('a-new-e2e-password', PASSWORD)
+    await expect(page.getByText(/This account still uses its initial password/)).toHaveCount(0)
+    await signOut(email)
+    await signIn(page, 'a-new-e2e-password', email)
+    expect((await page.request.get('/api/evolution')).status()).toBe(200)
   })
 })

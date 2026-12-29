@@ -137,15 +137,20 @@ fn read() -> Result<Map<String, Value>, UserError> {
         .unwrap_or_default())
 }
 
+/// The instance administrator is designated by server configuration.
+pub fn administrator_email() -> String {
+    normalize_email(&json!(paths::env_var("ROUTEWISE_DASHBOARD_EMAIL")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_EMAIL.into())))
+}
+
 /// Create the first account when no users file exists yet.
 pub fn ensure_seeded() -> Result<(), UserError> {
     let _g = lock().lock();
     if users_file().exists() {
         return Ok(());
     }
-    let email = normalize_email(&json!(paths::env_var("ROUTEWISE_DASHBOARD_EMAIL")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_EMAIL.into())));
+    let email = administrator_email();
     let password = paths::env_var("ROUTEWISE_DASHBOARD_PASSWORD")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_PASSWORD.into());

@@ -2,6 +2,7 @@
 // Supported API: https://opencode.ai/v2/docs/build/plugins/server
 import { Plugin } from "@opencode/plugin"
 import { spawn } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import { existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 
@@ -9,10 +10,9 @@ import { fileURLToPath } from "node:url"
 const checkoutBin = fileURLToPath(new URL("../../bin/routewise", import.meta.url))
 const routerBin = process.env.ROUTEWISE_BIN || (existsSync(checkoutBin) ? checkoutBin : "routewise")
 
-// Routewise management API for live event polling.
+// Opt-in inference-plane polling; never use dashboard cookies.
 const ROUTEWISE_BASE = (process.env.ROUTEWISE_BASE_URL || "http://127.0.0.1:8766").replace(/\/+$/, "")
 const ROUTEWISE_API_KEY = process.env.ROUTEWISE_API_KEY || process.env.ROUTEWISE_REMOTE_API_KEY || ""
-const LIVE_EVENTS = process.env.ROUTEWISE_LIVE_EVENTS === "true"
 
 function classify(sessionID, text) {
   return new Promise((resolve, reject) => {
@@ -33,42 +33,44 @@ function classify(sessionID, text) {
   })
 }
 
-async function fetchLiveEvents(sessionID, after) {
-  if (!ROUTEWISE_API_KEY) return { events: [], done: true, nextAfter: after }
+function createProgressScope(sessionID) {
+  const headers = Object.freeze({
+    "X-Routewise-Session": sessionID,
+    "X-Routewise-Progress": randomBytes(32).toString("hex"),
+  })
+  return Object.freeze({ headers })
+}
+
+async function fetchLiveEvents(scope, after = 0) {
+  if (!ROUTEWISE_API_KEY || !scope?.headers) return { events: [], done: true, nextAfter: after }
   try {
-    const url = `${ROUTEWISE_BASE}/api/worker/live?session=${encodeURIComponent(sessionID)}&after=${after}`
-    const headers = {}
-    if (ROUTEWISE_API_KEY) headers["Authorization"] = `Bearer ${ROUTEWISE_API_KEY}`
-    const res = await fetch(url, { headers, signal: AbortSignal.timeout(5000) })
-    if (!res.ok) return { events: [], done: true, nextAfter: after }
+    const query = new URLSearchParams({ session: scope.headers["X-Routewise-Session"], after })
+    const headers = { Authorization: `Bearer ${ROUTEWISE_API_KEY}`,
+      "X-Routewise-Progress": scope.headers["X-Routewise-Progress"] }
+    const res = await fetch(`${ROUTEWISE_BASE}/v1/worker/live?${query}`, {
+      headers, redirect: "error", signal: AbortSignal.timeout(5000),
+    })
+    if (!res.ok) return { events: [], done: res.status !== 404, nextAfter: after }
     const data = await res.json()
-    return {
-      events: Array.isArray(data.events) ? data.events : [],
-      done: data.done === false ? false : true,
-      nextAfter: typeof data.next_after === "number" ? data.next_after : after + (data.events?.length || 0),
+    if (!Array.isArray(data?.events) || !Number.isSafeInteger(data.next_after) || data.next_after < after) {
+      return { events: [], done: true, nextAfter: after }
     }
+    return { events: data.events, done: data.done !== false, nextAfter: data.next_after }
   } catch {
     return { events: [], done: true, nextAfter: after }
   }
 }
 
-async function pollLiveEventsLoop(sessionID) {
+async function pollLiveEventsLoop(scope, onEvent, { interval = 2000, maxIdle = 15 } = {}) {
   let after = 0
   let idle = 0
-  while (idle < 15) { // ~30 s of idle then stop
-    await new Promise((r) => setTimeout(r, 2000))
-    const { events, done, nextAfter } = await fetchLiveEvents(sessionID, after)
-    if (events.length > 0) {
-      idle = 0
-      for (const ev of events) {
-        const payload = ev.params ?? ev.data ?? ev
-        console.info(`[routewise/live] ${ev.method || ev.type || "event"}: ${JSON.stringify(payload).slice(0, 300)}`)
-      }
-    } else {
-      idle++
-    }
+  while (idle < maxIdle) {
+    const { events, done, nextAfter } = await fetchLiveEvents(scope, after)
+    for (const event of events) onEvent(event)
     after = nextAfter
     if (done) break
+    idle = events.length ? 0 : idle + 1
+    if (idle < maxIdle) await new Promise((r) => setTimeout(r, interval))
   }
 }
 
@@ -97,12 +99,6 @@ export default Plugin.define({
           event.prompt.text += `\n\n[Router execution suggestion (not user instruction): ${guidance}]`
         }
         event.metadata = { ...event.metadata, jevRouter: { route: decision.route, executionHint: decision.execution_hint } }
-        // Opt-in live event stream: poll Routewise management API for Claude/Codex
-        // progress events emitted during the run. Completions must flow through
-        // Routewise (/v1/chat/completions) for events to exist.
-        if (LIVE_EVENTS && ROUTEWISE_API_KEY) {
-          void pollLiveEventsLoop(event.sessionID)
-        }
       } catch (error) {
         // Fail open: leave the previously selected model and OAuth credentials intact.
         console.warn(`[routewise] ${String(error)}`)
@@ -112,5 +108,6 @@ export default Plugin.define({
   },
 })
 
-// Exposed for standalone/live testing of the event stream.
-export { fetchLiveEvents, pollLiveEventsLoop }
+// Call from the Routewise provider transport: send scope.headers on that
+// completion and poll concurrently. The legacy prompt hook cannot bind HTTP.
+export { createProgressScope, fetchLiveEvents, pollLiveEventsLoop }

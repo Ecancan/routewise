@@ -37,7 +37,7 @@ npx playwright install chromium   # once, downloads the pinned browser
 npm run test:e2e
 ```
 
-`playwright.config.ts` starts an isolated server itself through `e2e/fixtures/run_server.mjs` (Node 22.5+ for `node:sqlite`; it runs `bin/routewise`, so run `scripts/install.sh --no-restart` once first; `e2e/fixtures/paths.ts` picks a fixture `HERMES_HOME`/`ROUTEWISE_VAR_DIR` and an unused port), so e2e tests never touch the real `~/.hermes` state or the live LaunchAgent. The suite covers the public overview and activity, a rejected sign-in, a saved routing change that survives reload, and a password change followed by sign-out and sign-in with the new password; it fails on any browser console error or CSP violation. Full-page screenshots at 1440 and 375px land in `artifacts/e2e/screenshots/` (git-ignored) for manual visual review.
+`playwright.config.ts` starts an isolated server through `e2e/fixtures/run_server.mjs` (Node 22.5+ for `node:sqlite`). Run `cargo build --locked --offline` first, then in `dashboard/` run `npm run test:e2e` (set `E2E_BROWSER_CHANNEL=chrome` to use installed Google Chrome). The fixture uses fresh state under `target/`, a real account login and password change for bootstrap, and a loopback-only inference mock. Reserve three consecutive loopback ports starting at `E2E_PORT` (default 18867). The suite covers public aggregates, account-only activity, rejected sign-in, persisted settings, password rotation and idempotent DAG start retries. Full-page screenshots at 1440 and 375px land in `artifacts/e2e/screenshots/` by default; `E2E_ARTIFACTS_DIR` overrides the artifact root.
 
 ## What the panel manages
 
@@ -63,20 +63,20 @@ When the build directory is missing (a checkout that skipped `npm run build`), `
 
 ## Endpoints
 
-All `/api/*` management reads and writes need a signed-in account cookie or the bearer token, except `POST /api/session` and `POST /api/logout`. `GET /api/stats` and `GET /api/limits` are public read-only metadata. Loopback Host+port validation (or an exact allow-listed HTTPS name) and foreign-Origin rejection always apply.
+`GET /api/stats` is the public overview: anonymous callers get aggregate data, not log rows. Sign in via `POST /api/session` and sign out via `POST /api/logout`. Configuration, activity, worker and evolution logs, and [Swarm management](swarm-control-api.md) require an account session with a changed password; a client bearer cannot access those endpoints. Other existing operator endpoints retain their legacy authentication. Loopback Host+port validation (or an exact allow-listed HTTPS name) and foreign-Origin rejection always apply.
 
 - `POST /api/session` — `{ "email", "password" }`; sets the cookie and returns the public profile.
 - `POST /api/logout` — ends the current session.
 - `GET /api/me` — the signed-in account (`email`, `must_change_password`, timestamps); 401 for bearer-only calls.
 - `POST /api/account/password` — `{ "current_password", "new_password" }`; account sessions only.
-- `GET /api/users`, `POST /api/users` — `{ "action": "add" | "reset_password" | "remove", "email", "password"? }`; account sessions only.
+- `GET /api/users`, `POST /api/users` — `{ "action": "add" | "reset_password" | "remove", "email", "password"? }`; mutations require the instance administrator's account session.
 - `GET /api/config`, `POST /api/config` — read or patch any of `routes`, `model_selection`, `decision_model`, `decision_backends`, `premium_enabled`, `allow_delegation`, `fallback_free_only`, `routing_mode`, `minimum_openrouter_balance_usd`, `min_confidence`, `allowed_hosts`, `pool`, `claude_worker`, `matrix_refresh`.
 - `GET /api/system`, `POST /api/system` — instance facts; `{ "machine" }` sets the label.
 - `POST /api/matrix/refresh` — start a background capability-matrix rebuild (single-flight).
 - `GET /api/integrations/status` — sign-in state per provider, never CLI output or account identifiers.
 - `GET|POST /api/integrations/<openai-codex|opencode-go>/device-login` — status, start, or `{ "cancel": true }`.
 - `POST /api/integrations/openrouter` — `{ "api_key" }` or `{ "remove": true }`; `POST /api/integrations/openrouter/verify`.
-- `GET /api/activity` — public, metadata only. Query: `machine`, `harness`, `provider`, `model`, `kind`, `status` (`complete`/`error`), `days` (default 30), `limit` (≤500), `before_id` for older pages; an empty `machine=`/`harness=` selects rows with no client recorded. Returns `events`, `total`, `next_before_id`, `facets` and a per machine/harness/model `clients` summary.
+- `GET /api/activity` — account sessions only. Query: `machine`, `harness`, `provider`, `model`, `kind`, `status` (`complete`/`error`), `days` (default 30), `limit` (≤500), `before_id` for older pages; an empty `machine=`/`harness=` selects rows with no client recorded. Returns `events`, `total`, `next_before_id`, `facets` and a per machine/harness/model `clients` summary.
 - `GET /api/evolution`, `GET /api/usage` — aggregate reports.
 
 ## Usage and privacy

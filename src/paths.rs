@@ -147,6 +147,10 @@ pub fn state_dir() -> PathBuf {
     config_dir()
 }
 
+pub fn swarm_file() -> PathBuf {
+    state_dir().join("routewise-dag.sqlite3")
+}
+
 pub fn ledger_file() -> PathBuf {
     let s = state_dir();
     prefer(

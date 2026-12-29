@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 pub const SESSION_SECONDS: i64 = 12 * 3600;
-pub const PUBLIC_READS: [&str; 2] = ["/api/stats", "/api/activity"];
+pub const PUBLIC_READS: [&str; 1] = ["/api/stats"];
 pub const UNAUTHENTICATED_POSTS: [&str; 2] = ["/api/session", "/api/logout"];
 const EDITABLE: [&str; 17] = [
     "routes",
@@ -103,7 +103,29 @@ pub fn allowed_host_request(app: &App, req: &Req) -> bool {
 }
 
 pub fn local_request(app: &App, req: &Req) -> bool {
+    let all = req.headers.get_all("origin");
+    let mut origins = all.iter();
+    if origins.next().is_some_and(|v| v.to_str().map_or(true, str::is_empty))
+        || origins.next().is_some()
+    {
+        return false;
+    }
     strict_loopback(app, req) || allowed_host_request(app, req)
+}
+
+pub fn session_only(path: &str) -> bool {
+    matches!(path, "/api/config" | "/api/activity" | "/api/worker/live" | "/api/evolution" | "/api/evolution/live")
+}
+
+pub fn ready_account(email: &str) -> bool {
+    users::public_view(email).is_some_and(|u| u["must_change_password"].as_bool() == Some(false))
+}
+
+pub fn legacy_config(mut cfg: Value) -> Value {
+    if let Some(o) = cfg.as_object_mut() {
+        o.remove("swarm");
+    }
+    cfg
 }
 
 fn session_cookie(req: &Req) -> Option<String> {
@@ -275,12 +297,18 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
     if PUBLIC_READS.contains(&path) {
         return false;
     }
-    if !authorized(app, req) {
+    let allowed = if session_only(path) {
+        session_user(app, req).is_some_and(|u| ready_account(&u))
+    } else {
+        authorized(app, req)
+    };
+    if !allowed {
         sink.error(401, "Sign in to continue");
         return true;
     }
     let answered = (|| -> Result<bool, Failure> {
         match path {
+            "/api/config" => sink.send_json(200, &legacy_config(app.cfg())),
             "/api/me" => match session_user(app, req) {
                 Some(user) => {
                     sink.send_json(200, &users::public_view(&user).unwrap_or_else(|| json!({})))
@@ -355,6 +383,7 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
     let path = req.path.as_str();
     match path {
         "/api/session" => {
+            let _accounts = app.account_lock.lock().map_err(|_| Failure::runtime("accounts unavailable"))?;
             let email = users::normalize_email(util::get(body, "email"));
             if app.throttle.blocked(&email) {
                 sink.error(429, "Too many failed attempts. Try again in a few minutes");
@@ -396,12 +425,18 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             );
         }
         "/api/logout" => {
+            let _config = app.lock.lock().map_err(|_| Failure::runtime("configuration unavailable"))?;
             if let Some(v) = session_cookie(req) {
                 if let Ok(mut s) = app.sessions.lock() {
                     s.remove(&v);
                 }
             }
-            sink.send_json(200, &json!({"status": "signed_out"}));
+            let secure = if strict_loopback(app, req) { "" } else { "; Secure" };
+            sink.send(200, vec![
+                ("Set-Cookie".into(), format!("rw_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure}")),
+                ("Content-Type".into(), "application/json".into()),
+                ("Cache-Control".into(), "no-store".into()),
+            ], br#"{"status":"signed_out"}"#.to_vec());
         }
         "/api/feedback" => {
             let verdict = match util::get(body, "verdict") {
@@ -437,6 +472,7 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             }
         }
         "/api/account/password" => {
+            let _accounts = app.account_lock.lock().map_err(|_| Failure::runtime("accounts unavailable"))?;
             let Some(user) = session_user(app, req) else {
                 sink.error(401, "Sign in to change your password");
                 return Ok(true);
@@ -460,10 +496,16 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             );
         }
         "/api/users" => {
+            let _accounts = app.account_lock.lock().map_err(|_| Failure::runtime("accounts unavailable"))?;
+            let _config = app.lock.lock().map_err(|_| Failure::runtime("configuration unavailable"))?;
             let Some(acting) = session_user(app, req) else {
                 sink.error(403, "Accounts can only be managed from a signed-in session");
                 return Ok(true);
             };
+            if acting != users::administrator_email() || !ready_account(&acting) {
+                sink.error(403, "Only the instance administrator can manage accounts");
+                return Ok(true);
+            }
             let user = match util::get_str(body, "action") {
                 Some("add") => {
                     users::add_user(util::get(body, "email"), util::get(body, "password"))?
@@ -479,8 +521,13 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
                     u
                 }
                 Some("remove") => {
+                    let email = users::normalize_email(util::get(body, "email"));
+                    if crate::swarm_control::owns_records(&app.cfg(), &email) {
+                        sink.error(409, "Delete the account's Swarm records before removing it");
+                        return Ok(true);
+                    }
                     users::remove_user(util::get(body, "email"), &acting)?;
-                    drop_sessions(app, &users::normalize_email(util::get(body, "email")), None);
+                    drop_sessions(app, &email, None);
                     None
                 }
                 _ => {
@@ -591,7 +638,7 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
                 *c = cfg.clone();
             }
             clear_cache(app);
-            sink.send_json(200, &json!({"status": "updated", "config": cfg}));
+            sink.send_json(200, &json!({"status": "updated", "config": legacy_config(cfg)}));
         }
         "/api/integrations/openrouter" => {
             if util::get(body, "remove") == &Value::Bool(true) {

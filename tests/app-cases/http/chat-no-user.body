@@ -1,1 +1,1 @@
-{"error": {"message": "model must be auto and messages nonempty"}}
+{"error": {"message": "model and nonempty messages required"}}

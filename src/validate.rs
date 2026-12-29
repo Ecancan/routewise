@@ -127,6 +127,7 @@ fn unknown(v: &Value, known: &[&str]) -> Vec<String> {
 }
 
 pub fn validate(cfg: &Value) -> R {
+    crate::swarm_control::validate_config(cfg).map_err(str::to_owned)?;
     let Some(routes) = cfg
         .get("routes")
         .and_then(Value::as_object)

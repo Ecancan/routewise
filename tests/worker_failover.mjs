@@ -8,7 +8,7 @@ import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { dashboardEnv, dashboardSession, waitForRoutewise } from './dashboard_fixture.mjs'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -51,6 +51,10 @@ async function exercise(t, mode, stream, cut) {
   writeFileSync(cli, cut === 'spawn' ? '#!/nonexistent/rw-interpreter\n' : worker, { mode: 0o700 })
   const calls = []
   const mock = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/health') {
+      res.writeHead(204).end()
+      return
+    }
     let raw = ''
     for await (const chunk of req) raw += chunk
     calls.push(JSON.parse(raw).model)
@@ -60,6 +64,10 @@ async function exercise(t, mode, stream, cut) {
   })
   const upstream = await listen(mock)
   t.after(() => mock.close())
+  const health = await fetch(`http://127.0.0.1:${upstream}/health`, {
+    headers: { connection: 'close' }, signal: AbortSignal.timeout(5000),
+  })
+  assert.equal(health.status, 204, 'upstream fixture must be ready before starting Routewise')
   const cfg = JSON.parse(readFileSync(join(root, 'data/routes.example.json')))
   cfg.routing_mode = mode
   cfg.decision_backends = [{ provider: 'openrouter', model: 'unused' }]
@@ -73,10 +81,16 @@ async function exercise(t, mode, stream, cut) {
   cfg.pool.subscriptions = routes.map(({ provider }) => ({ provider, credential: provider }))
   cfg.pool.target_share = Object.fromEntries(routes.map(r => [r.provider, 1 / routes.length]))
   cfg.pool.shortlist_size = 1
+  const models = routes.map((r, i) => ({ ...r, quality: { general: i ? 0.1 : 1 } }))
+  const pricedRetry = mode === 'legacy' && cut === 'spawn'
+  if (pricedRetry) {
+    // The retry resolves the Codex seat to the API transport, with its own price.
+    cfg.swarm = { scheduler: { agent: { max_cost_microusd: 3000 } } }
+    models.push({ provider: 'openai-api', model: 'gpt-test', max_usd_per_m: 2 })
+  }
   writeFileSync(file('var/routes.json'), JSON.stringify(cfg))
-  writeFileSync(file('var/capability_matrix.json'), JSON.stringify({ models:
-    routes.map((r, i) => ({ ...r, quality: { general: i ? 0.1 : 1 } })) }))
-  const env = { PATH: file('bin'), HOME: home, XDG_CONFIG_HOME: file('xdg'), TMPDIR: home,
+  writeFileSync(file('var/capability_matrix.json'), JSON.stringify({ models }))
+  const env = { ...dashboardEnv, PATH: file('bin'), HOME: home, XDG_CONFIG_HOME: file('xdg'), TMPDIR: home,
     CUT: cut, ROUTEWISE_ROOT: root, ROUTEWISE_VAR_DIR: file('var'), ROUTEWISE_OPENAI_API_KEY: 'fixture-only',
     ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${upstream}/v1` }
   assert.equal(spawnSync(bin, ['setup-token'], { env }).status, 0)
@@ -85,19 +99,19 @@ async function exercise(t, mode, stream, cut) {
   const port = await listen(probe)
   await new Promise(resolve => probe.close(resolve))
   const url = `http://127.0.0.1:${port}`
-  const child = spawn(bin, ['serve', '--port', String(port)], { env, stdio: 'ignore' })
+  const child = spawn(bin, ['serve', '--port', String(port)], { env, stdio: ['ignore', 'ignore', 'pipe'] })
   try {
-    for (let i = 0; i < 100; i++) {
-      assert.equal(child.exitCode, null)
-      try { await (await fetch(url + '/health')).text(); break } catch { await sleep(30) }
-    }
+    await waitForRoutewise(child, url)
     const response = await fetch(url + '/v1/chat/completions', {
       method: 'POST', signal: AbortSignal.timeout(45000),
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'auto', stream, messages: [{ role: 'user', content: 'Increment once' }] }),
+      body: JSON.stringify({ model: 'auto', stream, ...(pricedRetry && { max_tokens: 32 }),
+        messages: [{ role: 'user', content: 'Increment once' }] }),
     })
     const raw = await response.text()
-    const { events } = await (await fetch(url + '/api/activity')).json()
+    const activity = await fetch(url + '/api/activity', { headers: await dashboardSession(url) })
+    assert.equal(activity.status, 200)
+    const { events } = await activity.json()
     const attempts = events.filter(e => e.kind === 'inference')
     assert.equal(readFileSync(file('starts'), 'utf8'), cut === 'spawn' ? '' : 'start\n')
     assert.equal(readFileSync(file('effects'), 'utf8'), cut === 'spawn' ? '' : 'worker\n')
@@ -110,7 +124,9 @@ async function exercise(t, mode, stream, cut) {
     if (cut === 'spawn' || cut === 'success') {
       assert.equal(response.status, 200)
       assert.equal(attempts.length, cut === 'spawn' ? 2 : 1)
-      assert.equal(attempts.find(e => e.status === 'complete').provider, cut === 'spawn' ? 'openai-api' : 'claude-code')
+      const completed = attempts.find(e => e.status === 'complete')
+    assert.equal(completed.provider, cut === 'spawn' ? 'openai-api' : 'claude-code')
+    if (pricedRetry) assert.equal(completed.cost_basis, 'api')
       assert.equal(frames.map(f => (f.choices[0].message ?? f.choices[0].delta).content).join(''),
         cut === 'spawn' ? 'alternate' : 'done')
     } else {

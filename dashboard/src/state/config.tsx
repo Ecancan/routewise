@@ -9,14 +9,15 @@ import { usePolling } from './usePolling'
 
 export function ConfigProvider({ children }: { children: ReactNode }) {
   const session = useSession()
-  const signedIn = session.status === 'signed_in'
+  // Config is unavailable until password rotation; that 401 must not end onboarding.
+  const ready = session.status === 'signed_in' && session.user?.must_change_password === false
   const [override, setOverride] = useState<RouterConfig | null>(null)
   const fetchConfig = useCallback(async () => {
     const next = await api.config()
     setOverride(null)
     return next
   }, [])
-  const poll = usePolling<RouterConfig>(fetchConfig, 30_000, !signedIn, session.expire, signedIn)
+  const poll = usePolling<RouterConfig>(fetchConfig, 30_000, !ready, session.expire, ready)
   const value = useMemo<ConfigValue>(
     () => ({
       config: override ?? poll.data,

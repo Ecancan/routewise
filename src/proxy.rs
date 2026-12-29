@@ -1,7 +1,7 @@
 //! Loopback-only OpenAI Chat Completions provider for any OpenAI-compatible client
 //! (Hermes, OpenCode, curl, SDKs).
 //!
-//! The visible model stays `auto`; Jev selects an upstream per user turn.
+//! Jev selects an upstream for `auto`; explicit catalog IDs take a separate path.
 
 use crate::evolution::live;
 use crate::http::{Failure, Kind, Request};
@@ -20,6 +20,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(test)]
 mod progress_tests;
+mod admission;
+mod swarm_catalog;
+pub(crate) mod swarm_direct;
 
 #[cfg(test)]
 #[path = "proxy/rw29_capture.rs"]
@@ -122,17 +125,12 @@ pub fn error_detail(f: &Failure, failover_to: Option<&str>) -> String {
 
 /// Failure messages are operator diagnostics, shown to signed-in users only.
 fn redact_details(app: &App, req: &Req, mut data: Value, key: &str) -> Value {
-    let visible = management::authorized(app, req);
+    let visible = management::session_user(app, req).is_some_and(|u| management::ready_account(&u));
     if let Some(o) = data.as_object_mut() {
         o.insert("details_visible".into(), json!(visible));
         if !visible {
-            if let Some(events) = o.get_mut(key).and_then(Value::as_array_mut) {
-                for e in events {
-                    if util::truthy(util::get(e, "error_detail")) {
-                        e["error_detail"] = json!("");
-                    }
-                }
-            }
+            // Keep public overview aggregates, never the underlying event log.
+            o.insert(key.into(), json!([]));
         }
     }
     data
@@ -201,6 +199,7 @@ fn workload(decision: &Value) -> &str {
 /// Record one inference event for `decision`.
 #[allow(clippy::too_many_arguments)]
 fn record_inference(
+    scope: Option<&crate::swarm_runtime::Scope>,
     turn: &Turn,
     decision: &Value,
     provider: &str,
@@ -210,10 +209,10 @@ fn record_inference(
     basis: &str,
     error: Option<(&str, String)>,
     latency: i64,
-) {
+) -> Option<i64> {
     let (class, detail) = error.unwrap_or(("", String::new()));
     let basis = if matches!(provider, "openai-api" | "anthropic-api") { "api" } else { basis };
-    record(ledger::Event {
+    ledger::record_linked(&ledger::Event {
         session: &turn.sid,
         kind: "inference",
         provider,
@@ -230,7 +229,7 @@ fn record_inference(
         error_class: class,
         latency_ms: Some(latency),
         error_detail: &detail,
-    });
+    },scope).map_err(|_|warn!(LOG,"Inference ledger unavailable")).ok()
 }
 
 // ------------------------------------------------------------------ request helpers
@@ -626,6 +625,17 @@ fn matrix_rows(cfg: &Value) -> Result<Vec<Value>, Failure> {
     let rows = pool::load_matrix(&path)?;
     *cache = Some((path, mtime, rows.clone()));
     Ok(rows)
+}
+
+fn admission_row<'a>(rows: &'a [Value], provider: &str, model: &str) -> &'a Value {
+    let mut matches = rows.iter().filter(|row| {
+        row["provider"].as_str() == Some(provider) && row["model"].as_str() == Some(model)
+    });
+    // Do not borrow pricing from a seat alias, a sibling model or an ambiguous row.
+    matches
+        .next()
+        .filter(|row| matches.next().is_none() && row.get("available").is_none_or(|v| v == true))
+        .unwrap_or(&Value::Null)
 }
 
 fn windows_of(v: Option<Value>) -> Option<Value> {
@@ -1318,8 +1328,9 @@ pub fn subscription_completion(
     sid: Option<&str>,
 ) -> Result<Value, Failure> {
     let body = util::merged(body, vec![("stream", json!(false))]);
-    // The vendor CLI is preferred; an API key takes over when it is missing or signed out.
-    let provider = providers::effective(provider).unwrap_or(provider);
+    // Both callers resolve effective transport before dispatch. Never change it
+    // inside an admitted attempt or iterate through multiple Go credentials.
+    if matches!(provider,"opencode-go"|"opencode-console"){return go::complete_exact(&body,model);}
     match providers::get(provider) {
         Some(p) => p.complete(&body, model, sid.unwrap_or("unknown")),
         None => Err(Failure::value(format!("Unsupported subscription provider: {}", provider))),
@@ -1345,7 +1356,8 @@ pub fn subscription_payload(result: Value) -> Result<Value, Failure> {
 }
 
 pub fn stream_chunks(payload: &Value) -> Vec<Value> {
-    let base = json!({"id": payload["id"], "object": "chat.completion.chunk", "created": payload["created"], "model": "auto"});
+    let base = json!({"id": payload["id"], "object": "chat.completion.chunk", "created": payload["created"],
+        "model": payload["model"].as_str().unwrap_or("auto")});
     let chunk = |delta: Value, finish: Value| {
         util::merged(
             &base,
@@ -1453,6 +1465,7 @@ fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T
 
 /// Shared inputs for executing one decided request.
 struct Exec<'a> {
+    operation:&'a std::cell::RefCell<crate::swarm_scheduler::Operation>,
     cfg: &'a Value,
     key: &'a str,
     body: &'a Value,
@@ -1466,7 +1479,11 @@ impl Exec<'_> {
     fn run_subscription(&self, mut decision: Value, client_only: bool) -> Result<Option<Value>, Failure> {
         let cfg = self.cfg;
         let images = Images::new(self.body);
-        let rows = if images.required() { matrix_rows(cfg)? } else { Vec::new() };
+        let rows = if images.required() {
+            matrix_rows(cfg)?
+        } else {
+            matrix_rows(cfg).unwrap_or_default()
+        };
         let raw = match util::get(&decision, "alternatives") {
             v if util::truthy(v) => v.clone(),
             _ => util::get(util::get(cfg, "routes"), "subscription").clone(),
@@ -1511,6 +1528,11 @@ impl Exec<'_> {
             };
             let body: &Value = compacted.as_ref().unwrap_or(body);
             let started = Instant::now();
+            let covered=if custom::is_custom_id(&provider){custom::find(cfg,&provider).is_some_and(|c|custom::billing(&c)=="subscription")}else{!matches!(provider.as_str(),"openai-api"|"anthropic-api")};
+            let row = if covered { &Value::Null } else { admission_row(&rows, &provider, &model) };
+            let bound = admission::reserve(body, &provider, covered, row);
+            let mut operation = self.operation.borrow_mut();
+            let send = admission::begin(&mut operation, self.sink, &provider, bound)?;
             let mut executed = None;
             let mut replayed = false;
             let result = (|| -> Result<Value, Failure> {
@@ -1541,6 +1563,13 @@ impl Exec<'_> {
                 };
                 subscription_payload(completion)
             })();
+            // A failed spawn produced no worker output. The SSE channel may
+            // already be open for router heartbeats, not model content.
+            let retry = !self.sink.disconnected() && result.as_ref().is_err_and(|e| {
+                admission::safe(e) && (!self.sink.sse_open() || e.kind == Kind::WorkerNotStarted)
+            });
+            send.finish(result.as_ref().ok().and_then(|p|p.get("_provider_usage").or_else(||p.get("usage"))),result.as_ref().err(),retry)?;
+            drop(operation);
             let exc = match result {
                 Ok(mut payload) => {
                     let model = executed.unwrap_or(model);
@@ -1551,7 +1580,7 @@ impl Exec<'_> {
                         payload.as_object_mut().and_then(|p| p.remove("_provider_usage"))
                     } else { None };
                     if !replayed {
-                        record_inference(
+                        record_inference(None,
                             self.turn, &decision, &provider, &model, "complete",
                             translated.as_ref().or_else(|| payload.get("usage")),
                             if local { "local" } else { "subscription" }, None, latency,
@@ -1605,7 +1634,7 @@ impl Exec<'_> {
                 ),
             };
             if !replayed {
-                record_inference(
+                record_inference(None,
                     self.turn, &decision, &provider, &model, "error",
                     exc.usage.as_deref(), "subscription",
                     Some((error_class(&exc), images.detail(&exc, Some(&target)))),
@@ -1636,6 +1665,7 @@ impl Exec<'_> {
                 }
                 return Ok(None);
             }
+            if !retry {return Err(exc);}
             let code = exc
                 .status
                 .map(|c| c.to_string())
@@ -1711,7 +1741,7 @@ impl Exec<'_> {
                 decision["model"] = json!(model);
                 decision["model_reason"] = json!(reason);
             }
-            let degraded = Exec { cfg: self.cfg, key: self.key, body, turn: self.turn, sink: self.sink };
+            let degraded = Exec { operation:self.operation, cfg: self.cfg, key: self.key, body, turn: self.turn, sink: self.sink };
             degraded.openrouter(decision)?;
             return Ok(None);
         }
@@ -1732,9 +1762,10 @@ impl Exec<'_> {
             let attempt =
                 self.openrouter_attempt(&decision, &model, stream, &mut started, &mut usage);
             let exc = match attempt {
+                Err(e) if e.type_name == "AdmissionDenied" => return Err(e),
                 Ok(Step::Done(payload)) => {
                     let latency = elapsed_ms(t0);
-                    record_inference(
+                    record_inference(None,
                         self.turn,
                         &decision,
                         s(&decision, "provider"),
@@ -1768,7 +1799,7 @@ impl Exec<'_> {
             } else {
                 error_class(&exc)
             };
-            record_inference(
+            record_inference(None,
                 self.turn,
                 &decision,
                 s(&decision, "provider"),
@@ -1793,7 +1824,7 @@ impl Exec<'_> {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            if util::truthy(util::get(&decision, "free_only")) && !remaining.is_empty() {
+            if admission::safe(&exc) && !self.sink.disconnected() && util::truthy(util::get(&decision, "free_only")) && !remaining.is_empty() {
                 decision = util::merged(
                     &decision,
                     vec![
@@ -1872,7 +1903,19 @@ impl Exec<'_> {
             outbound.insert("stream_options".into(), Value::Object(opts));
         }
         let outbound = Value::Object(outbound);
-        let req = Request::new("https://openrouter.ai/api/v1/chat/completions", 180.0).bearer(key);
+        let req = Request::new("https://openrouter.ai/api/v1/chat/completions", 180.0).bearer(key).no_redirects();
+        let covered = decision["free_only"] == true;
+        // Alternate models and charged plugins are not priced by a single model row.
+        let rows = if !covered && ["models", "route", "plugins"].iter().all(|k| outbound[*k].is_null()) {
+            matrix_rows(self.cfg).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let row = admission_row(&rows, "openrouter", model);
+        let bound = admission::reserve(&outbound, "openrouter", covered, row);
+        let mut operation = self.operation.borrow_mut();
+        let send = admission::begin(&mut operation, self.sink, "openrouter", bound)?;
+        let result=(|| {
         if !stream {
             let mut payload = req.post_json(&outbound)?;
             *usage = payload.get("usage").cloned();
@@ -1913,6 +1956,10 @@ impl Exec<'_> {
             })?;
         }
         Ok(Step::Done(None))
+        })();
+        let retry=!*started && result.as_ref().is_err_and(|e|admission::safe(e));
+        send.finish(usage.as_ref(),result.as_ref().err(),retry)?;
+        result
     }
 }
 
@@ -1977,7 +2024,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
             return Ok(());
         }
         let cfg = app.cfg();
-        match req.path.as_str() {
+        match route {
             "/api/stats" => {
                 let mut stats = ledger::snapshot().map_err(|e| e.to_string())?;
                 let machine = management::machine_label().unwrap_or_else(|| "—".into());
@@ -1985,7 +2032,6 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                                            "routing_mode": util::str_or(&cfg, "routing_mode", "legacy")});
                 sink.send_json(200, &redact_details(app, req, stats, "recent"));
             }
-            "/api/config" => sink.send_json(200, &cfg),
             "/api/matrix" => {
                 let data = std::fs::read_to_string(matrix_path(&cfg))
                     .ok()
@@ -2016,8 +2062,21 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                 merge_into(&mut out, matrix::matrix_status(&cfg));
                 sink.send_json(200, &out);
             }
-            "/v1/models" => {
-                sink.send_json(200, &json!({"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "routewise", "input_modalities": ["text", "image"]}]}))
+            _ if route == "/v1/models" => {
+                if !management::bearer(app, req) {
+                    sink.error(401, "invalid local bearer token");
+                    return Ok(());
+                }
+                let key = app.key();
+                if !key.is_empty() && std::env::var_os("ROUTEWISE_MATRIX").is_none()
+                    && matrix_path(&cfg) == paths::matrix_json()
+                    && cfg["swarm"]["catalog"]["enabled"] != false {
+                    matrix::maybe_refresh(&cfg, &key);
+                }
+                match swarm_catalog::listing(&cfg, &key, req) {
+                    Ok(data) => sink.send_json(200, &data),
+                    Err(reason) => sink.error(400, reason),
+                }
             }
             p if p.starts_with("/api/limits") => {
                 let mut providers: Vec<String> = util::get(util::get(&cfg, "pool"), "target_share")
@@ -2069,11 +2128,17 @@ const ROLES: [&str; 6] = [
 ];
 
 /// POST /v1/chat/completions.
-pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failure> {
+pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink) -> Result<(), Failure> {
+    let mut cfg = app.cfg();
+    if let Err(e)=admission::cap(&mut body){sink.error(400,&e.message);return Ok(())}
+    let Ok(scope)=crate::swarm_runtime::prepare(app,req,&cfg,&mut body) else{sink.error(403,"Agent scope denied");return Ok(())};
+    let subscription=scope.as_ref().is_some_and(|r|r.subscription)||body["metadata"]["subscription_only"]==true;
+    body.as_object_mut().unwrap().remove("metadata");
     let client = clients::identify(&req.headers, &req.peer);
     let msgs = messages(&body);
-    if util::get_str(&body, "model") != Some("auto") || msgs.is_empty() {
-        sink.error(400, "model must be auto and messages nonempty");
+    let requested = s(&body, "model");
+    if requested.is_empty() || msgs.is_empty() {
+        sink.error(400, "model and nonempty messages required");
         return Ok(());
     }
     let sid = util::sha256_hex(session_key(&body, &req.headers).as_bytes())[..12].to_string();
@@ -2101,7 +2166,10 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
             return Ok(());
         }
     };
-    let mut cfg = app.cfg();
+    if requested != "auto" || scope.is_some() || subscription {
+        let turn = if scope.is_some(){Turn{sid:util::uuid_hex(),turn_id:util::uuid_hex(),client:Value::Null,eval_ctx:None}}else{Turn { sid, turn_id, client, eval_ctx: None }};
+        return swarm_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None);
+    }
     if client_only && !client_routes(&mut cfg) {
         sink.error(400, claude_worker::CLIENT_ONLY);
         return Ok(());
@@ -2140,7 +2208,10 @@ pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failur
         client,
         eval_ctx,
     };
+    let root=app.runtime.scheduler.new_swarm().map_err(|_|admission::denied())?;
+    let operation=std::cell::RefCell::new(admission::open(&root)?);
     let exec = Exec {
+        operation:&operation,
         cfg: &cfg,
         key: &key,
         body: &body,
@@ -2245,6 +2316,28 @@ mod tests {
     }
 
     #[test]
+    fn admission_prices_only_the_exact_available_transport_model() {
+        let mut rows = vec![
+            json!({"provider":"openai-codex","model":"a","max_usd_per_m":1}),
+            json!({"provider":"openrouter","model":"a","max_usd_per_m":2}),
+            json!({"provider":"openrouter","model":"b","max_usd_per_m":4}),
+            json!({"provider":"openrouter","model":"c","max_usd_per_m":1,"available":false}),
+        ];
+        let body = json!({"max_tokens":32});
+        let bound = |rows: &[Value], provider, model, covered| {
+            admission::reserve(&body, provider, covered, admission_row(rows, provider, model))
+        };
+        let a = bound(&rows, "openrouter", "a", false);
+        assert_eq!(a.cost_microusd, 2 * a.tokens);
+        assert_eq!(bound(&rows, "openrouter", "b", false).cost_microusd, 4 * a.tokens);
+        assert_eq!(bound(&rows, "openrouter", "b", true).cost_microusd, 0);
+        assert_eq!(bound(&rows, "openai-api", "a", false).cost_microusd, 1_000_000);
+        assert_eq!(bound(&rows, "openrouter", "c", false).cost_microusd, 1_000_000);
+        rows.push(rows[1].clone());
+        assert_eq!(bound(&rows, "openrouter", "a", false).cost_microusd, 1_000_000);
+    }
+
+    #[test]
     fn vision_retries_require_exact_model_and_transport() {
         let cfg = json!({});
         let rows = vec![json!({"provider":"anthropic","model":"claude-a","vision":true})];
@@ -2323,10 +2416,18 @@ printf '%s\n' '{"type":"result","result":"ok","usage":{"input_tokens":5,"output_
         let body = json!({"messages":[{"role":"user","content":"hello"}]});
         let turn = Turn { sid: "test".into(), turn_id: "one".into(), client: Value::Null, eval_ctx: None };
         let (sink, _rx) = Sink::new();
-        let exec = Exec { cfg: &cfg, key: "", body: &body, turn: &turn, sink: &sink };
+        let rt=tokio::runtime::Runtime::new().unwrap();
+        let _entered=rt.enter();
+        let sched=crate::swarm_scheduler::Scheduler::new(Default::default(),crate::swarm_runtime::providers(&cfg)).unwrap();
+        let fresh=||admission::open(&sched.new_swarm().unwrap()).unwrap();
+        let op=std::cell::RefCell::new(fresh());
+        let exec = Exec { operation:&op,cfg: &cfg, key: "", body: &body, turn: &turn, sink: &sink };
         let worker = json!({"provider":"claude-code","model":"claude-test"});
-        let reply = exec.run_subscription(json!({"provider":"openai-codex","model":"gpt-test",
-            "alternatives":[worker]}), false).unwrap().unwrap();
+        // Failed after reported usage: never silently replay on another worker.
+        assert!(exec.run_subscription(json!({"provider":"openai-codex","model":"gpt-test",
+            "alternatives":[worker]}), false).is_err());
+        drop(op.replace(fresh()));
+        let reply=exec.run_subscription(worker.clone(),false).unwrap().unwrap();
         assert_eq!(reply["choices"][0]["message"]["content"], "ok");
         assert_eq!(reply["usage"]["total_tokens"], 26);
         let snapshot = ledger::snapshot().unwrap();
@@ -2358,6 +2459,7 @@ printf '%s\n' '{"type":"result","result":"ok","usage":{"input_tokens":5,"output_
         let sql = "SELECT COUNT(*), SUM(total_tokens) FROM events WHERE turn_id='one' AND kind='inference'";
         assert_eq!(ledger::query_rows(&db, sql, &[]).unwrap(), vec![vec![json!(2), json!(56)]]);
         assert_eq!(ledger::usage_rows(0.0).unwrap()[0].3, 20.0);
+        drop(op.replace(fresh()));
         exec.run_subscription(worker, false).unwrap().unwrap();
         assert_eq!(ledger::snapshot().unwrap()["totals"]["calls"], 2);
 
@@ -2368,6 +2470,7 @@ printf '%s\n' '{"type":"result","result":"ok","usage":{"input_tokens":5,"output_
             "tools":[{"type":"function","function":{"name":"skill_view"}}]});
         let local_cfg = json!({"claude_worker":{"enabled":true,"install_skills":true,
             "skills_dir":crate::paths::home()},"handoff":{"enabled":false}});
+        drop(op.replace(fresh()));
         let local = Exec { cfg:&local_cfg, body:&local_body, ..exec };
         let reply = local.run_subscription(json!({"provider":"claude-code","model":"claude-test"}), false).unwrap().unwrap();
         assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
@@ -2386,6 +2489,7 @@ printf '%s\n' '{"type":"result","result":"ok","usage":{"input_tokens":5,"output_
             ("partial", json!(["partial","attempt_total",0,null,null,0])),
         ] {
             std::fs::write(crate::paths::home().join("tool-case"), format!("{mode}\n")).unwrap();
+            drop(op.replace(fresh()));
             let reply = exec.run_subscription(json!({"provider":"openai-codex","model":"gpt-test"}), false).unwrap().unwrap();
             assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
             assert!(!reply.to_string().contains("_last_step"));
@@ -2401,7 +2505,7 @@ printf '%s\n' '{"type":"result","result":"ok","usage":{"input_tokens":5,"output_
         // Malformed completion: a single explicit zero must survive as partial, not 0/0.
         let err = subscription_payload(json!({"usage":{"completion_tokens":0,
             "prompt_tokens":"0","unused":"not-stored"}})).unwrap_err();
-        record_inference(&turn, &json!({}), "openai-api", "fixture", "error",
+        record_inference(None,&turn, &json!({}), "openai-api", "fixture", "error",
             err.usage.as_deref(), "api", None, 0);
         let row = &ledger::snapshot().unwrap()["recent"][0];
         assert_eq!(row["usage_state"], "partial");

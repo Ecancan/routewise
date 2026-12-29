@@ -128,6 +128,7 @@ pub fn emit(sid: &str, source: &str, kind: &str, detail: Value) {
 
 pub fn emit_until(sid: &str, source: &str, kind: &str, detail: Value, deadline: Option<std::time::Instant>) {
     let Some(detail) = metadata(source, kind, &detail) else { return; };
+    crate::client_progress::emit(source, kind, &detail, next_seq);
     if let Err(e) = commit(sid, file_for(sid), source, kind, detail, deadline) {
         storage::JOURNAL_WRITE.record(e);
     }
