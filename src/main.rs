@@ -32,6 +32,7 @@ mod install;
 mod ledger;
 mod live_events;
 mod storage;
+mod swarm_scheduler;
 mod management;
 mod matrix;
 mod paths;
