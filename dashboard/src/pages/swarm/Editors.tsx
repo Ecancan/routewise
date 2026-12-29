@@ -101,8 +101,18 @@ function ClientForm({ current, client, swarm, select, save, remove, busy }: Edit
   const [enabled, setEnabled] = useState(client?.enabled ?? false)
   const [agents, setAgents] = useState(client?.agents ?? [])
   const [graphs, setGraphs] = useState(client?.orchestrations ?? [])
-  return <form onSubmit={e => { e.preventDefault(); void save(recordPath('clients', current || id), { enabled, agents, orchestrations: graphs }, () => select(id)) }}><fieldset className="space-y-3" disabled={busy}>
+  const [integration, setIntegration] = useState<NonNullable<Client['integration']> | ''>(client?.integration ?? '')
+  const sync = integration === 'hermes' || integration === 'opencode'
+  return <form onSubmit={e => { e.preventDefault(); void save(recordPath('clients', current || id), { enabled, agents, orchestrations: graphs, ...(integration && { integration }) }, () => select(id)) }}><fieldset className="space-y-3" disabled={busy}>
     <label className="block text-sm">Client ID<Input required pattern={idPattern} value={id} readOnly={!!current} onChange={e => setId(e.target.value)} /></label>
+    <label className="block text-sm">Client integration<select className={selectClass} value={integration} onChange={e => setIntegration(e.target.value as typeof integration)}>
+      <option value="">Generic Chat Completions</option><option value="hermes">Hermes</option><option value="opencode">OpenCode</option><option value="codex">Codex (MCP)</option><option value="claude">Claude Code (MCP)</option>
+    </select></label>
+    <div className="space-y-1 rounded border p-3 text-sm">
+      <p>{sync ? 'Generate a fresh config fragment from the bearer catalog. Review it before merging into a client config.' : integration ? 'Use the repository stdio MCP example. Routewise is an explicit tool call, not the native model provider.' : 'Fetch the current bearer catalog, then send the exact model ID or auto.'}</p>
+      <code className="break-all">node integrations/swarm/client.mjs {sync ? `sync ${integration}` : integration ? 'mcp' : 'models'}</code>
+      <p className="text-muted-foreground">Setup hint only. No credentials are stored, no sync runs from the browser, and this selection does not alter grants or routing.</p>
+    </div>
     <label className="block text-sm"><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /> Client enabled</label>
     <fieldset><legend>Agent grants</legend><Choices ids={Object.keys(swarm.agents)} chosen={agents} onChange={setAgents} /></fieldset>
     <fieldset><legend>Orchestration grants</legend><Choices ids={Object.keys(swarm.orchestrations)} chosen={graphs} onChange={setGraphs} /></fieldset>

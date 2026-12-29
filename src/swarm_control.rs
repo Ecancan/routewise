@@ -181,9 +181,14 @@ pub(crate) fn validate_config(cfg: &Value) -> Check {
                     "agents" => agent(record)?,
                     "orchestrations" => dag(swarm, record)?,
                     "clients" => {
-                        fields(object(record)?, &["owner", "enabled", "agents", "orchestrations"])?;
+                        fields(object(record)?, &["owner", "enabled", "agents", "orchestrations", "integration"])?;
                         let email = owner(record)?;
                         required_bool(record, "enabled")?;
+                        if let Some(v) = record.get("integration") {
+                            if !matches!(v.as_str(), Some("hermes" | "opencode" | "codex" | "claude")) {
+                                return Err("unknown client integration");
+                            }
+                        }
                         for k in ["agents", "orchestrations"] {
                             if let Some(ids) = record.get(k) { references(swarm, ids, k, email)?; }
                         }

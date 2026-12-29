@@ -31,7 +31,7 @@ Record IDs use 1–64 ASCII letters, digits, `-`, `_`, and are unique within eac
 | `agents/{id}` | `{ "role": "worker", "model": "auto", "rule": "Plain text or Markdown" }`. Roles: `orchestrator`, `worker`, `reviewer`. Model: `auto`, known profile, or syntactically valid `provider/model`. The first rule is required; later PUTs may omit it to retain history. Distinct content appends a server-numbered `{version,content}` entry to `rules` (up to 64 versions, 16 KiB each); submitting the current text again does not append. To restore old text, submit it as a new version. Deleting the record deletes its history. |
 | `orchestrations/{id}` | `{ "nodes": {"start":"agent1","done":"agent2"}, "edges":[["start","done"]] }`. Nodes reference agent IDs; edges point from prerequisite to dependent. Cycles, missing nodes, and duplicate edges are rejected. |
 | `scheduler` | Optional overrides for `max_concurrent`, `root_reserve`, `max_queue`, `queue_timeout_ms`, `agent`, `swarm`, `providers`. `agent` and `swarm` accept `max_tokens`, `max_cost_microusd`, `max_depth`; provider entries accept `max_concurrent`, `requests_per_minute`, `cooldown_ms`. Amounts are integers; 1 USD = 1,000,000 micro-USD. Missing fields use scheduler defaults. |
-| `clients/{id}` | `{ "enabled": true, "agents": ["agent1"], "orchestrations": ["graph1"] }`. The two reference lists are optional. No bearer/key field is accepted. |
+| `clients/{id}` | `{ "enabled": true, "agents": ["agent1"], "orchestrations": ["graph1"], "integration": "hermes" }`. The two reference lists and `integration` are optional. Supported setup hints: `hermes`, `opencode`, `codex`, and `claude`. The hint does not alter authorization or routing. No bearer/key field is accepted. |
 
 ## Scoped inference
 

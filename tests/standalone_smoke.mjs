@@ -1,7 +1,7 @@
 // Run the real binary against isolated mock APIs or a fake CLI, without Hermes.
 // Run: `cargo build --release && node --test tests/standalone_smoke.mjs`
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { Readable } from 'node:stream'
@@ -15,6 +15,15 @@ import { dashboardEnv, dashboardSession, waitForRoutewise } from './dashboard_fi
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const BIN = process.env.ROUTEWISE_BIN || join(ROOT, 'target/release/routewise')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+function runClient(origin, key, args, body) {
+  return new Promise((resolve, reject) => {
+    const proc = execFile(process.execPath, [join(ROOT, 'integrations/swarm/client.mjs'), ...args], {
+      env: { ROUTEWISE_BASE_URL: origin, ROUTEWISE_API_KEY: key },
+    }, (err, stdout, stderr) => err ? reject(new Error(stderr)) : resolve({ stdout, stderr }))
+    proc.stdin.end(body === undefined ? undefined : JSON.stringify(body))
+  })
+}
 
 function startMock({ failModel, accountModels } = {}) {
   const seen = []
@@ -137,7 +146,8 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
     assert.equal(response.status, 200)
     return response.json()
   }
-  return { ask, models, stop, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8') }
+  const client = (args, body) => runClient(`http://127.0.0.1:${port}`, token, args, body)
+  return { ask, models, client, stop, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8') }
 }
 
 test('shared admission survives disconnect, enforces budget and ranks seven profiles', async t => {
@@ -201,10 +211,12 @@ test('runtime profiles, scoped grants and actual reviewer linkage', async t => {
   assert.equal((await rw.ask({model:'auto-quality',metadata:{agent_id:'lead'}})).status,403)
   const headers={authorization:`Bearer ${secret}`,'content-type':'application/json'}
   const call = metadata => fetch(rw.origin+'/v1/chat/completions',{method:'POST',headers,body:JSON.stringify({model:'auto-quality',messages:[{role:'user',content:'hello'}],metadata})})
-  const root = await call({agent_id:'lead'})
-  assert.equal(root.status,200)
-  const swarm_id = root.headers.get('x-routewise-swarm')
-  assert.ok(swarm_id)
+  const { stdout, stderr } = await runClient(rw.origin, secret, ['chat', '--show-swarm-id'], {
+    model: 'auto-quality', messages: [{ role: 'user', content: 'hello' }], metadata: { agent_id: 'lead' },
+  })
+  assert.equal(JSON.parse(stdout).model, 'auto-quality')
+  assert.match(stderr, /^X-Routewise-Swarm: [0-9a-f]{32}\n$/)
+  const swarm_id = stderr.trim().split(': ')[1]
   const child = {agent_id:'check',swarm_id,parent_agent_id:'lead'}
   for (const bad of [{depth:0},{priority:1},{role:'orchestrator'},{parent_agent_id:'unknown'},{rule_version:2},{swarm_id:'fake'},{subscription_only:true}]) assert.ok(!(await call({...child,...bad})).ok)
   assert.equal((await call(child)).status,200)
@@ -252,6 +264,7 @@ test('authenticated Matrix discovery, strict direct calls and unchanged Auto', a
   const listing = JSON.parse(raw)
   assert.equal(listing.object, 'list')
   assert.deepEqual(listing.data.map(m => m.id), ['auto', 'auto-fast', failed, id])
+  assert.deepEqual(JSON.parse((await rw.client(['models'])).stdout), listing)
   assert.deepEqual((await (await rw.models('?provider=openai-api&tools=true')).json()).data, [])
   for (const model of [denied, 'unknown', 'openai-api/org/not-in-matrix']) assert.equal((await rw.ask({ model })).status, 404)
   assert.equal((await rw.ask({ model: id, modalities: ['audio'] })).status, 400)
@@ -268,10 +281,8 @@ test('authenticated Matrix discovery, strict direct calls and unchanged Auto', a
   assert.equal((await direct.json()).model, id)
   assert.equal(mock.seen[0].body.model, 'org/nested/model-v1')
   for (const field of ['models', 'swarm_id', 'metadata']) assert.equal(field in mock.seen[0].body, false)
-  const streaming = await rw.ask({ model: id, stream: true })
-  assert.equal(streaming.status, 200)
-  assert.match(streaming.headers.get('content-type'), /text\/event-stream/)
-  const frames = (await streaming.text()).trim().split('\n\n').map(s => s.slice(6))
+  const streaming = await rw.client(['chat'], { model: id, messages: [{ role: 'user', content: 'Say hi' }], stream: true })
+  const frames = streaming.stdout.trim().split('\n\n').map(s => s.slice(6))
   assert.equal(frames.pop(), '[DONE]')
   assert.equal(JSON.parse(frames[0]).model, id)
   assert.equal(mock.seen[1].body.stream, true)
