@@ -19,7 +19,8 @@ const info = { machine: 'Fixture router', hostname: 'localhost', matrix: {}, ses
 const integrations = { openrouter: { label: 'OpenRouter', signed_in: true, state: 'key_verified' } }
 const secret = 'fixture-private-message'
 
-function fixture(matrixStarted = true, routingMode = config.routing_mode) {
+function fixture(matrixStarted = true, routingMode = config.routing_mode, routes: Record<string, unknown> = {}) {
+  let saved = { ...config, routes, routing_mode: routingMode }
   let rejectWrite = true
   let readFails = false
   const writes: { path: string; body: Record<string, unknown> }[] = []
@@ -29,7 +30,10 @@ function fixture(matrixStarted = true, routingMode = config.routing_mode) {
     if (body) {
       writes.push({ path, body })
       if (rejectWrite) return response({ error: { message: secret } }, 422)
-      if (path === '/api/config') return response({ status: 'updated', config: { ...config, ...body } })
+      if (path === '/api/config') {
+        saved = { ...saved, ...body }
+        return response({ status: 'updated', config: saved })
+      }
       if (path === '/api/system') return response({ ...info, machine: body.machine })
       if (path === '/api/matrix/refresh') return response({ started: matrixStarted, matrix_refresh_running: matrixStarted })
       if (path === '/api/account/password') return response({ status: 'password_changed', user })
@@ -38,7 +42,8 @@ function fixture(matrixStarted = true, routingMode = config.routing_mode) {
       if (path === '/api/integrations/openrouter') return response(body.remove ? { status: 'removed' } : { status: 'saved', verified: true })
     }
     if (path === '/api/me') return response(user)
-    if (path === '/api/config') return response({ ...config, routing_mode: routingMode })
+    if (path === '/api/config') return response(saved)
+    if (path === '/api/orchestration/options') return response({ administrator: true, models: ['opencode-go/family/first', 'opencode-go/family/second', 'openrouter/paid'], subscription_candidates: subscriptionChoices })
     if (readFails) return response({ error: { message: secret } }, 503)
     if (path === '/api/users') return response({ users: [user, { ...user, email: 'other@example.test' }] })
     if (path === '/api/system') return response(info)
@@ -61,8 +66,63 @@ function show(Page: React.ComponentType) {
   function SignedInPage() {
     return useSession().status === 'signed_in' ? <Page /> : null
   }
-  render(<SessionProvider><ConfigProvider><SignedInPage /></ConfigProvider><Toaster /></SessionProvider>)
+  return render(<SessionProvider><ConfigProvider><SignedInPage /></ConfigProvider><Toaster /></SessionProvider>)
 }
+
+const subscriptionChoices = [
+  { provider: 'opencode-go', model: 'family/first', credential: 'opencode-go' },
+  { provider: 'opencode-go', model: 'family/second', credential: 'opencode-go' },
+]
+
+it('saves exact catalog selections in priority order and retains unavailable entries across reload and mode changes', async () => {
+  const scroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
+  onTestFinished(() => {
+    if (scroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', scroll)
+    else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+  })
+  const previous = { provider: 'anthropic', model: 'claude-older', credential: 'older-seat' }
+  const api = fixture(true, 'legacy', { subscription: [previous] })
+  api.allow()
+  const user = userEvent.setup()
+  const view = show(RoutingPage)
+  const choose = async (label: string, name: string) => {
+    const picker = await screen.findByRole('combobox', { name: label })
+    await waitFor(() => expect(picker).toBeEnabled())
+    picker.focus()
+    await user.keyboard('{Enter}')
+    expect(screen.queryByRole('option', { name: 'openrouter/paid' })).not.toBeInTheDocument()
+    const option = await screen.findByRole('option', { name })
+    option.focus()
+    await user.keyboard('{Enter}')
+  }
+  await screen.findByRole('combobox', { name: 'Route 1' })
+  expect(screen.getByRole('button', { name: 'Remove anthropic/claude-older' })).toBeDisabled()
+  await choose('Add route', 'opencode-go/family/first')
+  await choose('Route 2', 'opencode-go/family/second')
+  expect(screen.getByRole('list', { name: 'Subscription priority' }).children).toHaveLength(2)
+  await choose('Add route', 'opencode-go/family/first')
+  await user.click(screen.getByRole('button', { name: 'Move opencode-go/family/second up' }))
+  const changeMode = async (name: string) => {
+    screen.getByRole('combobox', { name: 'Routing mode' }).focus()
+    await user.keyboard('{Enter}')
+    screen.getByRole('option', { name }).focus()
+    await user.keyboard('{Enter}')
+  }
+  await changeMode('Subscription pool')
+  expect(screen.queryByRole('heading', { name: 'Fixed routes' })).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Save changes' }))
+  await outcome('Saved')
+  const expected = [subscriptionChoices[1], previous, subscriptionChoices[0]]
+  expect(api.writes[0].body).toMatchObject({ routing_mode: 'subscription_pool', routes: { subscription: expected } })
+  view.unmount()
+  show(RoutingPage)
+  await screen.findByText('Subscription pool')
+  await changeMode('Fixed routes')
+  const priority = within(screen.getByRole('list', { name: 'Subscription priority' }))
+  expect(priority.getAllByRole('listitem').map(row => row.querySelector('code')?.textContent)).toEqual(['opencode-go/family/second', 'anthropic/claude-older', 'opencode-go/family/first'])
+  expect(priority.getByText('Not in eligible catalog')).toBeVisible()
+})
 
 async function outcome(title: string) {
   const notice = await waitFor(() => {
@@ -77,7 +137,7 @@ async function outcome(title: string) {
 it('shows Fixed routes for the legacy configuration value', async () => {
   fixture(true, 'legacy')
   show(RoutingPage)
-  expect(await screen.findByText('Fixed routes')).toBeVisible()
+  expect(await screen.findByRole('heading', { name: 'Fixed routes' })).toBeVisible()
 })
 
 it.each([

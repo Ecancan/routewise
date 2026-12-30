@@ -529,6 +529,8 @@ pub fn pool_mode(cfg: &Value) -> bool {
     util::get_str(cfg, "routing_mode") == Some("subscription_pool")
 }
 
+pub(crate) use orchestration_direct::fixed_subscription_candidates;
+
 /// Name the credential as `hermes auth list` / auth_health know it.
 pub fn pool_credential(cfg: &Value, provider: &str) -> String {
     let pool_subs = util::get(util::get(cfg, "pool"), "subscriptions");
@@ -958,6 +960,7 @@ fn decision_chat_fn(
 pub fn choose_route(
     body: &Value,
     client_only: bool,
+    fixed: bool,
     states: &mut Map<String, Value>,
     cfg: &Value,
     key: &str,
@@ -985,7 +988,7 @@ pub fn choose_route(
         .map(|n| n as i64)
         .unwrap_or(0);
     let failure_signal = !latest.trim().is_empty() && is_failure_signal(&latest);
-    if let Some(p) = &prior {
+    if let Some(p) = prior.as_ref().filter(|p| !fixed && p["decision"]["fixed_subscription"] != true) {
         if (users.is_empty() || Some(latest.as_str()) == util::get_str(p, "last_user"))
             && !failure_signal
         {
@@ -994,6 +997,9 @@ pub fn choose_route(
     }
     // A tool-only continuation belongs to the last decision.
     if latest.trim().is_empty() {
+        if fixed {
+            return Ok(json!({"route":"subscription","reason":"no_text","fixed_subscription":true}));
+        }
         let (route, _) = router::pick_subscription(cfg, None)?;
         let decision = json!({"route": "subscription", "provider": route["provider"], "model": route["model"],
                               "reason": "no_text", "failure_count": 0});
@@ -1021,6 +1027,13 @@ pub fn choose_route(
     let tools = tools_required(body);
     let credits: &dyn Fn(&str) -> Result<f64, Failure> = &router::openrouter_balance;
     let chat: router::ChatFn<'_> = &decision_chat_fn;
+    let selection = if !fixed {
+        router::SubscriptionSelection::Legacy
+    } else if orchestration_direct::active_auto_pool(cfg) {
+        router::SubscriptionSelection::FixedPool
+    } else {
+        router::SubscriptionSelection::Fixed
+    };
     let mut decision = router::resolve(
         &latest,
         sid,
@@ -1031,6 +1044,7 @@ pub fn choose_route(
         &mut cap,
         Some(chat),
         Some(flow),
+        selection,
     )?;
     if failure_signal {
         prior_failure_count += 1;
@@ -1110,7 +1124,10 @@ pub fn choose_route(
                 decision["model_reason"] = json!(r);
             }
         }
-    } else if images.required() {
+    } else if fixed && (decision["route"] == "subscription"
+        || (decision["route"] == "budget" && cfg["fallback_free_only"] == true)) {
+        // Exact seats and verified-free models have their own selectors.
+    } else if images.required() && !fixed {
         // Legacy: validate the selected catalog model or fixed seat, then try
         // compatible configured subscriptions before falling back to budget.
         let rows = matrix_rows(cfg).unwrap_or_default();
@@ -1165,13 +1182,15 @@ pub fn choose_route(
                     LOG,
                     "OpenRouter catalog unavailable ({}); using subscription", e.type_name
                 );
-                let (route, _) = router::pick_subscription(cfg, None)?;
                 decision["route"] = json!("subscription");
-                decision["provider"] = route["provider"].clone();
-                decision["model"] = route["model"].clone();
                 decision["model_reason"] = json!("catalog_unavailable");
-                let (m, _) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap, Some(flow))?;
-                decision["model"] = json!(m);
+                if !fixed {
+                    let (route, _) = router::pick_subscription(cfg, None)?;
+                    decision["provider"] = route["provider"].clone();
+                    decision["model"] = route["model"].clone();
+                    let (m, _) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap, Some(flow))?;
+                    decision["model"] = json!(m);
+                }
             }
         }
     }
@@ -1185,7 +1204,10 @@ pub fn choose_route(
     } else {
         0
     });
-    if images.required() {
+    if fixed && decision["route"] == "subscription" {
+        decision["fixed_subscription"] = json!(true);
+        decision["model_reason"] = json!("fixed_priority");
+    } else if images.required() {
         let rows = matrix_rows(cfg).unwrap_or_default();
         if !client_only {
             let delegated = delegate_to_claude_worker(decision.clone(), cfg);
@@ -1524,6 +1546,7 @@ fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T
 /// Shared inputs for executing one decided request.
 struct Exec<'a> {
     operation:&'a std::cell::RefCell<crate::orchestration_scheduler::Operation>,
+    app: Option<&'a App>,
     cfg: &'a Value,
     key: &'a str,
     body: &'a Value,
@@ -1536,6 +1559,7 @@ impl Exec<'_> {
     /// finally degrading to the budget route. `Ok(None)` when OpenRouter already replied.
     fn run_subscription(&self, mut decision: Value, client_only: bool) -> Result<Option<Value>, Failure> {
         let cfg = self.cfg;
+        let fixed = decision["fixed_chain"] == true;
         let images = Images::new(self.body);
         let rows = if images.required() {
             matrix_rows(cfg)?
@@ -1562,7 +1586,7 @@ impl Exec<'_> {
             }
             // Vendor CLI missing or signed out: an API key for the same vendor serves the seat.
             let seat = s(&decision, "provider").to_string();
-            if let Some(api) = providers::effective(&seat) {
+            if let Some(api) = (!fixed).then(|| providers::effective(&seat)).flatten() {
                 decision["provider"] = json!(api);
                 decision["model_reason"] = json!(format!("api_key_for_{}", seat));
             }
@@ -1600,6 +1624,11 @@ impl Exec<'_> {
             let bound = admission::reserve(body, &provider, covered, row);
             let mut operation = self.operation.borrow_mut();
             let send = admission::begin(&mut operation, self.sink, &provider, bound)?;
+            if fixed && self.app.is_some_and(|app| orchestration_direct::fixed_policy_changed(cfg, &app.cfg())) {
+                self.sink.error(403, "Routing policy changed");
+                self.turn.flow.end("error");
+                return Ok(None);
+            }
             let mut executed = None;
             let mut reported = String::new();
             let mut replayed = false;
@@ -1634,6 +1663,13 @@ impl Exec<'_> {
                     with_heartbeat(body, self.sink, &self.turn.sid, || {
                         subscription_completion(&provider, &model, body, Some(&self.turn.sid))
                     })?
+                } else if custom::is_custom_id(&provider) && fixed {
+                    let reply = custom::complete(cfg, &provider, &model, body)?;
+                    if reply["model"] != model {
+                        return Err(Failure::runtime("Upstream model differs from fixed selection")
+                            .with_usage(reply["usage"].clone()));
+                    }
+                    reply
                 } else if custom::is_custom_id(&provider) {
                     with_heartbeat(body, self.sink, &self.turn.sid, || {
                         custom::complete(cfg, &provider, &model, body)
@@ -1650,7 +1686,7 @@ impl Exec<'_> {
             // already be open for router heartbeats, not model content.
             let retry = !self.sink.disconnected() && result.as_ref().is_err_and(|e| {
                 admission::safe(e) && (!self.sink.sse_open() || e.kind == Kind::WorkerNotStarted)
-            });
+            }) && (!fixed || candidates.len() > 1 || decision["fixed_pool"] != true);
             if result.is_err() {
                 self.turn.flow.result(&provider, &reported, if self.sink.disconnected() { "stopped" } else { "error" });
             }
@@ -1704,11 +1740,15 @@ impl Exec<'_> {
                 tried.push(CLAUDE_POOL_PROVIDER.into());
                 tried.push(claude_worker::PROVIDER.into());
             }
-            let remaining: Vec<&Value> = candidates
-                .iter()
-                .filter(|c| !tried.iter().any(|t| t == s(c, "provider")))
-                .collect();
+            if fixed {
+                candidates.retain(|c| !(c["provider"] == decision["provider"] && c["model"] == model));
+            }
             let free_only = util::get(cfg, "fallback_free_only") == &Value::Bool(true);
+            let mut remaining: Vec<&Value> = candidates
+                .iter()
+                .filter(|c| fixed || !tried.iter().any(|t| t == s(c, "provider")))
+                .filter(|c| !free_only || orchestration_direct::subscription_retry(cfg, s(c, "provider")))
+                .collect();
             let budget = util::get(util::get(cfg, "routes"), "budget");
             let target = match remaining.first() {
                 Some(c) => format!("{}/{}", s(c, "provider"), s(c, "model")),
@@ -1734,10 +1774,14 @@ impl Exec<'_> {
                 .map(|c| QUOTA_STATUS_CODES.contains(&c))
                 .unwrap_or(false)
             {
-                auth_health::record_failure(
-                    &pool_credential(cfg, &provider),
+                let credential = if fixed { s(&decision, "credential").to_string() } else { pool_credential(cfg, &provider) };
+                let health = auth_health::record_failure(
+                    &credential,
                     pool::backoff_from_error(&exc, auth_health::AUTH_FAIL_BACKOFF),
                 );
+                if fixed {
+                    remaining.retain(|c| auth_health::is_available(s(c, "credential"), &health));
+                }
             }
             if exc.kind == Kind::WorkerOutcomeUnknown {
                 // Keep the upstream status for cooldowns, but don't invite SDK
@@ -1772,6 +1816,7 @@ impl Exec<'_> {
                         ("provider", next["provider"].clone()),
                         ("model", next["model"].clone()),
                         ("reason", json!("quota_exhausted_failover")),
+                        ("credential", next["credential"].clone()),
                         ("model_reason", json!(format!("failover_from_{}", provider))),
                     ],
                 );
@@ -1793,6 +1838,8 @@ impl Exec<'_> {
                 }
                 continue;
             }
+            if fixed && decision["fixed_pool"] == true { return Err(exc); }
+            if fixed { orchestration_direct::fixed_budget_eligible(cfg, self.key)?; }
             warn!(
                 LOG,
                 "All subscription credentials exhausted/failed ({}: {}); degrading to budget route",
@@ -1830,7 +1877,7 @@ impl Exec<'_> {
                 decision["model"] = json!(model);
                 decision["model_reason"] = json!(reason);
             }
-            let degraded = Exec { operation:self.operation, cfg: self.cfg, key: self.key, body, turn: self.turn, sink: self.sink };
+            let degraded = Exec { body, ..*self };
             self.turn.flow.fallback(s(&decision, "provider"), s(&decision, "model"),
                 s(&decision, "route"), s(&decision, "reason"));
             degraded.openrouter(decision)?;
@@ -2010,7 +2057,9 @@ impl Exec<'_> {
             outbound.insert("stream_options".into(), Value::Object(opts));
         }
         let outbound = Value::Object(outbound);
-        let req = Request::new("https://openrouter.ai/api/v1/chat/completions", 180.0).bearer(key).no_redirects();
+        let base = credentials::base_url(credentials::Api::OpenRouter);
+        let endpoint = format!("{base}/chat/completions");
+        let req = Request::new(&endpoint, 180.0).bearer(key).no_redirects();
         let covered = decision["free_only"] == true;
         // Alternate models and charged plugins are not priced by a single model row.
         let rows = if !covered && ["models", "route", "plugins"].iter().all(|k| outbound[*k].is_null()) {
@@ -2335,12 +2384,12 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: &crate::
     // Explicit model lists must constrain every executable target before ranking.
     if requested != "auto" || scope.is_some() || subscription || !scoped.unrestricted_models() {
         let turn = Turn { flow, sid, turn_id, client, eval_ctx: None };
-        let result = orchestration_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None,Some((scoped, Some(req))));
-
+        let result = orchestration_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None,Some((scoped, Some(req))),None);
         if result.is_err() { turn.flow.end(if sink.disconnected() { "stopped" } else { "error" }); }
         return result;
     }
-    if client_only && !client_routes(&mut cfg) {
+    let fixed = orchestration_direct::fixed_auto(&cfg);
+    if client_only && !fixed && !client_routes(&mut cfg) {
         sink.error(400, claude_worker::CLIENT_ONLY);
         flow.end("error");
         return Ok(());
@@ -2352,9 +2401,16 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: &crate::
         // Lazy matrix refresh: a stale matrix is rebuilt in the background.
         matrix::maybe_refresh(&cfg, &key);
         let mut states = app.states.lock().unwrap_or_else(|e| e.into_inner());
-        choose_route(&body, client_only, &mut states, &cfg, &key, &sid, &turn_id, &client, &flow)
+        choose_route(&body, client_only, fixed, &mut states, &cfg, &key, &sid, &turn_id, &client, &flow)
             .inspect_err(|_| flow.end("error"))?
     };
+    if decision["fixed_subscription"] == true {
+        let turn = Turn { flow, sid, turn_id, client, eval_ctx };
+        let result = orchestration_direct::chat(app, &cfg, &turn, &body, "auto", client_only,
+            sink, None, false, None, None, Some(&decision));
+        if result.is_err() { turn.flow.end(if sink.disconnected() { "stopped" } else { "error" }); }
+        return result;
+    }
     flow.routed(s(&decision, "provider"), s(&decision, "model"), s(&decision, "route"), s(&decision, "reason"));
     if matches!(s(&decision, "reason"), "free_fallback" | "all_subscriptions_unavailable" | "all_subscriptions_cooling_down") {
         flow.fallback(s(&decision, "provider"), s(&decision, "model"), s(&decision, "route"), s(&decision, "reason"));
@@ -2404,6 +2460,7 @@ fn execute_auto(app: &App, cfg: &Value, key: &str, body: &Value, turn: &Turn,
     let operation=std::cell::RefCell::new(admission::open(&root)?);
     let exec = Exec {
         operation:&operation,
+        app: Some(app),
         cfg,
         key,
         body,
@@ -2424,9 +2481,11 @@ fn execute_auto(app: &App, cfg: &Value, key: &str, body: &Value, turn: &Turn,
         }
         return exec.openrouter(decision);
     }
-    let Some(payload) = exec.run_subscription(decision, client_only)? else {
+    let fixed = decision["fixed_chain"] == true;
+    let Some(mut payload) = exec.run_subscription(decision, client_only)? else {
         return Ok(());
     };
+    if fixed { payload["model"] = json!("auto"); }
     if !util::truthy(util::get(body, "stream")) {
         sink.send_json(200, &payload);
         return Ok(());
@@ -2649,7 +2708,7 @@ printf '%s\n' '{"type":"result","result":"ok","usage":{"input_tokens":5,"output_
         let sched=crate::orchestration_scheduler::Scheduler::new(Default::default(),crate::orchestration_runtime::providers(&cfg)).unwrap();
         let fresh=||admission::open(&sched.new_orchestration().unwrap()).unwrap();
         let op=std::cell::RefCell::new(fresh());
-        let exec = Exec { operation:&op,cfg: &cfg, key: "", body: &body, turn: &turn, sink: &sink };
+        let exec = Exec { operation:&op,app:None,cfg: &cfg, key: "", body: &body, turn: &turn, sink: &sink };
         let worker = json!({"provider":"claude-code","model":"claude-test"});
         // Failed after reported usage: never silently replay on another worker.
         assert!(exec.run_subscription(json!({"provider":"openai-codex","model":"gpt-test",

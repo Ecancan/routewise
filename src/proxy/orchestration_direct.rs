@@ -1,5 +1,4 @@
-//! Exact-model inference. This module cannot call Auto selection, its fallback
-//! loop, or provider transport resolution. Each accepted request gets one attempt.
+//! Exact-model inference for direct, profile and fixed priority routes.
 use super::admission;
 use super::orchestration_catalog::{self, Target, Transport};
 use super::{
@@ -7,9 +6,9 @@ use super::{
     Failure, Images, Kind, Request, Sink, Turn,
 };
 use crate::{
-    apikey, claude_worker, codex,
+    apikey, auth_health, claude_worker, codex,
     credentials::{self, Api},
-    custom, go, util,
+    custom, go, pool, util,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, Read};
@@ -335,6 +334,201 @@ impl Attempt<'_> {
     }
 }
 
+fn execution_provider(target: &Target) -> &str {
+    match target.transport {
+        Transport::ClaudeCode => "claude-code",
+        Transport::OpenAi => "openai-api",
+        Transport::AnthropicApi => "anthropic-api",
+        _ => &target.provider,
+    }
+}
+
+fn configured_routes(cfg: &Value) -> &[Value] {
+    let configured = &cfg["routes"]["subscription"];
+    configured
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(configured))
+}
+
+// Older API-only installations use the subscription field for metered endpoints.
+// Preserve their existing path; never relax a mixed subscription list.
+fn fixed_order(cfg: &Value) -> bool {
+    cfg["routing_mode"] == "legacy"
+        && configured_routes(cfg).iter().any(|route| {
+            let provider = s(route, "provider");
+            !provider.is_empty() && subscription_id(cfg, provider)
+        })
+}
+
+fn subscription_id(cfg: &Value, provider: &str) -> bool {
+    if custom::is_custom_id(provider) {
+        custom::find(cfg, provider).is_some_and(|entry| custom::billing(&entry) == "subscription")
+    } else {
+        !matches!(provider, "openai-api" | "anthropic-api" | "openrouter")
+    }
+}
+
+pub(super) fn subscription_retry(cfg: &Value, provider: &str) -> bool {
+    subscription_id(cfg, provider) && crate::providers::effective(provider).is_none()
+}
+
+pub(super) fn fixed_policy_changed(before: &Value, after: &Value) -> bool {
+    [
+        "orchestration",
+        "routes",
+        "routing_mode",
+        "pool",
+        "acp",
+        "claude_worker",
+        "custom_providers",
+        "fallback_free_only",
+        "anthropic_direct",
+    ]
+    .iter()
+    .any(|&field| before[field] != after[field])
+}
+
+pub(super) fn active_auto_pool(cfg: &Value) -> bool {
+    cfg["orchestration"]["profiles"]["auto"].get("active_pool").is_some()
+}
+
+pub(super) fn fixed_auto(cfg: &Value) -> bool {
+    if cfg["routing_mode"] != "legacy" {
+        return false;
+    }
+
+    // Only an absent Matrix permits old unconstrained configs to use legacy Auto.
+    active_auto_pool(cfg)
+        || (fixed_order(cfg)
+            && !std::fs::metadata(super::matrix_path(cfg))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound))
+}
+
+fn fixed_available(cfg: &Value, candidates: Vec<(Target, String)>) -> Vec<(Target, String)> {
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let mut providers: Vec<_> = candidates.iter().map(|(t, _)| t.provider.clone()).collect();
+    providers.sort_unstable();
+    providers.dedup();
+    let limits = super::real_limits(120.0, &providers);
+    let health = auth_health::load();
+    let settings = pool::settings(cfg);
+    let now = util::now();
+    candidates
+        .into_iter()
+        .filter(|(t, credential)| {
+            let used = pool::window_pressure(limits.get(&t.provider), now).0;
+            (t.subscription
+                || t.provider == "openai-codex" && matches!(t.transport, Transport::OpenAi))
+                && pool::pool_family_ok(super::pool_provider(&t.provider), &t.model)
+                && !pool::hard_limited(&settings, used)
+                && (!t.subscription || auth_health::is_available(credential, &health))
+                && auth_health::is_available(execution_provider(t), &health)
+        })
+        .collect()
+}
+
+pub(crate) fn fixed_subscription_candidates(cfg: &Value, key: &str) -> Vec<Value> {
+    let profile = &cfg["orchestration"]["profiles"]["auto"];
+    let candidates = orchestration_catalog::subscription_picker(cfg, key)
+        .into_values()
+        .filter(|t| orchestration_catalog::profile_allows(profile, &t.id))
+        .filter(|t| {
+            let probe = json!({"messages":[{"role":"user","content":"text"}]});
+            crate::acp::select(cfg, execution_provider(t), &probe).is_ok()
+        })
+        .map(|t| {
+            let credential = configured_routes(cfg)
+                .iter()
+                .find(|route| route["provider"] == t.provider && route["model"] == t.model)
+                .and_then(|route| route["credential"].as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| super::pool_credential(cfg, &t.provider));
+            (t, credential)
+        })
+        .collect();
+    fixed_available(cfg, candidates).into_iter().map(|(t, credential)| {
+        json!({"provider":t.provider,"model":t.model,"credential":credential})
+    }).collect()
+}
+
+fn fixed_targets(
+    cfg: &Value,
+    targets: &mut std::collections::BTreeMap<String, Target>,
+) -> Vec<(Target, String)> {
+    let ordered = configured_routes(cfg)
+        .iter()
+        .filter_map(|route| {
+            let provider = s(route, "provider");
+            let model = s(route, "model");
+            let credential = util::str_or(route, "credential", provider);
+            let id = format!("{provider}/{model}");
+            targets.remove(&id).map(|t| (t, credential.to_owned()))
+        })
+        .collect();
+    fixed_available(cfg, ordered)
+}
+
+fn fixed_budget(
+    app: &App,
+    cfg: &Value,
+    turn: &Turn,
+    body: &Value,
+    sink: &Sink,
+    key: &str,
+) -> Result<(), Failure> {
+    let budget = &cfg["routes"]["budget"];
+    let mut decision = json!({"route":"budget", "provider":budget["provider"], "model":budget["model"],
+        "reason":"all_subscriptions_unavailable", "model_reason":"fixed_priority_exhausted"});
+    let images = Images::new(body);
+    fixed_budget_eligible(cfg, key)?;
+    if cfg["fallback_free_only"] == true {
+        decision = super::free_fallback(body, &decision, cfg, key, &mut |_| {}, Some(&turn.flow))?;
+    } else if decision["provider"] == "openrouter" {
+        let (model, reason) = super::select_upstream(
+            &images.prompt(String::new()),
+            &decision,
+            cfg,
+            key,
+            super::tools_required(body),
+            &images,
+            &mut |_| {},
+            Some(&turn.flow),
+        )?;
+        decision["model"] = json!(model);
+        decision["model_reason"] = json!(reason);
+    } else {
+        return Err(Failure::runtime("No eligible budget fallback"));
+    }
+    turn.flow.fallback(
+        s(&decision, "provider"),
+        s(&decision, "model"),
+        "budget",
+        s(&decision, "reason"),
+    );
+    let mut outbound = body.clone();
+    if let Some(obj) = outbound.as_object_mut() {
+        for field in ["models", "route", "plugins", "transforms", "provider"] {
+            obj.remove(field);
+        }
+    }
+    super::execute_auto(app, cfg, key, &outbound, turn, sink, decision, false)
+}
+
+pub(super) fn fixed_budget_eligible(cfg: &Value, key: &str) -> Result<(), Failure> {
+    if key.is_empty() {
+        return Err(Failure::runtime("No available budget credential"));
+    }
+    if cfg["fallback_free_only"] != true
+        && !super::router::openrouter_balance(key).is_ok_and(|balance| balance >= super::router::minimum_balance(cfg))
+    {
+        return Err(Failure::runtime("No available budget credit"));
+    }
+    Ok(())
+}
+
 fn canonical(id: &str) -> String {
     id.rsplit('/')
         .next()
@@ -387,6 +581,7 @@ pub(crate) fn chat(
     subscription: bool,
     mut child: Option<&mut crate::orchestration_dag::Child>,
     managed: Option<(&crate::client_tokens::Client, Option<&crate::server::Req>)>,
+    classified: Option<&Value>,
 ) -> Result<(), Failure> {
     let key = app.key();
     let profile = if requested == "auto" {
@@ -399,7 +594,33 @@ pub(crate) fn chat(
     } else {
         requested
     };
-    let policy = orchestration_catalog::enabled_profile(cfg, requested);
+    let named = orchestration_catalog::enabled_profile(cfg, requested);
+    let metered_pool = named.is_some_and(|p| {
+        p["active_pool"]
+            .as_str()
+            .and_then(|id| p["pools"][id]["models"].as_array())
+            .is_some_and(|models| {
+                !models.is_empty()
+                    && models.iter().all(|id| {
+                        id.as_str()
+                            .and_then(|id| id.split_once('/'))
+                            .is_some_and(|(provider, _)| !subscription_id(cfg, provider))
+                    })
+            })
+    });
+    let fixed = if requested == "auto" {
+        classified.is_some() || fixed_auto(cfg)
+    } else {
+        fixed_order(cfg) && named.is_some() && !metered_pool
+    };
+    if fixed && classified.is_none() {
+        crate::matrix::maybe_refresh(cfg, &key);
+    }
+    let policy = if fixed && requested == "auto" {
+        cfg["orchestration"]["profiles"].get("auto")
+    } else {
+        named
+    };
     // Only borrow the ranking formula. Membership always belongs to the requested alias.
     let profile = policy
         .and_then(|p| p["strategy"].as_str())
@@ -412,13 +633,30 @@ pub(crate) fn chat(
     } else {
         (404, "Model not available")
     };
-    let mut best = None;
+    let shared_auto = fixed
+        && requested == "auto"
+        && scope.is_none()
+        && child.is_none()
+        && managed.is_none()
+        && !subscription;
+    let mut targets = if shared_auto {
+        orchestration_catalog::fixed_auto_targets(cfg, &key)
+    } else {
+        orchestration_catalog::targets(cfg, &key, (!ranked).then_some(requested))
+    };
+    let candidates: Vec<_> = if fixed {
+        fixed_targets(cfg, &mut targets)
+    } else {
+        targets.into_values().map(|t| (t, String::new())).collect()
+    };
+    let mut choices = Vec::new();
     let mut high = f64::NEG_INFINITY;
-    for (id, mut t) in orchestration_catalog::targets(cfg, &key, (!ranked).then_some(requested)) {
-        if managed.is_some_and(|(c, _)| !c.allows(&id)) {
+    for (mut t, credential) in candidates {
+        let id = &t.id;
+        if managed.is_some_and(|(c, _)| !c.allows(id)) {
             continue;
         }
-        if policy.is_some_and(|p| !orchestration_catalog::profile_allows(p, &id)) {
+        if policy.is_some_and(|p| !orchestration_catalog::profile_allows(p, id)) {
             continue;
         }
         if child.as_ref().is_some_and(|c| {
@@ -428,7 +666,7 @@ pub(crate) fn chat(
         }) {
             continue;
         }
-        if subscription && !t.subscription
+        if (subscription || named_pool && fixed) && !t.subscription
             || scope
                 .and_then(|r| r.exclude.as_ref())
                 .is_some_and(|m| canonical(m) == canonical(&t.model))
@@ -456,13 +694,35 @@ pub(crate) fn chat(
             reason = (400, e);
             continue;
         }
-        let rank = score(profile, &t);
-        if rank > high {
-            high = rank;
-            best = Some(t)
+        if fixed {
+            if crate::acp::select(cfg, execution_provider(&t), body).is_ok() {
+                choices.push((t, credential));
+            }
+        } else {
+            let rank = score(profile, &t);
+            if rank > high {
+                high = rank;
+                choices.clear();
+                choices.push((t, credential));
+            }
         }
     }
-    let Some(mut target) = best else {
+    let budget_allowed = fixed
+        && requested == "auto"
+        && !named_pool
+        && !subscription
+        && scope.is_none()
+        && child.is_none()
+        && managed.is_none();
+    if choices.is_empty() {
+        if client_only && reason.0 == 400 {
+            sink.error(reason.0, reason.1);
+            turn.flow.end("error");
+            return Ok(());
+        }
+        if budget_allowed {
+            return fixed_budget(app, cfg, turn, body, sink, &key);
+        }
         if let Some(c) = child.as_mut().filter(|_| named_pool) {
             c.error = Some(reason.1);
         }
@@ -472,34 +732,52 @@ pub(crate) fn chat(
         sink.error(reason.0, reason.1);
         turn.flow.end("error");
         return Ok(());
-    };
-    let selected = target.id.clone();
-    target.id = requested.into();
-    let stream = body["stream"] == true;
-    let include_usage = body["stream_options"]["include_usage"] == true;
-    let mut outbound = serde_json::Map::new();
-    for &field in FIELDS {
-        if let Some(value) = body.get(field) {
-            outbound.insert(field.into(), value.clone());
-        }
     }
-    outbound.insert("model".into(), json!(target.model));
-    // Never let metadata, provider routing options, model alternatives, server
-    // tools or upstream plugin controls cross this boundary.
-    let mut attempt = Attempt {
-        target: &target,
-        cfg,
-        body: Value::Object(outbound),
-        stream,
-        sink,
-    };
-    let mut usage = None;
-    let mut actual = target.model.clone();
-    let started = Instant::now();
+    if shared_auto
+        && choices
+            .iter()
+            .any(|(target, _)| !matches!(target.transport, Transport::Custom))
+    {
+        let chain: Vec<_> = choices.into_iter().map(|(target, credential)| {
+            json!({"provider":execution_provider(&target),"model":target.model,
+                "credential":if target.subscription { credential } else { execution_provider(&target).to_owned() }})
+        }).collect();
+        let mut decision = classified.cloned().unwrap_or_else(|| json!({"reason":"fixed_priority"}));
+        for field in ["provider", "model", "credential"] {
+            decision[field] = chain[0][field].clone();
+        }
+        decision["route"] = json!("subscription");
+        decision["model_reason"] = json!("fixed_priority");
+        decision["fixed_chain"] = json!(true);
+        decision["fixed_pool"] = json!(named_pool);
+        decision["alternatives"] = json!(chain);
+        turn.flow.routed(
+            s(&decision, "provider"),
+            s(&decision, "model"),
+            "subscription",
+            s(&decision, "reason"),
+        );
+        let mut outbound = serde_json::Map::new();
+        for &field in FIELDS {
+            if let Some(value) = body.get(field) {
+                outbound.insert(field.into(), value.clone());
+            }
+        }
+        return super::execute_auto(
+            app,
+            cfg,
+            &key,
+            &Value::Object(outbound),
+            turn,
+            sink,
+            decision,
+            client_only,
+        );
+    }
     let root = match scope {
         Some(r) => r.agent.clone(),
-        // Managed Auto uses profile ranking, but is still standalone outside a workflow.
-        None if requested == "auto" && managed.is_some() => {
+        // Fixed routes and managed Auto share the standalone budget outside workflows.
+        None if fixed || (requested == "auto" && managed.is_some()) => {
             super::auto_root(&app.runtime.scheduler, cfg)?
         }
         None => app
@@ -509,186 +787,250 @@ pub(crate) fn chat(
             .map_err(|_| admission::denied())?,
     };
     let mut op = admission::open(&root)?;
-    let provider = if matches!(target.transport, Transport::ClaudeCode) {
-        "claude-code"
-    } else {
-        &target.provider
-    };
-    let (route, reason) = if ranked {
-        (
-            "profile",
-            if named_pool {
-                "named_pool_rank"
-            } else {
-                "profile_rank"
-            },
-        )
-    } else {
-        ("direct", "explicit_model")
-    };
-    if ranked {
-        turn.flow.routed(provider, &target.model, route, reason);
-    }
-    turn.flow.select(provider, &target.model, route, reason);
-    let bound = admission::reserve(
-        &attempt.body,
-        provider,
-        target.free || target.subscription,
-        &target.row,
-    );
-    let Ok(send) = admission::begin(&mut op, sink, provider, bound) else {
-        if let Some(r) = scope {
-            app.runtime.abandon(r)
+    let mut choices = choices.into_iter().peekable();
+    let mut retried = false;
+    while let Some((mut target, credential)) = choices.next() {
+        let selected = target.id.clone();
+        target.id = requested.into();
+        let stream = body["stream"] == true;
+        let include_usage = body["stream_options"]["include_usage"] == true;
+        let mut outbound = serde_json::Map::new();
+        for &field in FIELDS {
+            if let Some(value) = body.get(field) {
+                outbound.insert(field.into(), value.clone());
+            }
         }
-        sink.error(429, "Inference admission denied");
-        turn.flow.end(if sink.disconnected() {
-            "stopped"
-        } else {
-            "error"
-        });
-        return Ok(());
-    };
-    // A queued request must not survive grant revocation or a rule change.
-    if app.cfg()["orchestration"] != cfg["orchestration"] {
-        if let Some(r) = scope {
-            app.runtime.abandon(r);
-        }
-        sink.error(403, "Routing policy changed");
-        return Ok(());
-    }
-    if managed.is_some_and(|(client, req)| {
-        let active = match req {
-            Some(req) => crate::client_tokens::authenticate(req),
-            None => crate::client_tokens::by_principal(&client.principal),
+        outbound.insert("model".into(), json!(target.model));
+        // Never let metadata, provider routing options, model alternatives, server
+        // tools or upstream plugin controls cross this boundary.
+        let mut attempt = Attempt {
+            target: &target,
+            cfg,
+            body: Value::Object(outbound),
+            stream,
+            sink,
         };
-        !active.is_some_and(|c| {
-            c.principal == client.principal
-                && c.allows(requested)
-                && c.allows(&selected)
-                && (req.is_none() || scope.map_or(true, |r| c.agents.contains(&r.id)))
-        })
-    }) {
-        if let Some(r) = scope {
-            app.runtime.abandon(r);
-        }
-        sink.error(403, "Client permissions changed");
-        return Ok(());
-    }
-    if let Some(r) = scope {
-        sink.scope(&r.orchestration);
-    }
-    if let Some(c) = child.as_ref() {
-        if !app.dag.authorize(c, provider, &actual) {
-            sink.error(403, "Run stopped");
-            return Ok(());
-        }
-    }
-    turn.flow.attempt(&target.model);
-    let result = attempt.run(&key, turn, &mut actual, &mut usage);
-    let (reported, status) = if sink.disconnected() {
-        ("", "stopped")
-    } else if result.is_ok() {
-        (actual.as_str(), "complete")
-    } else {
-        ("", "error")
-    };
-    turn.flow.result(provider, reported, status);
-    send.finish(usage.as_ref(), result.as_ref().err(), false)?;
-    let failure = result.as_ref().err();
-    let provider = if matches!(target.transport, Transport::ClaudeCode) {
-        "claude-code"
-    } else {
-        &target.provider
-    };
-    let basis = if matches!(target.transport, Transport::OpenRouter) {
-        super::cost_basis(usage.as_ref())
-    } else if target.subscription {
-        "subscription"
-    } else {
-        "api"
-    };
-    let event = record_inference(
-        scope,
-        turn,
-        &json!({"route":"direct","reason":"explicit_model","model_reason":target.id}),
-        provider,
-        &actual,
-        if failure.is_some() {
-            "error"
-        } else {
-            "complete"
-        },
-        usage
-            .as_ref()
-            .or_else(|| failure.and_then(|e| e.usage.as_deref())),
-        basis,
-        failure.map(|e| {
-            let class = if sink.sse_open() {
-                "stream_interrupted"
-            } else {
-                error_class(e)
-            };
-            (class, class.to_owned())
-        }),
-        elapsed_ms(started),
-    );
-    if let Some(c) = child.as_mut() {
-        c.event = event;
-        c.actual = actual.clone();
-    }
-    if let Some(r) = scope {
-        if let Some(id) = event.filter(|_| result.is_ok() && !sink.disconnected()) {
-            app.runtime.complete(r, id, &actual)
-        }
-        if event.is_none() {
-            turn.flow.end("error");
-            if sink.sse_open() {
-                sink.sse_error("Ledger unavailable")
-            } else {
-                sink.error(503, "Ledger unavailable")
-            }
-            return Ok(());
-        }
-    }
-    match result {
-        Ok(Some(reply)) if !stream => sink.send_json(200, &reply),
-        Ok(Some(reply)) => {
-            sink.open_sse(200);
-            for chunk in stream_chunks(&reply) {
-                write(sink, sse_line(&chunk))?;
-            }
-            if include_usage {
-                write(
-                    sink,
-                    sse_line(
-                        &json!({"id":reply["id"],"object":"chat.completion.chunk","created":reply["created"],
-                    "model":target.id,"choices":[],"usage":reply["usage"]}),
-                    ),
-                )?;
-            }
-            write(sink, b"data: [DONE]\n\n".to_vec())?;
-        }
-        Ok(None) => {
-            write(sink, b"data: [DONE]\n\n".to_vec())?;
-        }
-        Err(_) if sink.sse_open() => sink.sse_error("Direct upstream stream interrupted"),
-        Err(e) => {
-            let status = match e.status {
-                Some(code @ (400 | 402 | 413 | 422 | 429 | 503 | 504)) => code,
-                _ if e.kind == Kind::Timeout => 504,
-                _ => 502,
-            };
-            sink.error(
-                status,
-                if matches!(target.transport, Transport::ClaudeCode)
-                    && e.kind != Kind::WorkerNotStarted
-                {
-                    super::WORKER_WARNING
+        let mut usage = None;
+        let mut actual = target.model.clone();
+        let started = Instant::now();
+        let provider = execution_provider(&target);
+        let (route, reason) = if fixed {
+            ("subscription", "fixed_priority")
+        } else if ranked {
+            (
+                "profile",
+                if named_pool {
+                    "named_pool_rank"
                 } else {
-                    "Direct upstream request failed"
+                    "profile_rank"
                 },
-            );
+            )
+        } else {
+            ("direct", "explicit_model")
+        };
+        if retried {
+            turn.flow
+                .fallback(provider, &target.model, route, "quota_exhausted_failover");
+        } else if ranked {
+            turn.flow.routed(provider, &target.model, route, classified.map_or(reason, |d| s(d, "reason")));
         }
+        turn.flow.select(provider, &target.model, route, reason);
+        let bound = admission::reserve(
+            &attempt.body,
+            provider,
+            target.free || target.subscription,
+            &target.row,
+        );
+        let Ok(send) = admission::begin(&mut op, sink, provider, bound) else {
+            if let Some(r) = scope {
+                app.runtime.abandon(r)
+            }
+            sink.error(429, "Inference admission denied");
+            turn.flow.end(if sink.disconnected() {
+                "stopped"
+            } else {
+                "error"
+            });
+            return Ok(());
+        };
+        // A queued request must not survive grant revocation or a rule change.
+        let current = app.cfg();
+        if current["orchestration"] != cfg["orchestration"]
+            || (fixed && fixed_policy_changed(cfg, &current))
+        {
+            if let Some(r) = scope {
+                app.runtime.abandon(r);
+            }
+            sink.error(403, "Routing policy changed");
+            return Ok(());
+        }
+        if managed.is_some_and(|(client, req)| {
+            let active = match req {
+                Some(req) => crate::client_tokens::authenticate(req),
+                None => crate::client_tokens::by_principal(&client.principal),
+            };
+            !active.is_some_and(|c| {
+                c.principal == client.principal
+                    && c.allows(requested)
+                    && c.allows(&selected)
+                    && (req.is_none() || scope.map_or(true, |r| c.agents.contains(&r.id)))
+            })
+        }) {
+            if let Some(r) = scope {
+                app.runtime.abandon(r);
+            }
+            sink.error(403, "Client permissions changed");
+            return Ok(());
+        }
+        if let Some(r) = scope {
+            sink.scope(&r.orchestration);
+        }
+        if let Some(c) = child.as_ref() {
+            if !app.dag.authorize(c, provider, &actual, retried) {
+                sink.error(403, "Run stopped");
+                return Ok(());
+            }
+        }
+        turn.flow.attempt(&target.model);
+        let result = attempt.run(&key, turn, &mut actual, &mut usage);
+        let (reported, status) = if sink.disconnected() {
+            ("", "stopped")
+        } else if result.is_ok() {
+            (actual.as_str(), "complete")
+        } else {
+            ("", "error")
+        };
+        turn.flow.result(provider, reported, status);
+        let failure = result.as_ref().err();
+        if let Some(error) = failure.filter(|_| fixed) {
+            if error
+                .status
+                .is_some_and(|code| super::QUOTA_STATUS_CODES.contains(&code))
+            {
+                let health = auth_health::record_failure(
+                    &credential,
+                    pool::backoff_from_error(error, auth_health::AUTH_FAIL_BACKOFF),
+                );
+                while choices
+                    .peek()
+                    .is_some_and(|(_, binding)| !auth_health::is_available(binding, &health))
+                {
+                    choices.next();
+                }
+            }
+        }
+        let retry = fixed
+            && !sink.disconnected()
+            && !sink.sse_open()
+            && failure.is_some_and(admission::safe)
+            && (choices.peek().is_some() || budget_allowed);
+        send.finish(usage.as_ref(), failure, retry)?;
+        let basis = if matches!(target.transport, Transport::OpenRouter) {
+            super::cost_basis(usage.as_ref())
+        } else if target.subscription {
+            "subscription"
+        } else {
+            "api"
+        };
+        let event = record_inference(
+            scope,
+            turn,
+            &if fixed {
+                let mut decision = classified.cloned().unwrap_or_else(|| json!({"reason":reason}));
+                decision["route"] = json!(route);
+                decision["model_reason"] = json!(reason);
+                if classified.is_some() && retried { decision["reason"] = json!("quota_exhausted_failover"); }
+                decision
+            } else {
+                json!({"route":"direct","reason":"explicit_model","model_reason":target.id})
+            },
+            provider,
+            &actual,
+            if failure.is_some() {
+                "error"
+            } else {
+                "complete"
+            },
+            usage
+                .as_ref()
+                .or_else(|| failure.and_then(|e| e.usage.as_deref())),
+            basis,
+            failure.map(|e| {
+                let class = if sink.sse_open() {
+                    "stream_interrupted"
+                } else {
+                    error_class(e)
+                };
+                (class, class.to_owned())
+            }),
+            elapsed_ms(started),
+        );
+        if retry {
+            if choices.peek().is_none() {
+                return fixed_budget(app, cfg, turn, body, sink, &key);
+            }
+            retried = true;
+            continue;
+        }
+        if let Some(c) = child.as_mut() {
+            c.event = event;
+            c.actual = actual.clone();
+        }
+        if let Some(r) = scope {
+            if let Some(id) = event.filter(|_| result.is_ok() && !sink.disconnected()) {
+                app.runtime.complete(r, id, &actual)
+            }
+            if event.is_none() {
+                turn.flow.end("error");
+                if sink.sse_open() {
+                    sink.sse_error("Ledger unavailable")
+                } else {
+                    sink.error(503, "Ledger unavailable")
+                }
+                return Ok(());
+            }
+        }
+        match result {
+            Ok(Some(reply)) if !stream => sink.send_json(200, &reply),
+            Ok(Some(reply)) => {
+                sink.open_sse(200);
+                for chunk in stream_chunks(&reply) {
+                    write(sink, sse_line(&chunk))?;
+                }
+                if include_usage {
+                    write(
+                        sink,
+                        sse_line(
+                            &json!({"id":reply["id"],"object":"chat.completion.chunk","created":reply["created"],
+                    "model":target.id,"choices":[],"usage":reply["usage"]}),
+                        ),
+                    )?;
+                }
+                write(sink, b"data: [DONE]\n\n".to_vec())?;
+            }
+            Ok(None) => {
+                write(sink, b"data: [DONE]\n\n".to_vec())?;
+            }
+            Err(_) if sink.sse_open() => sink.sse_error("Direct upstream stream interrupted"),
+            Err(e) => {
+                let status = match e.status {
+                    Some(code @ (400 | 402 | 413 | 422 | 429 | 503 | 504)) => code,
+                    _ if e.kind == Kind::Timeout => 504,
+                    _ => 502,
+                };
+                sink.error(
+                    status,
+                    if matches!(target.transport, Transport::ClaudeCode)
+                        && e.kind != Kind::WorkerNotStarted
+                    {
+                        super::WORKER_WARNING
+                    } else {
+                        "Direct upstream request failed"
+                    },
+                );
+            }
+        }
+        return Ok(());
     }
     Ok(())
 }

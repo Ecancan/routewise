@@ -126,14 +126,14 @@ fn contains(list: &Value, id: &str) -> bool {
         .is_some_and(|items| items.iter().any(|value| value.as_str() == Some(id)))
 }
 
-fn seat(cfg: &Value, provider: &str) -> bool {
+fn seat(cfg: &Value, provider: &str, for_picker: bool) -> bool {
     let configured = |row: &Value| s(row, "provider") == provider;
     let routes = &cfg["routes"]["subscription"];
     configured(routes)
         || routes
             .as_array()
             .is_some_and(|list| list.iter().any(configured))
-        || (super::pool_mode(cfg)
+        || ((for_picker || super::pool_mode(cfg))
             && (cfg["pool"]["subscriptions"]
                 .as_array()
                 .is_some_and(|list| list.iter().any(configured))
@@ -149,12 +149,13 @@ fn transport(
     model: &str,
     explicitly_allowed: bool,
     free: bool,
+    for_picker: bool,
 ) -> Option<(Transport, bool)> {
     let free_only = cfg["fallback_free_only"] == true;
     match provider {
-        "openai-codex" if seat(cfg, provider) => Some((Transport::Codex, true)),
+        "openai-codex" if seat(cfg, provider, for_picker) => Some((Transport::Codex, true)),
         "anthropic" | "claude-code"
-            if (seat(cfg, "anthropic") || seat(cfg, "claude-code"))
+            if (seat(cfg, "anthropic", for_picker) || seat(cfg, "claude-code", for_picker))
                 && !super::anthropic_direct(cfg)
                 && model.starts_with("claude-")
                 && !model.contains('/') =>
@@ -164,7 +165,7 @@ fn transport(
             (pin.is_empty() || pin == model).then_some((Transport::ClaudeCode, true))
         }
         "opencode-go" | "opencode-console"
-            if seat(cfg, provider)
+            if seat(cfg, provider, for_picker)
                 && !model
                     .strip_prefix("opencode-go/")
                     .unwrap_or(model)
@@ -223,6 +224,24 @@ fn direct_enabled(cfg: &Value) -> bool {
 
 /// `direct_id` restricts an explicit direct request, not the targets of an Auto profile.
 pub(super) fn targets(cfg: &Value, key: &str, direct_id: Option<&str>) -> BTreeMap<String, Target> {
+    catalog_targets(cfg, key, direct_id, false, false)
+}
+
+pub(super) fn subscription_picker(cfg: &Value, key: &str) -> BTreeMap<String, Target> {
+    catalog_targets(cfg, key, None, true, false)
+}
+
+pub(super) fn fixed_auto_targets(cfg: &Value, key: &str) -> BTreeMap<String, Target> {
+    catalog_targets(cfg, key, None, false, true)
+}
+
+fn catalog_targets(
+    cfg: &Value,
+    key: &str,
+    direct_id: Option<&str>,
+    for_picker: bool,
+    fixed_auto: bool,
+) -> BTreeMap<String, Target> {
     let policy = &cfg["orchestration"]["catalog"];
     if (direct_id.is_some() && !direct_enabled(cfg))
         || policy.get("enabled").is_some_and(|v| !v.is_boolean())
@@ -266,11 +285,27 @@ pub(super) fn targets(cfg: &Value, key: &str, direct_id: Option<&str>) -> BTreeM
                 return None;
             }
             let free = provider == "openrouter" && row["free"] == true;
-            let (transport, subscription) = transport(cfg, provider, model, allowed, free)?;
-            if !*readiness
-                .entry(provider.to_owned())
-                .or_insert_with(|| ready(transport, cfg, key))
+            let (mut transport, mut subscription) =
+                transport(cfg, provider, model, allowed, free, for_picker)?;
+            if fixed_auto
+                && matches!(transport, Transport::Codex)
+                && cfg["fallback_free_only"] != true
+                && providers::effective(provider) == Some("openai-api")
             {
+                transport = Transport::OpenAi;
+                subscription = false;
+            }
+            if for_picker && !subscription {
+                return None;
+            }
+            if !*readiness.entry(provider.to_owned()).or_insert_with(|| {
+                if fixed_auto && matches!(transport, Transport::ClaudeCode) {
+                    // The worker preflight owns sign-in and spawn classification.
+                    super::claude_worker_ready(cfg)
+                } else {
+                    ready(transport, cfg, key)
+                }
+            }) {
                 return None;
             }
             let tools = !matches!(transport, Transport::ClaudeCode)
