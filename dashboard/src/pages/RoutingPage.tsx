@@ -66,14 +66,14 @@ export function RoutingPage() {
         description="How each new request is classified by Jev and where it may go. Saved changes apply to the next request, no restart"
       />
       <div className="grid gap-3 xl:grid-cols-2">
-        <Panel title="Routing mode" description="Pool balances every new prompt across the subscriptions; legacy walks the fixed routes below">
+        <Panel title="Routing mode" description="Fixed routes follows your configured priorities. Subscription pool balances new prompts across eligible subscriptions.">
           <Select value={draft.routing_mode ?? 'legacy'} onValueChange={(v) => set('routing_mode', v)}>
             <SelectTrigger className="w-full" aria-label="Routing mode">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="subscription_pool">Subscription pool</SelectItem>
-              <SelectItem value="legacy">Legacy routes</SelectItem>
+              <SelectItem value="legacy">Fixed routes</SelectItem>
             </SelectContent>
           </Select>
           <Separator className="my-4" />
@@ -128,7 +128,7 @@ export function RoutingPage() {
 
         <Panel
           title="Subscription route"
-          description="Used in legacy mode and as the failover order in pool mode. Credential names a sign-in on the host"
+          description="This order sets priorities for Fixed routes and the backup order for Subscription pool. Credential identifies a sign-in on the host."
           className="xl:col-span-2"
         >
           <CandidateList

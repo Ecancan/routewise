@@ -19,7 +19,7 @@ const info = { machine: 'Fixture router', hostname: 'localhost', matrix: {}, ses
 const integrations = { openrouter: { label: 'OpenRouter', signed_in: true, state: 'key_verified' } }
 const secret = 'fixture-private-message'
 
-function fixture(matrixStarted = true) {
+function fixture(matrixStarted = true, routingMode = config.routing_mode) {
   let rejectWrite = true
   let readFails = false
   const writes: { path: string; body: Record<string, unknown> }[] = []
@@ -38,7 +38,7 @@ function fixture(matrixStarted = true) {
       if (path === '/api/integrations/openrouter') return response(body.remove ? { status: 'removed' } : { status: 'saved', verified: true })
     }
     if (path === '/api/me') return response(user)
-    if (path === '/api/config') return response(config)
+    if (path === '/api/config') return response({ ...config, routing_mode: routingMode })
     if (readFails) return response({ error: { message: secret } }, 503)
     if (path === '/api/users') return response({ users: [user, { ...user, email: 'other@example.test' }] })
     if (path === '/api/system') return response(info)
@@ -73,6 +73,12 @@ async function outcome(title: string) {
   expect(notice).toHaveLength(1)
   expect(screen.queryByText(secret)).not.toBeInTheDocument()
 }
+
+it('shows Fixed routes for the legacy configuration value', async () => {
+  fixture(true, 'legacy')
+  show(RoutingPage)
+  expect(await screen.findByText('Fixed routes')).toBeVisible()
+})
 
 it.each([
   { Page: RoutingPage, key: 'premium_enabled', label: 'Premium spending', role: 'switch' },
