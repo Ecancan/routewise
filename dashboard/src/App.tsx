@@ -23,6 +23,7 @@ import type { LucideIcon } from 'lucide-react'
 import { api } from '@/api/client'
 import type { StatsResponse } from '@/api/types'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -192,10 +193,14 @@ function DashboardShell({ current, go, stats, live, refreshedAt }: {
                         >
                           <a href={`#/${item.id}`} aria-current={current === item.id ? 'page' : undefined}
                             aria-label={locked ? `${label}, ${lockReason}` : undefined}
+                            aria-description={item.id === 'custom' ? 'Beta' : undefined}
                             onClick={() => setOpenMobile(false)}
                           >
                             <Icon className="size-4 text-muted-foreground" strokeWidth={1.5} />
-                            <span className="flex-1">{label}</span>
+                            <span className="flex flex-1 items-center gap-2">
+                              {label}
+                              {item.id === 'custom' && <Badge aria-hidden="true" variant="secondary" className="px-1.5 py-0 text-[10px] leading-4">Beta</Badge>}
+                            </span>
                             {locked ? <Lock className="size-3.5 text-muted-foreground" strokeWidth={1.5} aria-hidden="true" /> : null}
                           </a>
                         </SidebarMenuButton>
