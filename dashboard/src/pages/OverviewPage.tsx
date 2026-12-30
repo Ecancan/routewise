@@ -178,7 +178,7 @@ export function OverviewPage({ stats }: { stats: PollResult<StatsResponse> }) {
 
       <section aria-label="Router identity" className="mt-3 grid gap-px overflow-hidden rounded-xl border bg-border sm:grid-cols-2 lg:grid-cols-4">
         <Fact label="Machine" value={identity?.machine && identity.machine !== '—' ? identity.machine : identity?.hostname ?? '—'} />
-        <Fact label="Routing mode" value={identity?.routing_mode === 'subscription_pool' ? 'Subscription pool' : 'Legacy routes'} />
+        <Fact label="Routing mode" value={identity?.routing_mode === 'subscription_pool' ? 'Subscription pool' : 'Fixed routes'} />
         <Fact label="Visible model" value={<span className="font-mono">auto</span>} />
         <Fact
           label={last ? `Last completed ${formatRelative(last.ts)}` : 'Last completed'}
