@@ -45,12 +45,39 @@ async function fixture(page: Page, origin: string, administrator = true, extra: 
       default: return url.pathname.startsWith('/api/') ? route.fulfill({ status: 404, json: {} }) : route.continue()
     }
   })
-  const documentResponse = await page.goto('/dashboard#/orchestration')
+  const documentResponse = await page.goto('/dashboard#/models')
   // Vite's source-only runner serves the document with a trailing slash.
-  if (documentResponse?.status() === 404) await page.goto('/dashboard/#/orchestration')
+  if (documentResponse?.status() === 404) await page.goto('/dashboard/#/models')
   await expect(page.getByRole('heading', { name: 'Direct catalog' })).toBeVisible()
   return { writes, reject: () => { rejectNext = true } }
 }
+
+test('Direct catalog off does not remove Auto pool candidates or imply observed discovery', async ({ page, baseURL }, info) => {
+  await fixture(page, new URL(baseURL!).origin, true, [], { enabled: false, deny: [models[1]] })
+  await page.getByRole('button', { name: 'Models for auto-fast' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Saved candidates only').check()
+  await expect(dialog.getByLabel(`Select ${models[0]}`, { exact: true })).toBeVisible({ timeout: 2000 })
+  await expect(dialog.getByLabel(`Select ${models[1]}`, { exact: true })).toHaveCount(0)
+  await expect(dialog).not.toContainText('no model can serve')
+  await page.keyboard.press('Escape')
+  await expect(page.getByText('Not observed in this dashboard')).toBeVisible()
+  await page.screenshot({ path: path.join(ARTIFACTS_DIR, 'screenshots', `${info.project.name}-direct-off.png`), animations: 'disabled', fullPage: true })
+})
+
+test('Models and its inspector follow light and dark preferences', async ({ page, baseURL }, info) => {
+  for (const scheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: scheme })
+    if (scheme === 'light') await fixture(page, new URL(baseURL!).origin, true, [], { enabled: false })
+    await expect(page.locator('html')).toHaveCSS('color-scheme', scheme, { timeout: 1200 })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(info.project.use.viewport?.width)
+    await page.screenshot({ path: path.join(ARTIFACTS_DIR, 'screenshots', `${info.project.name}-models-${scheme}.png`), animations: 'disabled', fullPage: true })
+    await page.getByRole('button', { name: 'Models for auto-fast' }).click()
+    await expect(page.getByRole('dialog')).toHaveCSS('color-scheme', scheme)
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('button', { name: 'Models for auto-fast' })).toBeFocused()
+  }
+})
 
 test('matrix creates and reopens a mixed provider profile', async ({page,baseURL},info) => {
 
@@ -77,9 +104,11 @@ test('matrix creates and reopens a mixed provider profile', async ({page,baseURL
   await expect(dialog).toBeHidden()
   expect(writes[0]['auto-team']).toMatchObject({strategy:'auto-fast',active_pool:'pool-1',pools:{'pool-1':{models:['openai-api/a','claude-code/b']}}})
   await page.reload()
+  await profile(page).selectOption('auto-team')
   await page.getByRole('button',{name:'Models for auto-team'}).click()
   await expect(dialog.getByLabel('Select claude-code/b')).toBeChecked()
   await page.keyboard.press('Escape')
+  await profile(page).selectOption('auto-fast')
   await page.getByRole('button',{name:'Models for auto-fast'}).click()
   await expect(dialog.getByLabel('Select openai-api/a')).not.toBeChecked()
 })
@@ -93,7 +122,7 @@ test('modal keeps edits through pool switches, dismissal attempts and rejected s
   await dialog.getByLabel('Pool name').fill('Fast pool')
   await dialog.getByRole('button', { name: 'Save profile' }).click()
   await expect(dialog).toBeHidden()
-  await expect(trigger).toContainText('Fast pool')
+  await expect(saved(page)).toContainText('Fast pool')
   await trigger.click()
   await dialog.getByLabel('Pool name').fill('Fast edited')
   await dialog.getByLabel('Active pool').selectOption('')
@@ -123,7 +152,7 @@ test('modal keeps edits through pool switches, dismissal attempts and rejected s
   await dialog.getByLabel('Active pool').selectOption('')
   await dialog.getByRole('button', { name: 'Save profile' }).click()
   await expect(dialog).toBeHidden()
-  await expect(trigger).toContainText('Dynamic default')
+  await expect(saved(page)).toContainText('Dynamic default')
   expect(writes[3]['auto-fast']).not.toHaveProperty('active_pool')
   expect(writes[3]['auto-fast'].pools?.['pool-1'].name).toBe('Fast edited')
 })
@@ -137,17 +166,19 @@ test('all seven built-in pickers show dynamic candidates without claiming hidden
     'auto-orchestrator': 'Reasoning, agent tasks, quality and tools',
   }
   for (const [alias, ranking] of Object.entries(builtins)) {
+    await profile(page).selectOption(alias)
     const trigger = page.getByRole('button', { name: `Models for ${alias}`, exact: true })
     await trigger.click()
     await expect(dialog).toContainText('Saved pool: Dynamic default')
     await expect(dialog).toContainText(`Ranking: ${ranking}.`)
-    await expect(dialog).toContainText('Blocked by catalog')
+    await expect(dialog).toContainText('Blocked by visibility lists')
     await dialog.getByLabel('Saved candidates only').check()
     await expect(dialog.getByLabel(`Select ${models[0]}`, { exact: true })).toBeVisible()
     await expect(dialog.getByLabel(`Select ${models[1]}`, { exact: true })).toHaveCount(0)
     await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
     await expect(dialog).toBeHidden()
   }
+  await profile(page).selectOption('auto-fast')
   await page.getByRole('button', { name: 'New pool', exact: true }).click()
   await expect(page.getByRole('button', { name: 'New profile', exact: true })).toBeDisabled()
   await expect(page.getByRole('button', { name: 'Models for auto-fast', exact: true })).toBeDisabled()
@@ -232,7 +263,9 @@ test('profile pools keep saved routing separate from drafts and survive reload',
   await expect(saved(page)).toContainText('Dynamic default')
   expect(writes[2]['auto-fast']).not.toHaveProperty('active_pool')
   expect(Object.values(writes[2]['auto-fast'].pools ?? {})).toEqual([{ name: 'Long context', models: [longId] }])
-  await expect(page.getByRole('list', { name: 'Model assignments' })).toContainText('reviewer (reviewer)')
+  await page.getByRole('link', { name: 'Manage agent assignments in Orchestration' }).click()
+  await page.getByRole('button', { name: 'reviewer', exact: true }).click()
+  await expect(page.getByRole('combobox', { name: 'Assigned model' })).toHaveValue('auto-fast')
 })
 
 test('rejection keeps the edit and the saved pool unchanged; retry can restore the default', async ({ page, baseURL }) => {
@@ -264,7 +297,7 @@ test('rejection keeps the edit and the saved pool unchanged; retry can restore t
 test('non-admin can inspect pools but cannot change instance policy', async ({ page, baseURL }) => {
   const { writes } = await fixture(page, new URL(baseURL!).origin, false)
   await expect(page.getByText('Instance policy is read-only for this account.')).toBeVisible()
-  await profile(page).selectOption('auto-quality')
+  await page.getByLabel('Profile to inspect').selectOption('auto-quality')
   await expect(saved(page)).toContainText('Dynamic default')
   await expect(page.getByRole('button', { name: 'New pool', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Customize default' })).toHaveCount(0)

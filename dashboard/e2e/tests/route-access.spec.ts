@@ -5,7 +5,7 @@ import { ARTIFACTS_DIR, BASE_URL, EMAIL, PASSWORD } from '../fixtures/paths'
 
 const publicRoutes = [['overview', 'Overview'], ['activity', 'Activity'], ['limits', 'Limits']] as const
 const protectedRoutes = [
-  ['evolution', 'Model evolution'], ['routing', 'Routes and decisions'], ['orchestration', 'Orchestration'],
+  ['evolution', 'Model evolution'], ['routing', 'Routes and decisions'], ['models', 'Models'], ['orchestration', 'Orchestration'],
   ['pool', 'Subscription pool'], ['matrix', 'Capability matrix'], ['worker', 'Claude Code worker'],
   ['integrations', 'Integrations'], ['custom', 'Custom APIs'], ['access', 'Access'], ['system', 'System'],
   ['account', 'Account'],
@@ -57,17 +57,17 @@ test('all dashboard routes obey the same access policy', async ({ page }, info) 
     await expect(link).toHaveAttribute('href', `#/${id}`)
   }
   await shot('locked-navigation')
-  await page.getByRole('link', { name: 'Orchestration, sign-in required' }).press('Enter')
-  await expect(page.getByText('Sign in to continue to Orchestration')).toBeVisible()
+  await page.getByRole('link', { name: 'Models, sign-in required' }).press('Enter')
+  await expect(page.getByText('Sign in to continue to Models')).toBeVisible()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByLabel('E-mail')).toBeFocused()
   await shot('protected-login')
   await page.goBack()
   await expect(title(page, 'Overview')).toBeVisible()
   await page.goForward()
-  await expect(page.getByText('Sign in to continue to Orchestration')).toBeVisible()
+  await expect(page.getByText('Sign in to continue to Models')).toBeVisible()
   await page.reload()
-  await expect(page.getByText('Sign in to continue to Orchestration')).toBeVisible()
+  await expect(page.getByText('Sign in to continue to Models')).toBeVisible()
 
   for (const [id, label] of protectedRoutes) {
     await page.goto(route(id))

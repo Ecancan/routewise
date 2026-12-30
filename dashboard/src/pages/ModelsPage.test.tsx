@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionProvider } from '@/state/session'
 import { useSession } from '@/state/session-context'
 import { notifySaved, notifySaveError } from '@/lib/save-feedback'
-import { OrchestrationPage } from './OrchestrationPage'
+import { ModelsPage } from './ModelsPage'
 
 vi.mock('@/lib/save-feedback', () => ({ notifySaved: vi.fn(), notifySaveError: vi.fn() }))
 
@@ -28,7 +28,7 @@ function mockFetch(next: (method: string, signal?: AbortSignal | null) => Respon
 
 function RoutedPage() {
   const { status } = useSession()
-  return status === 'signed_in' ? <OrchestrationPage /> : <p>{status}</p>
+  return status === 'signed_in' ? <ModelsPage /> : <p>{status}</p>
 }
 
 async function start() {
@@ -50,7 +50,7 @@ function write(method: string) {
 const reads = ['GET /api/orchestration', 'GET /api/orchestration/options']
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks() })
 
-describe.each(['PUT', 'DELETE'])('Orchestration %s', method => {
+describe.each(['PUT', 'DELETE'])('Models catalog %s', method => {
   it('acknowledges one write and retries only reads until fresh data arrives', async () => {
     let attempts = 0
     const requests = mockFetch(verb => verb !== 'GET' ? reply(200) : ++attempts < 3 ? reply(500) : reply(200, snapshot(['fresh/model'])))
@@ -63,17 +63,17 @@ describe.each(['PUT', 'DELETE'])('Orchestration %s', method => {
     expect(screen.queryByRole('button', { name: 'Reset catalog' })).not.toBeInTheDocument()
     expect(requests()).toEqual([...reads, `${method} /api/orchestration/catalog`, ...reads])
 
-    fireEvent.click(screen.getByRole('button', { name: 'Reload Orchestration' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Models' }))
     expect(await screen.findByRole('alert')).toHaveTextContent(/could not refresh.*500/i)
     expect(screen.queryByLabelText('Denied model IDs')).not.toBeInTheDocument()
     expect(notifySaved).toHaveBeenCalledTimes(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Reload Orchestration' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Models' }))
 
     expect(await screen.findByLabelText('Denied model IDs')).toHaveValue('fresh/model')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(notifySaved).toHaveBeenCalledTimes(1)
     expect(notifySaveError).not.toHaveBeenCalled()
-    expect(screen.getByRole('button', { name: 'Save catalog' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Save catalog' })).toBeDisabled()
     expect(requests()).toEqual([...reads, `${method} /api/orchestration/catalog`, ...reads, ...reads, ...reads])
   })
 
@@ -92,11 +92,11 @@ describe.each(['PUT', 'DELETE'])('Orchestration %s', method => {
     const requests = mockFetch(verb => verb !== 'GET' ? reply(stage === 'write' ? 401 : 200) : reply(stage === 'retry' && ++attempts === 1 ? 500 : 401))
     await start()
     write(method)
-    if (stage === 'retry') fireEvent.click(await screen.findByRole('button', { name: 'Reload Orchestration' }))
+    if (stage === 'retry') fireEvent.click(await screen.findByRole('button', { name: 'Reload Models' }))
     expect(await screen.findByText('signed_out')).toBeInTheDocument()
     expect(notifySaved).toHaveBeenCalledTimes(stage === 'write' ? 0 : 1)
     expect(notifySaveError).toHaveBeenCalledTimes(stage === 'write' ? 1 : 0)
-    expect(screen.queryByRole('button', { name: 'Reload Orchestration' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reload Models' })).not.toBeInTheDocument()
     expect(requests()).toEqual([...reads, `${method} /api/orchestration/catalog`, ...(stage === 'write' ? [] : reads), ...(stage === 'retry' ? reads : [])])
   })
 

@@ -7,6 +7,7 @@ export const ROUTES = {
   limits: { label: 'Limits', access: 'public' },
   evolution: { label: 'Model evolution', access: 'account' },
   routing: { label: 'Routes and decisions', access: 'account' },
+  models: { label: 'Models', access: 'account' },
   orchestration: { label: 'Orchestration', access: 'account' },
   pool: { label: 'Subscription pool', access: 'account' },
   matrix: { label: 'Capability matrix', access: 'account' },

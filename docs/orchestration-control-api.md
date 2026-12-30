@@ -44,7 +44,7 @@ Record IDs use 1–64 ASCII letters, digits, `-`, `_`, and are unique within eac
 
 | Section | Write shape |
 | --- | --- |
-| `catalog` | `{ "enabled": true, "allow": ["provider/model"], "deny": ["provider/namespace/model"] }`. Optional fields; omit `allow` for eligible Matrix candidates; `allow: []` means no direct models. Visibility does not grant entitlement. |
+| `catalog` | `{ "enabled": true, "allow": ["provider/model"], "deny": ["provider/namespace/model"] }`. Optional fields; `enabled: false` disables direct IDs only. Omit `allow` for eligible Matrix candidates; `allow: []` leaves no direct or named-profile candidates. Visibility does not grant entitlement. |
 | `profiles` | `{ "auto-fast": { "enabled": true, "pools": { "fast-local": { "name": "Fast models", "models": ["provider/model"] } }, "active_pool": "fast-local" } }`. Known profiles: `auto-fast`, `auto-quality`, `auto-economy`, `auto-coding`, `auto-reasoning`, `auto-worker`, `auto-orchestrator`. |
 | `agents/{id}` | `{ "role": "worker", "model": "auto", "rule": "Plain text or Markdown" }`. Roles: `orchestrator`, `worker`, `reviewer`. Model: `auto`, known profile, or syntactically valid `provider/model`. The first rule is required; later PUTs may omit it to retain history. Distinct content appends a server-numbered `{version,content}` entry to `rules` (up to 64 versions, 16 KiB each); submitting the current text again does not append. To restore old text, submit it as a new version. Deleting the record deletes its history. |
 | `workflows/{id}` | `{ "nodes": {"start":"agent1","done":"agent2"}, "edges":[["start","done"]] }`. Nodes reference agent IDs; edges point from prerequisite to dependent. Cycles, missing nodes, and duplicate edges are rejected. |

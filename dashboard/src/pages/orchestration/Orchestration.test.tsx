@@ -33,18 +33,6 @@ test('opens the saved orchestration editor from Workflows', async () => {
   expect(screen.queryByRole('button', { name: 'Orchestrations' })).not.toBeInTheDocument()
 })
 
-test('keeps the catalog draft when switching sections without saving', async () => {
-  const { user, choose, fetch } = openOrchestration()
-  await user.click(await screen.findByText('Visibility lists'))
-  const toggle = screen.getByRole('checkbox', { name: /Use explicit allowlist/ })
-  await user.click(toggle)
-  await user.type(screen.getByRole('textbox', { name: /Allowed model IDs/ }), 'fixture/draft')
-  await choose('Agents')
-  await choose('Models')
-  expect(screen.getByRole('textbox', { name: /Allowed model IDs/ })).toHaveValue('fixture/draft')
-  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/api/orchestration', '/api/orchestration/options'])
-})
-
 test('keeps separate agent drafts when switching records', async () => {
   const { user, choose } = openOrchestration()
   await choose('Agents')

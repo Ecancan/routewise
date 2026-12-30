@@ -2,8 +2,6 @@
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
 
-@custom-variant dark (&:is(.dark *));
-
 /*
  * Routewise — a night-shift switchboard. Graphite neutrals carry every
  * surface; one signal green marks what is live or selected; the chart is the
@@ -56,6 +54,49 @@
   --sidebar-ring: rgb(172 223 135 / 0.55);
 
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --background: #f5f5f6;
+    --foreground: #222224;
+    --card: #fff;
+    --card-foreground: var(--foreground);
+    --popover: var(--card);
+    --popover-foreground: var(--foreground);
+    --primary: #252527;
+    --primary-foreground: #fff;
+    --secondary: #ebebed;
+    --secondary-foreground: var(--foreground);
+    --muted: #ebebed;
+    --muted-foreground: #5a5a62;
+    --accent: #e9e9eb;
+    --accent-foreground: var(--foreground);
+    --destructive: #b32633;
+    --border: #dadade;
+    --input: #919198;
+    --ring: #406d2b;
+    --signal: #406d2b;
+    --signal-ink: #fff;
+    --signal-soft: rgb(64 109 43 / 0.12);
+    --warn: #855615;
+    --positive: #276948;
+    --text-secondary: #54545b;
+    --chart-1: var(--signal);
+    --chart-2: #616168;
+    --chart-3: #76767d;
+    --chart-4: #8a8a91;
+    --chart-5: #a1a1a8;
+    --sidebar: #efeff1;
+    --sidebar-foreground: #343438;
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: var(--primary-foreground);
+    --sidebar-accent: #e2e2e5;
+    --sidebar-accent-foreground: var(--foreground);
+    --sidebar-border: var(--border);
+    --sidebar-ring: var(--ring);
+  }
 }
 
 @theme inline {

@@ -1,17 +1,14 @@
 import { Activity, useId, useState } from 'react'
 import { ApiError } from '@/api/client'
 import { profiles, recordPath, roles, orchestrationApi } from '@/api/orchestration'
-import type { Agent, Budget, Client, Graph, Options, Profiles, Provider, Role, Run, Scheduler, Start, Orchestration } from '@/api/orchestration'
+import type { Agent, Budget, Client, Graph, Provider, Role, Run, Scheduler, Start, Orchestration } from '@/api/orchestration'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
-import type { Act } from '../OrchestrationPage'
-import { help, panel as box, SectionTitle, selectClass, summary, wrap } from './Presentation'
-import { ProfileDialog } from './ProfileDialog'
-import { ProfilePools } from './ProfilePools'
+import type { Act } from './useWorkspace'
+import { help, panel as box, Remove, SectionTitle, selectClass, summary, wrap } from './Presentation'
 
 type Editor = { busy: boolean; save: (path: string, body: unknown, after?: () => void) => Promise<void>; remove: (path: string, after?: () => void) => Promise<void> }
-const split = (s: string) => [...new Set(s.split(/\s+/).filter(Boolean))]
 const idPattern = '[A-Za-z0-9_\\-]{1,64}'
 const check = 'size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
 
@@ -37,63 +34,6 @@ function Choices({ ids, chosen, onChange }: { ids: string[]; chosen: string[]; o
 
 function Picker({ ids, current, label, select, busy }: { ids: string[]; current: string; label: string; select: (v: string) => void; busy: boolean }) {
   return <fieldset disabled={busy} aria-label={`Choose ${label}`} className="flex min-w-0 flex-wrap gap-2 border-b pb-4"><Button type="button" size="sm" aria-pressed={!current} variant={!current ? 'secondary' : 'outline'} onClick={() => select('')}>New {label}</Button>{ids.map(id => <Button type="button" key={id} size="sm" aria-pressed={id === current} variant={id === current ? 'secondary' : 'outline'} className="h-auto min-h-8 max-w-full whitespace-normal wrap-anywhere text-left" onClick={() => select(id)}>{id}</Button>)}</fieldset>
-}
-
-function Remove({ label, action }: { label: string; action: () => void }) {
-  const [confirm, setConfirm] = useState(false)
-  return confirm ? <span className="inline-flex flex-wrap gap-2"><Button type="button" variant="destructive" onClick={() => { setConfirm(false); action() }}>Confirm {label.toLowerCase()}</Button><Button type="button" variant="outline" onClick={() => setConfirm(false)}>Keep</Button></span> : <Button type="button" variant="outline" onClick={() => setConfirm(true)}>{label}</Button>
-}
-
-export function ModelEditor(props: Editor & { orchestration: Orchestration; options: Options }) {
-  const { orchestration, options, save, remove, busy } = props
-  const [enabled, setEnabled] = useState(orchestration.catalog.enabled ?? true)
-  const [restricted, setRestricted] = useState(orchestration.catalog.allow !== undefined)
-  const [allow, setAllow] = useState((orchestration.catalog.allow ?? []).join('\n'))
-  const [deny, setDeny] = useState((orchestration.catalog.deny ?? []).join('\n'))
-  const [listsOpen, setListsOpen] = useState(restricted || !!deny)
-  const [profileDraft, setProfileDraft] = useState<Profiles>()
-  const auto = profileDraft ?? orchestration.profiles
-  const [query, setQuery] = useState('')
-  const aliases = [...new Set([...profiles, ...Object.keys(auto)])]
-  const unsaved = JSON.stringify(auto) !== JSON.stringify(orchestration.profiles)
-  const dialogProps = { orchestration, options, save, busy, unsaved }
-  const modelIds = [...new Set([...options.models, ...split(allow), ...split(deny), ...Object.values(orchestration.agents).map(a => a.model)])].sort()
-  const matching = [...new Set(['auto', ...aliases, ...modelIds])].filter(id => id.toLowerCase().includes(query.trim().toLowerCase()))
-  return <div className="space-y-4">
-    {!options.administrator && <p className="text-sm text-muted-foreground">Instance policy is read-only for this account.</p>}
-    <form className={box} onSubmit={e => { e.preventDefault(); void save('catalog', { enabled, ...(restricted ? { allow: split(allow) } : {}), deny: split(deny) }) }}>
-      <SectionTitle title="Direct catalog">Choose which direct model IDs eligible clients can discover and request. This does not grant billing access or bypass capability checks. Legacy Auto is separate.</SectionTitle>
-      <fieldset className="space-y-3" disabled={!options.administrator || busy}>
-        <label className="flex min-h-8 items-center gap-2 text-sm"><input className={check} type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /> Enable direct catalog</label>
-        <details open={listsOpen} onToggle={e => setListsOpen(e.currentTarget.open)} className="border-t pt-2">
-          <summary className={summary}>Visibility lists</summary>
-          <div className="space-y-3 pb-2">
-            <label className="flex min-h-8 items-center gap-2 text-sm"><input className={check} type="checkbox" checked={restricted} onChange={e => setRestricted(e.target.checked)} /> Use explicit allowlist</label>
-            <p className={help}>Enter one model ID per line. An empty explicit allowlist hides all direct models; the denylist always takes precedence.</p>
-            <div className="grid gap-3 lg:grid-cols-2">
-              {restricted && <label className="grid min-w-0 gap-1 text-sm">Allowed model IDs<Textarea className="font-mono" value={allow} onChange={e => setAllow(e.target.value)} /></label>}
-              <label className="grid min-w-0 gap-1 text-sm">Denied model IDs<Textarea className="font-mono" value={deny} onChange={e => setDeny(e.target.value)} /></label>
-            </div>
-          </div>
-        </details>
-        {options.administrator && <div className="flex flex-wrap gap-2"><Button>Save catalog</Button><Remove label="Reset catalog" action={() => void remove('catalog', () => { setEnabled(true); setRestricted(false); setAllow(''); setDeny('') })} /></div>}
-      </fieldset>
-    </form>
-    <ProfilePools saved={orchestration.profiles} draft={auto} setDraft={setProfileDraft} options={options} busy={busy} save={save}
-      resetControl={Object.keys(orchestration.profiles).length > 0 && <Remove label="Reset all profiles and pools" action={() => void remove('profiles', () => setProfileDraft(undefined))} />} />
-    <section className={box}><div className="flex flex-wrap items-start justify-between gap-3"><SectionTitle title="Model assignments">Open a profile to see its saved pool. Agent assignments are separate.</SectionTitle>
-        {options.administrator && <ProfileDialog {...dialogProps} />}</div>
-      {unsaved && <p className={help}>Save or discard your Auto profile edits before opening the model picker.</p>}
-      <label className="grid max-w-sm gap-1 text-sm">Filter models<Input type="search" value={query} onChange={e => setQuery(e.target.value)} /></label>
-      {matching.length === 0 ? <p role="status" className={help}>No matching model IDs. Clear the filter to see all assignments.</p> : <div>
-        <div aria-hidden="true" className="hidden gap-4 pb-2 text-sm font-medium text-subtle sm:grid sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)]"><span>Model ID</span><span>Draft visibility</span><span>Assigned agents</span></div>
-        <ul className="divide-y border-t text-sm" aria-label="Model assignments">{matching.map(id => {
-        const assigned = Object.entries(orchestration.agents).filter(([, a]) => a.model === id)
-        const policy = id === 'auto' ? 'Legacy Auto' : aliases.includes(id) ? auto[id]?.enabled ? 'Enabled in draft' : 'Disabled in draft' : id.includes('/') ? (!enabled || split(deny).includes(id) || (restricted && !split(allow).includes(id))) ? 'Hidden by draft' : 'Allowed by draft' : 'Unknown model type'
-        return <li key={id} className="grid min-w-0 gap-1 py-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)] sm:gap-4"><div className="grid min-w-0 justify-items-start gap-2"><span className="font-mono wrap-anywhere">{id}</span>{aliases.includes(id) && <ProfileDialog {...dialogProps} id={id} />}</div><span className="text-subtle">{policy}</span><span className={wrap}>{assigned.map(([name, a]) => `${name} (${a.role})`).join(', ') || 'No assigned agents'}</span></li>
-      })}</ul></div>}
-    </section>
-  </div>
 }
 
 export function AgentEditor(props: Editor & { orchestration: Orchestration; models: string[] }) {

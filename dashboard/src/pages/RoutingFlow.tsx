@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useState } from 'react'
 import { Background, Controls, Handle, MarkerType, Position, ReactFlow, type Node, type NodeProps } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import { useIsMobile } from '@/hooks/use-mobile'
@@ -82,9 +82,11 @@ function BranchNode({ branch, index, current }: { branch: Branch; index: number;
   </>
 }
 type Step = { id: string; current: boolean; visited: boolean; body: React.ReactNode }
-type RouteNode = Node<Step, 'route'>
+type RouteNode = Node<Record<string, never>, 'route'>
+const RouteSteps = createContext(new Map<string, Step>())
 
-function RouteCard({ data, targetPosition, sourcePosition }: NodeProps<RouteNode>) {
+function RouteCard({ id, targetPosition, sourcePosition }: NodeProps<RouteNode>) {
+  const data = useContext(RouteSteps).get(id)!
   return <div role="listitem" aria-current={data.current ? 'step' : undefined} data-path={data.visited ? 'visited' : undefined}
     className={cn('rounded-lg border bg-card text-sm wrap-anywhere', data.current ? 'border-signal ring-2 ring-signal/40' : data.visited && 'border-muted-foreground/60')}>
     <Handle type="target" position={targetPosition!} className="invisible" />
@@ -97,12 +99,12 @@ const nodeTypes = { route: RouteCard }
 function Diagram({ steps, live }: { steps: Step[]; live: boolean }) {
   const mobile = useIsMobile()
   const columns = mobile ? 1 : 3
-  const nodes: RouteNode[] = steps.map((data, i) => {
+  const nodes: RouteNode[] = steps.map(({ id }, i) => {
     const row = Math.floor(i / columns)
     const col = i % columns
     const reverse = row % 2 === 1
     return {
-      id: data.id, data, type: 'route', style: { width: 260 },
+      id, data: {}, type: 'route', style: { width: 260 },
       position: { x: (reverse ? columns - 1 - col : col) * 316, y: row * 216 },
       targetPosition: col === 0 ? Position.Top : reverse ? Position.Right : Position.Left,
       sourcePosition: col === columns - 1 ? Position.Bottom : reverse ? Position.Left : Position.Right,
@@ -119,12 +121,15 @@ function Diagram({ steps, live }: { steps: Step[]; live: boolean }) {
   })
   return <div role="list" aria-label="Observed routing path" className="min-w-0 overflow-hidden rounded-lg border bg-background motion-reduce:[&_.animated_path]:animate-none"
     style={{ height: Math.ceil(nodes.length / columns) * 216 + 56 }}>
-    <ReactFlow key={`${columns}-${nodes.length}`} nodes={nodes} edges={edges} nodeTypes={nodeTypes}
-      nodesDraggable={false} nodesConnectable={false} elementsSelectable={false} zoomOnScroll={false} preventScrolling={false}
-      fitView fitViewOptions={{ padding: 0.06, maxZoom: 1 }} minZoom={0.25}>
-      <Background gap={20} color="var(--border)" />
-      <Controls showInteractive={false} orientation="horizontal" />
-    </ReactFlow>
+    {/* Keep measurements inside React Flow; live card updates must not replace its layout nodes. */}
+    <RouteSteps.Provider value={new Map(steps.map(step => [step.id, step]))}>
+      <ReactFlow key={`${columns}:${nodes.map(node => node.id).join(',')}`} defaultNodes={nodes} edges={edges} nodeTypes={nodeTypes}
+        nodesDraggable={false} nodesConnectable={false} elementsSelectable={false} zoomOnScroll={false} preventScrolling={false}
+        fitView fitViewOptions={{ padding: 0.06, maxZoom: 1 }} minZoom={0.25}>
+        <Background gap={20} color="var(--border)" />
+        <Controls showInteractive={false} orientation="horizontal" />
+      </ReactFlow>
+    </RouteSteps.Provider>
   </div>
 }
 

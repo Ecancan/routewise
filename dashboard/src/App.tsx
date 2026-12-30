@@ -7,6 +7,7 @@ import {
   Grid3x3,
   KeyRound,
   LayoutDashboard,
+  Layers,
   Lock,
   LogIn,
   LogOut,
@@ -71,6 +72,7 @@ import { CustomApisPage } from '@/pages/CustomApisPage'
 import { AccessPage } from '@/pages/AccessPage'
 import { SystemPage } from '@/pages/SystemPage'
 import { AccountPage } from '@/pages/AccountPage'
+import { ModelsPage } from '@/pages/ModelsPage'
 import { OrchestrationPage } from '@/pages/OrchestrationPage'
 
 interface NavItem {
@@ -93,6 +95,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
     label: 'Routing',
     items: [
       { id: 'routing', icon: Workflow },
+      { id: 'models', icon: Layers },
       { id: 'orchestration', icon: Network },
       { id: 'pool', icon: Network },
       { id: 'matrix', icon: Grid3x3 },
@@ -266,6 +269,8 @@ function Page({ id, stats }: { id: PageId; stats: ReturnType<typeof usePolling<S
       return <EvolutionPage />
     case 'routing':
       return <RoutingPage />
+    case 'models':
+      return <ModelsPage />
     case 'orchestration':
       return <OrchestrationPage />
     case 'pool':

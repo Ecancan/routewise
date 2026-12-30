@@ -6,7 +6,7 @@
 //! (the `--no-probe` behaviour the service refresh already used).
 
 use crate::http::Failure;
-use crate::{catalog, codex, custom, paths, util, warn};
+use crate::{catalog, codex, credentials, custom, paths, util, warn};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -359,13 +359,11 @@ pub fn build(key: &str) -> Result<Value, Failure> {
             "OpenRouter key unavailable: benchmarks cannot be fetched",
         ));
     }
+    let base = credentials::base_url(credentials::Api::OpenRouter);
     let mut bench: Vec<(&str, &str, &str, HashMap<String, f64>, usize)> = Vec::new();
     for workload in WORKLOADS {
         let (query, metric) = catalog::benchmark(workload);
-        let payload = catalog::fetch(
-            &format!("https://openrouter.ai/api/v1/benchmarks?{}", query),
-            key,
-        )?;
+        let payload = catalog::fetch(&format!("{base}/benchmarks?{query}"), key)?;
         let mut raw: HashMap<String, f64> = HashMap::new();
         for entry in util::get(&payload, "data").as_array().into_iter().flatten() {
             let slug = util::str_or(entry, "model_permaslug", "");
@@ -380,7 +378,7 @@ pub fn build(key: &str) -> Result<Value, Failure> {
     }
     let mut pricing: HashMap<String, f64> = HashMap::new();
     let mut free_ids: BTreeSet<String> = BTreeSet::new();
-    let models = catalog::fetch("https://openrouter.ai/api/v1/models", key)?;
+    let models = catalog::fetch(&format!("{base}/models"), key)?;
     let mut vision = HashMap::new();
     let openrouter_caps: HashMap<&str, &Value> = models["data"].as_array().into_iter().flatten()
         .filter_map(|model| Some((model["id"].as_str()?, model))).collect();

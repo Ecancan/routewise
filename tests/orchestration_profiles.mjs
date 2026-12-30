@@ -49,6 +49,9 @@ async function fixture(t) {
   const cfg = JSON.parse(readFileSync(join(root, 'data/routes.example.json')))
   cfg.matrix_refresh = { max_age_seconds: 0 }
   cfg.fallback_free_only = false
+  cfg.routing_mode = 'legacy'
+  cfg.routes.subscription = [{ provider: 'openai-api', model: 'c' }]
+  cfg.decision_backends = [{ provider: 'openrouter', model: 'unused' }]
   const allow = ['a', 'b', 'c'].map(id => `openai-api/${id}`)
   cfg.swarm = { catalog: { allow } }
   const configPath = join(dir, 'routes.json')
@@ -91,8 +94,8 @@ async function fixture(t) {
   const put = (path, body, status = 200) => request('/api/swarm/' + path, status, { body, method: 'PUT' })
   const get = path => request('/api/swarm/' + path, 200)
   const ids = async (query = '') => (await request('/v1/models' + query, 200, { headers: bearer })).data.map(m => m.id)
-  const chat = (status = 200, stream = false) => request('/v1/chat/completions', status, {
-    method: 'POST', headers: bearer, body: { model, stream, messages: [{ role: 'user', content: 'Example' }] }, stream,
+  const chat = (status = 200, stream = false, requested = model, extra = {}) => request('/v1/chat/completions', status, {
+    method: 'POST', headers: bearer, body: { model: requested, stream, messages: [{ role: 'user', content: 'Example' }], ...extra }, stream: stream && status === 200,
   })
   const reboot = async () => {
     await stop(); await boot()
@@ -186,6 +189,51 @@ test('DAG stays in the custom pool on failure and when no member is eligible', a
   assert.equal(run.nodes.only.error, 'No eligible models in active profile pool')
   assert.equal(run.nodes.only.event_id, null)
   assert.equal(f.calls.length, 1)
+})
+
+test('Direct Catalog OFF hides only direct IDs and rejects cached direct calls', async t => {
+  const f = await fixture(t)
+  await install(f)
+  const direct = 'openai-api/b'
+  assert.ok((await f.ids('?provider=openai-api')).includes(direct))
+  assert.equal((await f.chat(200, false, direct)).model, direct)
+  await f.request('/api/orchestration/catalog', 401, { headers: {}, method: 'PUT', body: { enabled: false } })
+  await f.put('catalog', { enabled: false, allow: f.allow })
+  const ids = ['auto', 'auto-fast', model]
+  assert.deepEqual(await f.ids(), ids)
+  assert.deepEqual(await f.ids('?provider=routewise'), ids)
+  assert.deepEqual(await f.ids('?provider=openai-api'), [])
+  assert.deepEqual(await f.ids('?tools=false'), ids.slice(1))
+  assert.deepEqual(await f.ids('?input_modality=image'), ['auto'])
+  assert.deepEqual(await f.ids('?input_modality=image&tools=false'), [])
+  await f.chat(404, false, direct)
+  await f.chat(404, true, direct)
+  await f.chat(404, false, model, { metadata: { subscription_only: true } })
+  await f.chat(400, false, model, { tools: [{ type: 'function', function: { name: 'test_tool' } }] })
+  assert.equal(f.calls.length, 1)
+  assert.equal((await f.chat(200, false, 'auto-fast')).model, 'auto-fast')
+  assert.equal((await f.chat()).model, model)
+  const stream = await f.chat(200, true)
+  const frames = stream.split('\n').filter(line => line.startsWith('data: ') && line !== 'data: [DONE]')
+  assert.ok(frames.length > 0)
+  for (const frame of frames) assert.equal(JSON.parse(frame.slice(6)).model, model)
+  assert.match(stream, /data: \[DONE\]/)
+  await f.put('runs/direct-off', start, 201)
+  const run = await until(() => f.get('runs/direct-off'), r => r.status === 'complete')
+  assert.equal(run.nodes.only.requested_model, model)
+  assert.equal(run.nodes.only.actual_model, 'b')
+  assert.deepEqual(f.calls.map(c => c.body.model), ['b', 'c', 'b', 'b', 'b'])
+
+  await f.put('catalog', { enabled: false, allow: ['openai-api/b', 'openai-api/c'], deny: ['openai-api/b'] })
+  assert.deepEqual(await f.ids(), ['auto', 'auto-fast'])
+  await f.chat(404)
+  await f.put('runs/direct-off-empty', start, 201)
+  const failed = await until(() => f.get('runs/direct-off-empty'), r => r.status === 'failed')
+  assert.equal(failed.nodes.only.error, 'No eligible models in active profile pool')
+  assert.equal(failed.nodes.only.event_id, null)
+  assert.equal(f.calls.length, 5)
+  assert.equal((await f.chat(200, false, 'auto')).model, 'auto')
+  assert.equal(f.calls.at(-1).body.model, 'c')
 })
 
 test('DAG reports a disabled custom profile without executing or reassigning it', async t => {

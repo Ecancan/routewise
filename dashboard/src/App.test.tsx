@@ -22,10 +22,30 @@ function mount(hash: string, signedIn = false, intercept?: (path: string) => Pro
 beforeEach(() => vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} }))))
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
+it.each(['#/limits', '#/models'])('protects Models from %s and resumes after sign-in', async hash => {
+  const requests = mount(hash, false, path => {
+    if (path === '/api/config') return response({})
+    if (path === '/api/orchestration') return response({ catalog: {}, profiles: {}, agents: {}, clients: {}, workflows: {}, scheduler: {} })
+    if (path === '/api/orchestration/options') return response({ models: [], administrator: false })
+  })
+  if (hash === '#/limits') await userEvent.click(await screen.findByRole('link', { name: 'Models, sign-in required' }))
+  await screen.findByText('Sign in to continue to Models')
+  expect(requests.mock.calls.some(([path]) => path.startsWith('/api/orchestration'))).toBe(false)
+  await userEvent.type(screen.getByLabelText('E-mail'), user.email)
+  await userEvent.type(screen.getByLabelText('Password'), 'fixture-only')
+  await userEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+  await screen.findByRole('heading', { name: 'Direct catalog' })
+  expect(screen.getByRole('link', { name: 'Models' })).toHaveAttribute('aria-current', 'page')
+  await userEvent.click(screen.getByRole('link', { name: 'Orchestration' }))
+  await screen.findByRole('button', { name: 'Agents', pressed: true })
+  expect(screen.queryByRole('button', { name: 'Models' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('heading', { name: 'Direct catalog' })).not.toBeInTheDocument()
+})
+
 it('marks protected navigation and uses the same destination-aware login on click and direct hash', async () => {
   mount('#/limits')
   const link = await screen.findByRole('link', { name: 'Orchestration, sign-in required' })
-  expect(screen.getByRole('link', { name: /^Custom APIs/ })).toHaveTextContent('Beta')
+  expect(screen.getByRole('link', { name: 'Custom APIs, sign-in required' })).toHaveTextContent('Beta')
   expect(link).toHaveAttribute('href', '#/orchestration')
   expect(screen.getByRole('link', { name: 'Limits' })).toHaveAttribute('aria-current', 'page')
   await userEvent.click(link)
