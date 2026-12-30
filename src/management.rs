@@ -114,7 +114,7 @@ pub fn local_request(app: &App, req: &Req) -> bool {
 }
 
 pub fn session_only(path: &str) -> bool {
-matches!(path, "/api/acp" | "/api/config" | "/api/activity" | "/api/activity/flow" | "/api/worker/live" | "/api/evolution" | "/api/evolution/live")
+matches!(path, "/api/integrations/opencode-go/key" | "/api/acp" | "/api/config" | "/api/activity" | "/api/activity/flow" | "/api/worker/live" | "/api/evolution" | "/api/evolution/live")
 }
 
 pub fn ready_account(email: &str) -> bool {
@@ -214,7 +214,7 @@ pub fn status(app: &App) -> Value {
                         "state": if go_labels.is_empty() { "signed_out" } else { "signed_in" },
                         "signed_in": !go_labels.is_empty(), "credentials": go_labels,
                         "device_login": device_login::available("opencode-go"),
-                        "note": "Go API key or OpenCode Console sign-in, tried in that order"},
+                        "note": "Model requests use an eligible Go key first, then Console on an authorization error"},
         "openai-api": api_entry(Api::OpenAi, "OpenAI API key. Serves the Codex seat when the Codex CLI is missing or signed out; billed per token"),
         "anthropic-api": api_entry(Api::Anthropic, "Anthropic API key. Serves the Claude seat when the Claude Code CLI is missing or signed out; billed per token"),
         "claude-code": {"label": "Claude Code", "access_mode": "subscription",
@@ -338,7 +338,17 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
             },
             "/api/users" => sink.send_json(200, &json!({"users": users::list_users()})),
             "/api/system" => sink.send_json(200, &system_info(app)),
-            "/api/integrations/status" => sink.send_json(200, &status(app)),
+            "/api/integrations/status" => {
+                let mut data = status(app);
+                data["opencode-go"]["manage_key"] = json!(session_user(app, req).is_some_and(|user| user == users::administrator_email() && ready_account(&user)));
+                if data["opencode-go"]["manage_key"] == true {
+                    let (key, revision) = go::key_snapshot();
+                    data["opencode-go"]["key_revision"] = json!(revision);
+                    data["opencode-go"]["key_present"] = json!(key.is_some());
+                    data["opencode-go"]["usage_only"] = json!(key.map_or(true, |(_, usage)| usage));
+                }
+                sink.send_json(200, &data);
+            }
             "/api/custom-providers" => sink.send_json(
                 200,
                 &json!({"providers": custom::public_view(&app.cfg()),
@@ -668,6 +678,45 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             }
             clear_cache(app);
             sink.send_json(200, &json!({"status": "updated", "config": legacy_config(cfg)}));
+        }
+        "/api/integrations/opencode-go/key" => {
+            let admin = users::administrator_email();
+            if session_user(app, req).as_deref() != Some(admin.as_str()) || !ready_account(&admin) {
+                sink.error(403, "Administrator required");
+                return Ok(true);
+            }
+            let remove = body["remove"] == true;
+            let usage_only = if remove { true } else {
+                body["usage_only"].as_bool().ok_or_else(|| Failure::value("Choose a Go key usage mode"))?
+            };
+            let expected = body["key_revision"].as_str();
+            if expected != Some(go::key_snapshot().1.as_str()) {
+                sink.error(409, "Go key changed. Reload before editing.");
+                return Ok(true);
+            }
+            let replacement = if !remove && body.get("api_key").is_some() {
+                let key = body["api_key"].as_str().unwrap_or("").trim();
+                if !(8..=4096).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                    sink.error(400, "Invalid Go API key format");
+                    return Ok(true);
+                }
+                go::verify_key(key)?;
+                Some(key.to_owned())
+            } else { None };
+            let _guard = app.lock.lock().map_err(|_| Failure::runtime("Settings unavailable"))?;
+            // Verification runs outside the lock; compare again against the key we will use.
+            let (current, revision) = go::key_snapshot();
+            if expected != Some(revision.as_str()) {
+                sink.error(409, "Go key changed. Reload before editing.");
+                return Ok(true);
+            }
+            let key = if remove { None } else {
+                Some(replacement.or_else(|| current.map(|(k, _)| k))
+                    .ok_or_else(|| Failure::value("Enter a Go API key"))?)
+            };
+            go::store_key(key.as_deref(), usage_only).map_err(io_failure)?;
+            clear_cache(app);
+            sink.send_json(200, &json!({"status": if key.is_some() { "saved" } else { "removed" }}));
         }
         "/api/integrations/openrouter" => {
             if util::get(body, "remove") == &Value::Bool(true) {
