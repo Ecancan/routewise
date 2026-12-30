@@ -48,6 +48,7 @@ mod pool;
 mod proc;
 mod providers;
 mod flow;
+mod flow_history;
 mod proxy;
 mod router;
 mod server;
@@ -121,6 +122,7 @@ fn serve(argv: &[String]) -> i32 {
             return 1;
         }
     };
+    flow_history::start_cleanup();
     match runtime.block_on(server::serve(app)) {
         Ok(()) => 0,
         Err(e) => {
