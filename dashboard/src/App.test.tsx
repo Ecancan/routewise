@@ -25,6 +25,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 it('marks protected navigation and uses the same destination-aware login on click and direct hash', async () => {
   mount('#/limits')
   const link = await screen.findByRole('link', { name: 'Orchestration, sign-in required' })
+  expect(screen.getByRole('link', { name: /^Custom APIs/ })).toHaveTextContent('Beta')
   expect(link).toHaveAttribute('href', '#/swarm')
   expect(screen.getByRole('link', { name: 'Limits' })).toHaveAttribute('aria-current', 'page')
   await userEvent.click(link)
