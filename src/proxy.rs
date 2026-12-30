@@ -1527,6 +1527,10 @@ impl Exec<'_> {
                 })
             };
             let body: &Value = compacted.as_ref().unwrap_or(body);
+            let adapter = match crate::acp::select(cfg, &provider, body) {
+                Ok(path) => path,
+                Err(_) => { self.sink.error(400, "ACP requires an installed adapter and a text-only request"); return Ok(None); }
+            };
             let started = Instant::now();
             let covered=if custom::is_custom_id(&provider){custom::find(cfg,&provider).is_some_and(|c|custom::billing(&c)=="subscription")}else{!matches!(provider.as_str(),"openai-api"|"anthropic-api")};
             let row = if covered { &Value::Null } else { admission_row(&rows, &provider, &model) };
@@ -1543,7 +1547,13 @@ impl Exec<'_> {
                         "Anthropic direct is off and the Claude Code worker is unavailable; enable one of them on the dashboard Claude Code page",
                     ));
                 }
-                let completion = if provider == claude_worker::PROVIDER {
+                let completion = if let Some(path) = adapter {
+                    let mut reply = with_heartbeat(body, self.sink, &self.turn.sid, || {
+                        crate::acp::complete(&path, body, &model)
+                    })?;
+                    reply.as_object_mut().unwrap().remove("_execution_model");
+                    reply
+                } else if provider == claude_worker::PROVIDER {
                     let mut reply = with_heartbeat(body, self.sink, &self.turn.sid, || {
                         claude_worker::complete(body, &model, &self.turn.sid, cfg, &mut replayed)
                     })?;

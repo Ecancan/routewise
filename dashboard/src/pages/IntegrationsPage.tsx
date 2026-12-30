@@ -45,6 +45,42 @@ const STATE_LABEL: Record<string, string> = {
   cli_missing: 'CLI not installed',
 }
 
+function TransportPanel() {
+  const session = useSession()
+  const [data, setData] = useState<Awaited<ReturnType<typeof api.acp>>>()
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let active = true
+    api.acp().then(value => { if (active) setData(value) }).catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [])
+  if (!data) return failed ? <p role="alert">Transport settings unavailable. Reload to retry.</p> : null
+  const { policy, installed } = data
+  async function save() {
+    setBusy(true)
+    try { setData(await api.acp(policy)); notifySaved('Transport settings apply to new requests') }
+    catch (error) {
+      if (error instanceof ApiError && error.status === 401) session.expire()
+      notifySaveError(error)
+    } finally { setBusy(false) }
+  }
+  return <Panel className="mb-4" title="Agent Client Protocol" description="Enable the IDE bridge and ACP adapters. Off keeps CLI subscriptions on native transport.">
+    <fieldset disabled={busy} className="space-y-3 text-sm">
+      <label className="flex items-center gap-2"><input type="checkbox" checked={policy.enabled} onChange={e => setData({installed, policy:{...policy, enabled:e.target.checked}})} /> Enable ACP</label>
+      {(['openai-codex', 'claude-code'] as const).map(key => <label key={key} className="flex flex-wrap items-center gap-3">
+        {key === 'openai-codex' ? 'Codex' : 'Claude Code'}
+        <select className="rounded-md border bg-background p-2" disabled={!policy.enabled} value={policy[key]} onChange={e => setData({installed, policy:{...policy, [key]:e.target.value}})}>
+          <option value="auto">Auto</option><option value="native">Native</option><option value="acp" disabled={!installed[key]}>ACP</option>
+        </select>
+        <span className="text-muted-foreground">{installed[key] ? 'Adapter detected' : 'Adapter missing'}</span>
+      </label>)}
+      <p className="text-muted-foreground">Auto prefers installed adapters for text chats. ACP requires one and never retries via native. API keys and OpenCode Go stay on API.</p>
+      <Button onClick={save}>Save transports</Button>
+    </fieldset>
+  </Panel>
+}
+
 export function IntegrationsPage() {
   const session = useSession()
   const fetchStatus = useCallback(() => api.integrationsStatus(), [])
@@ -62,6 +98,7 @@ export function IntegrationsPage() {
           </Button>
         }
       />
+      <TransportPanel />
       {status.data && status.error && (
         <p role="status" className="mb-3 text-sm text-muted-foreground">Could not refresh integration status. Use Check again to retry</p>
       )}

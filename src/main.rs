@@ -20,6 +20,7 @@ mod clients;
 mod client_progress;
 mod credentials;
 mod custom;
+mod acp;
 mod codex;
 mod dashboard_users;
 mod device_login;

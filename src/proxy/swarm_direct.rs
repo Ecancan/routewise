@@ -271,9 +271,16 @@ impl Attempt<'_> {
                     .remove("stream_options");
                 req.post_json(&self.body)?
             }
-            Transport::Codex => codex::complete_exact(&self.body, model, &turn.sid)?,
-            Transport::ClaudeCode => {
-                claude_worker::complete_exact(&self.body, model, &turn.sid, self.cfg)?
+            Transport::Codex | Transport::ClaudeCode => {
+                let claude = matches!(target.transport, Transport::ClaudeCode);
+                let key = if claude { "claude-code" } else { "openai-codex" };
+                if let Some(path) = crate::acp::select(self.cfg, key, &self.body)? {
+                    crate::acp::complete(&path, &self.body, model)?
+                } else if claude {
+                    claude_worker::complete_exact(&self.body, model, &turn.sid, self.cfg)?
+                } else {
+                    codex::complete_exact(&self.body, model, &turn.sid)?
+                }
             }
             Transport::Go => {
                 expected = model.strip_prefix("opencode-go/").unwrap_or(model);
