@@ -382,9 +382,10 @@ pub fn openrouter_models(
     Ok((out, scores))
 }
 
-fn credit_cache() -> &'static Mutex<(f64, Option<Value>)> {
-    static C: OnceLock<Mutex<(f64, Option<Value>)>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new((0.0, None)))
+type CreditCache = (f64, Option<Value>, String);
+fn credit_cache() -> &'static Mutex<CreditCache> {
+    static C: OnceLock<Mutex<CreditCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new((0.0, None, String::new())))
 }
 
 /// OpenRouter account credit + key spend as limit entries (read-only, fail-open).
@@ -393,14 +394,15 @@ pub fn openrouter_limits(key: &str, ttl: f64) -> Option<Value> {
         return None;
     }
     let now = util::now();
+    let fingerprint = util::sha256_hex(key.as_bytes());
     if let Ok(c) = credit_cache().lock() {
-        if c.1.is_some() && now - c.0 < ttl {
+        if c.2 == fingerprint && c.1.is_some() && now - c.0 < ttl {
             return c.1.clone();
         }
     }
     let get = |path: &str| -> Result<Value, Failure> {
-        let url = format!("https://openrouter.ai/api/v1/{}", path);
-        let v = Request::new(&url, 10.0).bearer(key).get_json()?;
+        let url = format!("{}/{}", crate::credentials::base_url(crate::credentials::Api::OpenRouter), path);
+        let v = Request::new(&url, 10.0).bearer(key).no_redirects().get_json()?;
         Ok(match v.get("data") {
             Some(d) if util::truthy(d) => d.clone(),
             _ => json!({}),
@@ -462,7 +464,7 @@ pub fn openrouter_limits(key: &str, ttl: f64) -> Option<Value> {
         Some(Value::Array(entries))
     };
     if let Ok(mut c) = credit_cache().lock() {
-        *c = (now, data.clone());
+        *c = (now, data.clone(), fingerprint);
     }
     data
 }

@@ -25,7 +25,6 @@ pub struct App {
     pub dag: crate::orchestration_dag::Engine,
     pub runtime: crate::orchestration_runtime::Runtime,
     pub cfg: RwLock<Value>,
-    pub key: RwLock<String>,
     pub local_token: String,
     pub config_path: PathBuf,
     pub port: u16,
@@ -48,7 +47,7 @@ impl App {
     }
 
     pub fn key(&self) -> String {
-        self.key.read().map(|k| k.clone()).unwrap_or_default()
+        proxy::openrouter_key()
     }
 }
 
@@ -651,7 +650,6 @@ pub fn build_app(port: u16) -> Result<App, String> {
         dag: Default::default(),
         runtime: crate::orchestration_runtime::Runtime::new(&cfg,&token)?,
         cfg: RwLock::new(cfg),
-        key: RwLock::new(key),
         local_token: token,
         config_path,
         port,

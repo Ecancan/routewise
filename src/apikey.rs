@@ -391,6 +391,38 @@ pub fn verify(api: Api, key: &str) -> Result<(), Failure> {
     result.map(|_| ()).map_err(|f| api_error(api, f))
 }
 
+/// Read one UTC day's organization totals. Never forward upstream text or dimensions.
+pub fn usage_summary(api: Api, key: &str) -> Result<String, Failure> {
+    let base = credentials::base_url(api);
+    let day = chrono::Utc::now().date_naive();
+    let (response, field, label) = match api {
+        Api::OpenAi => {
+            let start = day.and_time(chrono::NaiveTime::MIN).and_utc().timestamp();
+            let url = format!("{base}/organization/usage/completions?start_time={start}&bucket_width=1d&limit=1");
+            (Request::new(&url, 15.0).bearer(key).no_redirects().get_json(), "input_tokens", "input")
+        }
+        Api::Anthropic => {
+            let url = format!("{base}/v1/organizations/usage_report/messages?starting_at={day}T00:00:00Z&bucket_width=1d&limit=1");
+            (anthropic_request(&url, key).get_json(), "uncached_input_tokens", "uncached input")
+        }
+        Api::OpenRouter => return Err(Failure::value("Use OpenRouter key limits")),
+    };
+    let payload = response.map_err(|_| Failure::value("Cannot read organization usage. Check admin key permissions."))?;
+    let invalid = || Failure::value("Invalid organization usage response");
+    if payload.get("error").is_some() || payload["has_more"] == true {
+        return Err(invalid());
+    }
+    let mut input = 0u64;
+    let mut output = 0u64;
+    for bucket in payload["data"].as_array().ok_or_else(invalid)? {
+        for row in bucket["results"].as_array().ok_or_else(invalid)? {
+            input = input.checked_add(row[field].as_u64().ok_or_else(invalid)?).ok_or_else(invalid)?;
+            output = output.checked_add(row["output_tokens"].as_u64().ok_or_else(invalid)?).ok_or_else(invalid)?;
+        }
+    }
+    Ok(format!("Organization today (UTC): {input} {label}, {output} output tokens"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

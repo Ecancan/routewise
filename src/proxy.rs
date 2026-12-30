@@ -2240,7 +2240,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                 if data.contains_key(CLAUDE_POOL_PROVIDER) {
                     data.remove(claude_worker::PROVIDER);
                 }
-                if let Some(credits) = catalog::openrouter_limits(&app.key(), 60.0) {
+                if let Some(credits) = catalog::openrouter_limits(&credentials::snapshot(credentials::Api::OpenRouter).key, 60.0) {
                     data.insert("openrouter".into(), credits);
                 }
                 if !management::authorized(app, req) {

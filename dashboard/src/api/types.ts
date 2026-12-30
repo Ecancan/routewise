@@ -296,6 +296,7 @@ export interface IntegrationState {
   credentials?: string[]
   manage_key?: boolean
   key_present?: boolean
+  usage_summary?: string
   usage_only?: boolean
   key_revision?: string
   note: string
