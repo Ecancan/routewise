@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { notifySaved, notifySaveError } from '@/lib/save-feedback'
-import { api, ApiError } from '@/api/client'
+import { api, ApiError, call } from '@/api/client'
 import type { DeviceLogin, IntegrationId, IntegrationState, IntegrationsStatus } from '@/api/types'
 import {
   AlertDialog,
@@ -118,7 +118,7 @@ export function IntegrationsPage() {
             return id === 'openrouter' ? (
               <OpenRouterCard key={id} info={info} refresh={status.refresh} onSaved={(next) => { if (status.data) status.replace({ ...status.data, openrouter: next }) }} />
             ) : (
-              <SubscriptionCard key={id} id={id} info={info} onSignIn={() => setDevice(id)} />
+              <SubscriptionCard key={id} id={id} info={info} refresh={status.refresh} onSignIn={() => setDevice(id)} />
             )
           })}
         </div>
@@ -140,7 +140,7 @@ function Head({ info }: { info: IntegrationState }) {
   return <StatusDot tone={ok ? 'live' : 'off'} label={STATE_LABEL[info.state] ?? info.state} />
 }
 
-function SubscriptionCard({ id, info, onSignIn }: { id: IntegrationId; info: IntegrationState; onSignIn: () => void }) {
+function SubscriptionCard({ id, info, onSignIn, refresh }: { refresh: () => Promise<void>; id: IntegrationId; info: IntegrationState; onSignIn: () => void }) {
   return (
     <Panel title={info.label} description={info.note} actions={<Head info={info} />}>
       <div className="flex flex-wrap items-center gap-3">
@@ -183,8 +183,61 @@ function SubscriptionCard({ id, info, onSignIn }: { id: IntegrationId; info: Int
           )}
         </div>
       </div>
+      {id === 'opencode-go' && info.manage_key && (
+        <GoKeyForm key={info.key_revision} info={info} refresh={refresh} />
+      )}
     </Panel>
   )
+}
+
+function GoKeyForm({ info, refresh }: { info: IntegrationState; refresh: () => Promise<void> }) {
+  const [key, setKey] = useState('')
+  const [usageOnly, setUsageOnly] = useState(info.usage_only ?? true)
+  const [busy, setBusy] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const update = async (remove: boolean) => {
+    if (busy || (saved && !remove)) return
+    setBusy(true)
+    try {
+      const body = remove ? { remove: true } : { api_key: key.trim() || undefined, usage_only: usageOnly }
+      const result = await call<{ status: string }>('/api/integrations/opencode-go/key', { ...body, key_revision: info.key_revision })
+      if (result.status !== (remove ? 'removed' : 'saved')) throw new Error('Unconfirmed key update')
+      setKey('')
+      setSaved(true)
+      notifySaved(remove ? 'Go key removed from Routewise' : 'OpenCode Go settings saved')
+      await refresh()
+    } catch (error) {
+      notifySaveError(error)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <form className="mt-4 grid gap-3 border-t pt-4" onSubmit={e => { e.preventDefault(); void update(false) }}>
+    <label className="grid gap-2 text-sm">OpenCode Go API key
+      <Input type="password" autoComplete="new-password" value={key} disabled={busy}
+        placeholder={info.key_present ? 'Saved · leave blank to keep' : 'Optional'}
+        onChange={e => {
+          const next = e.target.value
+          if (next.trim() !== key.trim()) setUsageOnly(next.trim() ? true : (info.usage_only ?? true))
+          setKey(next)
+          setSaved(false)
+        }} />
+    </label>
+    <label className="flex items-center gap-2 text-sm">
+      <input type="checkbox" checked={usageOnly} disabled={busy}
+        onChange={e => { setUsageOnly(e.target.checked); setSaved(false) }} />
+      Use this key for usage only
+    </label>
+    <p className="text-xs text-muted-foreground">{usageOnly
+      ? 'Only read quota with this key. Model requests require Console sign-in.'
+      : 'Try this key for models first. On 401 or 403, retry with Console if signed in.'}
+      {' '}Without a key, Console handles both. Saving a new key checks quota access only.</p>
+    <div className="flex flex-wrap gap-2">
+      <Button size="sm" disabled={busy || saved || (!key.trim() && (!info.key_present || usageOnly === info.usage_only))}>Save Go key</Button>
+      {info.key_present && <Button type="button" size="sm" variant="outline" disabled={busy}
+        onClick={() => { if (window.confirm('Remove the Go key from Routewise? Console sign-in will stay connected.')) { void update(true) } }}>Remove key</Button>}
+    </div>
+  </form>
 }
 
 function OpenRouterCard({ info, refresh, onSaved }: { info: IntegrationState; refresh: () => Promise<void>; onSaved: (next: IntegrationState) => void }) {

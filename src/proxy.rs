@@ -1337,7 +1337,7 @@ pub fn subscription_completion(
 ) -> Result<Value, Failure> {
     let body = util::merged(body, vec![("stream", json!(false))]);
     // Both callers resolve effective transport before dispatch. Never change it
-    // inside an admitted attempt or iterate through multiple Go credentials.
+    // inside an admitted attempt. Go may retry authentication on that same transport.
     if matches!(provider,"opencode-go"|"opencode-console"){return go::complete_exact(&body,model);}
     match providers::get(provider) {
         Some(p) => p.complete(&body, model, sid.unwrap_or("unknown")),
