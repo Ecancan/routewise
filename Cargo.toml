@@ -28,6 +28,7 @@ getrandom = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 percent-encoding = "2"
 libc = "0.2"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 
 [dev-dependencies]
 tempfile = "3"

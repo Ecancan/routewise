@@ -13,7 +13,7 @@ use crate::{
 use axum::http::HeaderMap;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::io::BufRead;
+use crate::inference as upstream;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -52,6 +52,7 @@ const WORKER_WARNING: &str = "The worker may have already performed the action. 
 
 /// Coarse reliability bucket for a failed upstream call (never message text).
 pub fn error_class(f: &Failure) -> &'static str {
+    if matches!(f.safe, Some(("timeout", _))) { return "timeout"; }
     if f.kind == Kind::WorkerOutcomeUnknown {
         return WORKER_UNKNOWN;
     }
@@ -99,10 +100,12 @@ pub fn scrub(text: &str, limit: usize) -> String {
 
 /// Human-readable failure detail for the Activity view (never prompt text).
 pub fn error_detail(f: &Failure, failover_to: Option<&str>) -> String {
+    if let Some(("timeout", detail)) = &f.safe { return detail.clone(); }
     if f.kind == Kind::WorkerOutcomeUnknown {
         let status = f.status.map(|s| format!(" (status {s})")).unwrap_or_default();
         return format!("Worker interrupted{status}; automatic failover blocked. {WORKER_WARNING}");
     }
+    if let Some((_, detail)) = &f.safe { return detail.clone(); }
     let mut text = f.type_name.clone();
     if let Some(c) = f.status {
         text += &format!(" (HTTP {})", c);
@@ -1631,6 +1634,9 @@ impl Exec<'_> {
             }
             let mut executed = None;
             let mut reported = String::new();
+            let seconds = upstream::seconds(cfg);
+            let mut go_usage = None;
+            let mut go_streamed = false;
             let mut replayed = false;
             self.turn.flow.attempt(&model);
             let result = (|| -> Result<Value, Failure> {
@@ -1643,7 +1649,7 @@ impl Exec<'_> {
                 }
                 let completion = if let Some(path) = adapter {
                     let mut reply = with_heartbeat(body, self.sink, &self.turn.sid, || {
-                        crate::acp::complete(&path, body, &model)
+                        crate::acp::complete_inference(&path, body, &model, seconds)
                     })?;
                     reply.as_object_mut().unwrap().remove("_execution_model");
                     reply
@@ -1661,7 +1667,11 @@ impl Exec<'_> {
                     reply
                 } else if matches!(provider.as_str(), "openai-codex" | "openai-api" | "anthropic-api") {
                     with_heartbeat(body, self.sink, &self.turn.sid, || {
-                        subscription_completion(&provider, &model, body, Some(&self.turn.sid))
+                        match provider.as_str() {
+                            "openai-codex" => codex::complete_inference(body, &model, &self.turn.sid, false, seconds),
+                            "openai-api" => crate::apikey::chat_inference(credentials::Api::OpenAi, body, &model, seconds),
+                            _ => crate::apikey::anthropic_inference(body, &model, false, seconds),
+                        }
                     })?
                 } else if custom::is_custom_id(&provider) && fixed {
                     let reply = custom::complete(cfg, &provider, &model, body)?;
@@ -1674,6 +1684,27 @@ impl Exec<'_> {
                     with_heartbeat(body, self.sink, &self.turn.sid, || {
                         custom::complete(cfg, &provider, &model, body)
                     })?
+                } else if matches!(provider.as_str(), "opencode-go" | "opencode-console") {
+                    if body["stream"] != true {
+                        go::complete_inference(body, &model, seconds)?
+                    } else {
+                        match go::stream_inference(body, &model, seconds, |mut frame| {
+                            if let Some(value) = observed_model(s(&frame, "model")) { reported = value.to_owned(); }
+                            if frame["usage"].is_object() { go_usage = Some(frame["usage"].clone()); }
+                            if frame["choices"].is_array() {
+                                self.sink.open_sse(200);
+                                frame["model"] = json!("auto");
+                                self.sink.write(sse_line(&frame)).map_err(|_| Failure::new("BrokenPipeError", Kind::Connection, "client disconnected"))?;
+                            }
+                            Ok(())
+                        })? {
+                            Some(payload) => payload,
+                            None => {
+                                go_streamed = true;
+                                return Ok(json!({"usage":go_usage}));
+                            }
+                        }
+                    }
                 } else {
                     subscription_completion(&provider, &model, body, Some(&self.turn.sid))?
                 };
@@ -1709,6 +1740,10 @@ impl Exec<'_> {
                             translated.as_ref().or_else(|| payload.get("usage")),
                             if local { "local" } else { "subscription" }, None, latency,
                         );
+                    }
+                    if go_streamed {
+                        let _ = self.sink.write(b"data: [DONE]\n\n".to_vec());
+                        return Ok(None);
                     }
                     if matches!(provider.as_str(), "claude-code" | "openai-codex") && !local {
                         // Restore the numeric Chat contract only after recording the nullable measurement.
@@ -2073,56 +2108,65 @@ impl Exec<'_> {
         let send = admission::begin(&mut operation, self.sink, "openrouter", bound)?;
         *dispatched = true;
         self.turn.flow.attempt(model);
-        let result=(|| {
-        if !stream {
-            let mut payload = req.post_json(&outbound)?;
-            *reported = s(&payload, "model").to_owned();
-            *usage = payload.get("usage").cloned();
-            if let Some(o) = payload.as_object_mut() {
-                o.insert("model".into(), json!("auto"));
-            }
-            return Ok(Step::Done(Some(payload)));
-        }
-        let (status, mut reader) = req.post_stream(&outbound)?;
-        self.sink.open_sse(status);
-        *started = true;
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let n = reader
-                .read_until(b'\n', &mut line)
-                .map_err(crate::http::stream_failure)?;
-            if n == 0 {
-                break;
-            }
-            let mut out = line.clone();
-            if line.starts_with(b"data: ") && line.trim_ascii() != b"data: [DONE]" {
-                let mut event: Value = serde_json::from_slice(&line[6..])
-                    .map_err(|e| Failure::new("JSONDecodeError", Kind::Value, e.to_string()))?;
-                if util::truthy(util::get(&event, "error")) {
-                    return Err(Failure::runtime("upstream stream error"));
-                }
-                if event.get("usage").map(Value::is_object).unwrap_or(false) {
-                    *usage = event.get("usage").cloned();
-                }
-                if reported.is_empty() {
-                    *reported = s(&event, "model").to_owned();
-                }
-                if let Some(o) = event.as_object_mut() {
-                    o.insert("model".into(), json!("auto"));
-                }
-                out = format!("data: {}\n", event).into_bytes();
-            }
-            self.sink.write(out).map_err(|_| {
-                Failure::new("BrokenPipeError", Kind::Connection, "client disconnected")
-            })?;
-        }
-        Ok(Step::Done(None))
-        })();
+        let result = openrouter_http(&req, &outbound, upstream::seconds(self.cfg), stream, self.sink, started, usage, reported);
         let retry=!*started && result.as_ref().is_err_and(|e|admission::safe(e));
         send.finish(usage.as_ref(),result.as_ref().err(),retry)?;
         result
     }
+}
+
+fn observed_model(model: &str) -> Option<&str> {
+    (model != "auto" && !model.is_empty() && model.len() <= 256
+        && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:+@-/".contains(&b)))
+        .then_some(model)
+}
+
+fn openrouter_http(
+    request: &Request<'_>, outbound: &Value, seconds: u64, stream: bool,
+    sink: &Sink, started: &mut bool, usage: &mut Option<Value>, reported: &mut String,
+) -> Result<Step, Failure> {
+    let response = if stream {
+        upstream::post_sse(request, outbound, seconds)?
+    } else {
+        upstream::Response::Json(upstream::post_json(request, outbound, seconds)?)
+    };
+    let write = |bytes: Vec<u8>| sink.write(bytes).map_err(|_| {
+        Failure::new("BrokenPipeError", Kind::Connection, "client disconnected")
+    });
+    match response {
+        upstream::Response::Json(mut payload) => {
+            *reported = observed_model(s(&payload, "model")).unwrap_or_default().to_owned();
+            *usage = payload.get("usage").filter(|u| u.is_object()).cloned();
+            payload = upstream::chat_json(payload)?;
+            payload["model"] = json!("auto");
+            if !stream { return Ok(Step::Done(Some(payload))); }
+            sink.open_sse(200);
+            *started = true;
+            for chunk in stream_chunks(&payload) { write(sse_line(&chunk))?; }
+            if let Some(u) = usage {
+                write(sse_line(&json!({"id":payload["id"],"object":"chat.completion.chunk",
+                    "created":payload["created"],"model":"auto","choices":[],"usage":u})))?;
+            }
+        }
+        upstream::Response::Sse(mut response) => {
+            // Do not expose upstream metadata/comment frames as user output or allow
+            // them to mark a successful inference. DONE must be validated by the parser.
+            while let Some(mut event) = response.next_event()? {
+                let has_choices = event["choices"].is_array();
+                if let Some(u) = event.get("usage").filter(|u| u.is_object()) { *usage = Some(u.clone()); }
+                if response.has_progress() {
+                    if let Some(model) = observed_model(s(&event, "model")) { *reported = model.to_owned(); }
+                }
+                if !has_choices { continue; }
+                if !*started { sink.open_sse(response.status()); *started = true; }
+                event["model"] = json!("auto");
+                write(sse_line(&event))?;
+            }
+        }
+    }
+    write(b"data: [DONE]\n\n".to_vec())?;
+    Ok(Step::Done(None))
+
 }
 
 enum Step {

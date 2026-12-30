@@ -15,9 +15,8 @@ use std::sync::OnceLock;
 pub const SESSION_SECONDS: i64 = 12 * 3600;
 pub const PUBLIC_READS: [&str; 3] = ["/api/stats", "/api/activity/summary", "/api/limits"];
 pub const UNAUTHENTICATED_POSTS: [&str; 2] = ["/api/session", "/api/logout"];
-const EDITABLE: [&str; 21] = [
-    "codex_first_seconds",
-    "codex_idle_seconds",
+const EDITABLE: [&str; 20] = [
+    crate::inference::FIELD,
     "routes",
     "model_selection",
     "decision_model",
@@ -126,6 +125,7 @@ pub fn ready_account(email: &str) -> bool {
 }
 
 pub fn legacy_config(mut cfg: Value) -> Value {
+    crate::inference::resolve_config(&mut cfg);
     if let Some(o) = cfg.as_object_mut() {
         o.remove("orchestration");
         o.remove("swarm"); // Never expose pre-migration private configuration.
@@ -706,6 +706,7 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
                 }
             }
             validate::validate(&cfg).map_err(Failure::value)?;
+            crate::inference::resolve_config(&mut cfg);
             util::atomic_json(&app.config_path, &cfg)
                 .map_err(|e| Failure::new("OSError", crate::http::Kind::Other, e.to_string()))?;
             if let Ok(mut c) = app.cfg.write() {

@@ -29,13 +29,15 @@ if [ "$2" = 'Reply OK' ]; then
 fi
 /bin/cat > /dev/null
 printf '%s\n' "$$" >> "$HOME/parent.pid"
+[ "$CASE" = first-response ] && { echo '{"type":"system","subtype":"init"}'; exec /bin/sleep 60; }
+[ "$CASE" = stream-idle ] && /bin/sleep 1
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"fixture progress"}]}}'
 printf '%s\n' 'fixture stderr' >&2
 case "$CASE" in
   success)
     printf '%s' '{"type":"result","result":"done","is_error":false,"usage":{"input_tokens":3,"output_tokens":2}}'
     exit 0 ;;
-  exec-open) exec /bin/sleep 60 ;;
+  exec-open|stream-idle) exec /bin/sleep 60 ;;
   exec-closed)
     # A fresh timer after EOF would add this delay to the configured timeout.
     /bin/sleep 5
@@ -67,6 +69,11 @@ function processState(pid) {
 }
 
 async function exercise(t, scenario, stream = false) {
+  const progressWins = ['first-response', 'stream-idle'].includes(scenario)
+  const inferenceSeconds = progressWins ? 2 : 120
+  const expectedTimeoutMs = progressWins ? inferenceSeconds * 1000 + (scenario === "stream-idle" ? 1000 : 0) : timeoutMs
+  const expectedDetail = scenario === 'first-response' ? 'first_response 2s'
+    : scenario === 'stream-idle' ? 'stream_idle 2s' : 'operational_cap 30s'
   const home = mkdtempSync(join(tmpdir(), 'rw-run-live-'))
   const file = name => join(home, name)
   const pids = name => existsSync(file(name))
@@ -81,6 +88,7 @@ async function exercise(t, scenario, stream = false) {
     const route = { provider: 'anthropic', model: 'claude-test', credential: 'anthropic' }
     cfg.decision_backends = [{ provider: 'openrouter', model: 'unused' }]
     cfg.matrix_refresh = { max_age_seconds: 0 }
+    cfg.inference_timeout_seconds = inferenceSeconds
     cfg.anthropic_direct = false
     cfg.fallback_free_only = false
     cfg.routes.subscription = [route]
@@ -118,7 +126,7 @@ async function exercise(t, scenario, stream = false) {
     const token = await managedKey(url, await dashboardSession(url))
     const started = performance.now()
     const response = await fetch(url + '/v1/chat/completions', {
-      method: 'POST', signal: AbortSignal.timeout(timeoutMs + 8000),
+      method: 'POST', signal: AbortSignal.timeout(expectedTimeoutMs + 8000),
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'auto', stream, messages: [{ role: 'user', content: 'Say hi' }] }),
     })
@@ -144,7 +152,7 @@ async function exercise(t, scenario, stream = false) {
     assert.equal(row.provider, 'claude-code')
     assert.equal(row.cost_basis, 'subscription')
     assert.equal(row.cost_usd, null)
-    t.diagnostic(`response=${elapsedMs}ms worker=${row.latency_ms}ms HTTP=${response.status} ledger=${row.provider}/${row.status}/${row.error_class || '-'} parent=${parents[0]} children=${children.join(',') || '-'}`)
+    t.diagnostic(`response=${elapsedMs}ms worker=${row.latency_ms}ms HTTP=${response.status} ledger=${row.provider}/${row.status}/${row.error_class || '-'} ${row.error_detail || '-'} parent=${parents[0]} children=${children.join(',') || '-'}`)
     if (scenario === 'success') {
       assert.equal(response.status, 200)
       assert.equal(JSON.parse(body).choices[0].message.content, 'done')
@@ -157,12 +165,12 @@ async function exercise(t, scenario, stream = false) {
       assert.equal(row.cache_write_tokens, null)
       assert.equal(row.total_tokens, null)
     } else {
-      assert.ok(elapsedMs >= timeoutMs - 50 && elapsedMs < timeoutMs + 2500, `unexpected response time: ${elapsedMs}ms`)
-      assert.ok(row.latency_ms >= timeoutMs - 50 && row.latency_ms < timeoutMs + 1500, `unexpected worker time: ${row.latency_ms}ms`)
+      assert.ok(elapsedMs >= expectedTimeoutMs - 50 && elapsedMs < expectedTimeoutMs + 2500, `unexpected response time: ${elapsedMs}ms`)
+      assert.ok(row.latency_ms >= expectedTimeoutMs - 50 && row.latency_ms < expectedTimeoutMs + 1500, `unexpected worker time: ${row.latency_ms}ms`)
       assert.equal(row.status, 'error')
       // The internal timeout remains 504; the public no-retry contract is separate.
-      assert.equal(row.error_class, 'worker_outcome_unknown')
-      assert.match(row.error_detail, /Worker interrupted \(status 504\); automatic failover blocked/)
+      assert.equal(row.error_class, 'timeout')
+      assert.equal(row.error_detail, expectedDetail)
       assert.equal(row.input_tokens, null)
       assert.equal(row.output_tokens, null)
       assert.equal(row.usage_state, 'missing')
@@ -201,3 +209,5 @@ async function exercise(t, scenario, stream = false) {
 for (const scenario of ['success', 'exec-open', 'exec-closed', 'child-both', 'child-stdout', 'child-stderr']) {
   test(`run_live ${scenario}`, t => exercise(t, scenario, scenario === 'child-stdout'))
 }
+test('run_live first-response beats operational cap', t => exercise(t, 'first-response'))
+test('run_live stream-idle beats operational cap', t => exercise(t, 'stream-idle', true))

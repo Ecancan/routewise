@@ -27,6 +27,10 @@ pub enum RunError {
     Spawn(std::io::Error),
     /// The deadline passed; the child was killed (Python `TimeoutExpired`).
     Timeout,
+    /// The inference clock won over the process cap. Keep its state at expiry.
+    ProgressTimeout(crate::inference::Clock),
+    /// A started child could not be polled; its outcome is unknown.
+    Wait,
 }
 
 pub struct Spec<'a> {
@@ -125,6 +129,13 @@ pub fn quick(program: &str, args: &[&str], timeout_secs: f64) -> Option<Output> 
 struct LivePipe<R> {
     pipe: R,
     deadline: Instant,
+    progress: Option<ProgressClock>,
+}
+
+pub type ProgressClock = std::sync::Arc<std::sync::Mutex<crate::inference::Clock>>;
+
+fn live_deadline(cap: Instant, progress: Option<&ProgressClock>) -> Instant {
+    progress.map(|clock| clock.lock().unwrap_or_else(|e| e.into_inner()).deadline().min(cap)).unwrap_or(cap)
 }
 
 impl<R: Read + AsRawFd> Read for LivePipe<R> {
@@ -133,7 +144,7 @@ impl<R: Read + AsRawFd> Read for LivePipe<R> {
             return Ok(0);
         }
         loop {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            let remaining = live_deadline(self.deadline, self.progress.as_ref()).saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(std::io::ErrorKind::TimedOut.into());
             }
@@ -182,12 +193,13 @@ pub fn run_live_with_deadline(
     latest: Option<Instant>,
     on_line: impl FnMut(&str, Instant) + Send + 'static,
 ) -> Result<Output, RunError> {
-    run_live_with_start(spec, latest, || {}, on_line)
+    run_live_with_start(spec, latest, None, || {}, on_line)
 }
 
 pub fn run_live_with_start(
     spec: Spec<'_>,
     latest: Option<Instant>,
+    progress: Option<ProgressClock>,
     on_start: impl FnOnce(),
     mut on_line: impl FnMut(&str, Instant) + Send + 'static,
 ) -> Result<Output, RunError> {
@@ -226,48 +238,60 @@ pub fn run_live_with_start(
     thread::scope(|s| {
         let out_pipe = child.stdout.take();
         let err_pipe = child.stderr.take();
+        let err_progress = progress.clone();
         let err_t = s.spawn(move || {
             let mut buf = Vec::new();
             if let Some(pipe) = err_pipe {
-                let _ = LivePipe { pipe, deadline }.read_to_end(&mut buf);
+                let _ = LivePipe { pipe, deadline, progress: err_progress }.read_to_end(&mut buf);
             }
             buf
         });
         // A stalled journal callback must not hold the caller past the deadline.
+        let line_progress = progress.clone();
         let line_t = thread::spawn(move || {
             let mut lines: Vec<String> = Vec::new();
             if let Some(pipe) = out_pipe {
-                let reader = std::io::BufReader::new(LivePipe { pipe, deadline });
+                let reader = std::io::BufReader::new(LivePipe { pipe, deadline, progress: line_progress.clone() });
                 for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
-                    if Instant::now() >= deadline { break; }
-                    on_line(&line, deadline);
+                    let current = live_deadline(deadline, line_progress.as_ref());
+                    if Instant::now() >= current { break; }
+                    on_line(&line, current);
                     lines.push(line);
                 }
             }
             lines
         });
         let status = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let guard = progress.as_ref().map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+            let clock = guard.as_deref().copied();
+            // Compare the deadline and record its cause from the same snapshot,
+            // before cleanup or late stdout can change the progress clock.
+            let winner = clock.filter(|clock| clock.deadline() < deadline);
+            let remaining = winner.map_or(deadline, |clock| clock.deadline()).saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                break None;
+                break Err(winner.map_or(RunError::Timeout, RunError::ProgressTimeout));
             }
+            drop(guard);
             // Don't reap the group leader while its pipes are still open. That
             // keeps its PID (our process group ID) reserved for timeout cleanup.
             if line_t.is_finished() && err_t.is_finished() {
                 match child.try_wait() {
-                    Ok(Some(status)) => break Some(status),
+                    Ok(Some(status)) => break Ok(status),
                     Ok(None) => {}
-                    Err(_) => break None,
+                    Err(_) => break Err(RunError::Wait),
                 }
             }
             thread::sleep(remaining.min(Duration::from_millis(10)));
         };
-        let Some(status) = status else {
-            // SAFETY: spawn made the unreaped child the leader of its own group.
-            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(RunError::Timeout);
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => {
+                // SAFETY: spawn made the unreaped child the leader of its own group.
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
         };
         Ok(Output {
             code: status.code(),

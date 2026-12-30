@@ -241,7 +241,8 @@ pub fn validate(cfg: &Value) -> R {
             return err(format!("{} must be boolean", field));
         }
     }
-    for field in ["codex_first_seconds", "codex_idle_seconds"] {
+    for field in [crate::inference::FIELD, "codex_first_seconds", "codex_idle_seconds"] {
+        if field != crate::inference::FIELD && cfg.get(crate::inference::FIELD).is_some() { continue; }
         if cfg.get(field).is_some_and(|v| !matches!(v.as_u64(), Some(1..=300))) {
             return err(format!("{field} must be an integer from 1 to 300"));
         }

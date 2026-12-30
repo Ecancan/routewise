@@ -175,7 +175,8 @@ async function exercise(t, mode, stream, cut) {
     } else {
       assert.equal(attempts.length, 1)
       assert.equal(attempts[0].provider, 'claude-code')
-      assert.equal(attempts[0].error_class, 'worker_outcome_unknown')
+      assert.equal(attempts[0].error_class, cut === 'timeout' ? 'timeout' : 'worker_outcome_unknown')
+      if (cut === 'timeout') assert.equal(attempts[0].error_detail, 'operational_cap 30s')
       assert.equal(response.status, stream ? 200 : 422)
       assert.equal(frames.filter(f => f.error).length, 1)
       const { error } = frames.at(-1)

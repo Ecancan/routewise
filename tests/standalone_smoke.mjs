@@ -47,6 +47,12 @@ function startMock({ failModel, failSeed, accountModels, catalogModels } = {}) {
       } else if (req.url.startsWith('/v1/benchmarks?') && catalogModels) {
         res.end(JSON.stringify({ data: [] }))
       } else if (req.url === '/v1/chat/completions') {
+        if (body.seed === 931) {
+          const timer = setTimeout(() => res.end(JSON.stringify({ model: body.model,
+            choices: [{ message: { role: 'assistant', content: 'too late' } }] })), 2500)
+          res.on('close', () => clearTimeout(timer))
+          return
+        }
         if (body.stream) {
           res.setHeader('content-type', 'text/event-stream')
           const reportedModel = body.seed === 123 ? 'fixture/substitution' : body.model
@@ -535,8 +541,12 @@ test('authenticated Matrix discovery, strict direct calls and unchanged Auto', a
   assert(events.some(e => e.model === 'org/fail' && e.status === 'error'))
 
   for (const seed of [123, 124]) {
-    const errored = await (await rw.ask({ model: id, stream: true, seed })).text()
-    assert.match(errored, /Direct upstream stream interrupted/)
+    const response = await rw.ask({ model: id, stream: true, seed })
+    const errored = await response.text()
+    // Reject a substituted model before opening SSE. Once valid output has
+    // been exposed, report a terminal stream error rather than restarting.
+    assert.equal(response.status, seed === 123 ? 502 : 200)
+    assert.match(errored, seed === 123 ? /Direct upstream request failed/ : /Direct upstream stream interrupted/)
     assert.doesNotMatch(errored, /fixture\/substitution/)
   }
   events = (await rw.activity()).events.filter(e => e.kind === 'inference')
@@ -552,6 +562,47 @@ test('authenticated Matrix discovery, strict direct calls and unchanged Auto', a
   assert.equal((await auto.json()).model, 'auto')
   events = (await rw.activity()).events.filter(e => e.kind === 'inference')
   assert.equal(events.length, 6)
+})
+
+test('shared inference deadline stops a slow OpenAI completion', async t => {
+  const mock = await startMock()
+  t.after(() => { mock.server.closeAllConnections(); mock.server.close() })
+  const route = { provider: 'openai-api', model: 'a' }
+  const rw = await boot({ route, env: { ROUTEWISE_OPENAI_API_KEY: 'fixture-only',
+    ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${mock.port}/v1` }, configure(cfg, vars) {
+    cfg.codex_first_seconds = 7
+    cfg.codex_idle_seconds = 9
+    cfg.matrix_refresh = { max_age_seconds: 0 }
+    cfg.orchestration = { catalog: { allow: ['openai-api/a'] } }
+    writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: [route] }))
+  } })
+  t.after(rw.stop)
+  const url = `${rw.origin}/api/config`
+  assert.equal((await fetch(url)).status, 401)
+  const headers = { ...rw.session, origin: rw.origin, 'content-type': 'application/json' }
+  const policy = async () => (await fetch(url, { headers })).json()
+  assert.equal((await policy()).inference_timeout_seconds, 7)
+  const save = v => fetch(url, { method: 'POST', headers, body: JSON.stringify({ inference_timeout_seconds: v }) })
+  assert.equal((await save(1.5)).status, 400)
+  assert.equal((await policy()).inference_timeout_seconds, 7)
+  assert.equal((await save(1)).status, 200)
+  assert.equal((await policy()).inference_timeout_seconds, 1)
+  const persisted = JSON.parse(readFileSync(join(rw.env.ROUTEWISE_VAR_DIR, 'routes.json'), 'utf8'))
+  assert.equal(persisted.inference_timeout_seconds, 1)
+  assert.equal(persisted.codex_first_seconds, undefined)
+  assert.equal(persisted.codex_idle_seconds, undefined)
+  const res = await rw.ask({ model: 'openai-api/a', seed: 931 }, 'slow-first', AbortSignal.timeout(5000))
+  const body = await res.text()
+  assert.equal(mock.seen.filter(r => r.body?.seed === 931).length, 1)
+  assert.equal(res.status, 504, body)
+  assert.doesNotMatch(body, /too late/)
+  const activity = await fetch(`${rw.origin}/api/activity`, { headers })
+  assert.equal(activity.status, 200)
+  const attempts = (await activity.json()).events.filter(e => e.kind === 'inference')
+  assert.equal(attempts.length, 1)
+  assert.equal(attempts[0].status, 'error')
+  assert.equal(attempts[0].error_class, 'timeout')
+  assert.equal(attempts[0].error_detail, 'first_response 1s')
 })
 
 test('priced legacy Auto and direct admit the same model under a small budget', async t => {
@@ -856,8 +907,7 @@ for (const mode of ['recover', 'disconnect', 'partial', 'pre-ack', 'pre-ack-no-r
     `, { mode: 0o700 })
     const rw = await boot({ route: { provider: 'openai-codex', model: 'gpt-test' },
       env: { PATH: bin, MODE: mode, COUNT: count }, configure(cfg) {
-        cfg.codex_first_seconds = mode === 'first' ? 1 : 5
-        cfg.codex_idle_seconds = 1
+        cfg.inference_timeout_seconds = 1
       } })
     t.after(rw.stop)
     const response = await rw.ask({})
@@ -866,7 +916,9 @@ for (const mode of ['recover', 'disconnect', 'partial', 'pre-ack', 'pre-ack-no-r
     assert.doesNotMatch(body + rw.logs(), /PRIVATE-WARNING/)
     if (mode === 'recover') assert.match(body, /RECOVERED/)
     else assert.ok(!response.ok, body)
-    if (mode === 'first' || mode === 'idle') assert.match(rw.logs(), new RegExp(mode + '.*1s'))
+    if (mode === 'first' || mode === 'idle') {
+      assert.match(rw.logs(), new RegExp((mode === 'first' ? 'first_response' : 'stream_idle') + ' 1s'))
+    }
   })
 }
 
