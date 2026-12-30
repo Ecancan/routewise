@@ -6,6 +6,7 @@
 #   scripts/install.sh --pull       git pull --ff-only first (the one-command upgrade)
 #
 # Options:
+#   --with-acp       install pinned Codex and Claude ACP adapters (requires npm)
 #   --pull           update the checkout with `git pull --ff-only` before building
 #   --no-restart     build and migrate only; leave a running service alone
 #   --no-rustup      never install the Rust toolchain; fail if cargo is missing
@@ -22,9 +23,10 @@ MIN_RUST="1.80"
 PATH="${CARGO_HOME:-${HOME:-}/.cargo}/bin:$PATH"
 export PATH
 
-PULL=0 RESTART=1 RUSTUP=1 SERVICE="" PORT=8766 MODE=full
+ACP=0 PULL=0 RESTART=1 RUSTUP=1 SERVICE="" PORT=8766 MODE=full
 while [ $# -gt 0 ]; do
   case "$1" in
+    --with-acp) ACP=1 ;;
     --pull) PULL=1 ;;
     --no-restart) RESTART=0 ;;
     --no-rustup) RUSTUP=0 ;;
@@ -32,7 +34,7 @@ while [ $# -gt 0 ]; do
     --port) PORT=${2:?--port needs a number}; shift ;;
     --needs-build) MODE=needs-build ;;
     --build-only) MODE=build-only ;;
-    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "install.sh: unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
@@ -208,6 +210,25 @@ esac
 if [ "$PULL" = 1 ]; then
   say "Updating the checkout (git pull --ff-only)"
   git -C "$ROOT" pull --ff-only
+fi
+if [ "$ACP" = 1 ]; then
+  command -v npm >/dev/null || die "--with-acp requires npm"
+  mkdir -p "$BIN_DIR/acp"
+  npm install --prefix "$BIN_DIR/acp" --no-audit --no-fund --save-exact \
+    node@22.24.0 @agentclientprotocol/codex-acp@2.18.0 @agentclientprotocol/claude-agent-acp@0.120.1
+  mkdir -p "$BIN_DIR/acp/bin"
+  for adapter in codex-acp claude-agent-acp; do
+    test -x "$BIN_DIR/acp/node_modules/.bin/$adapter" || die "missing $adapter"
+    wrapper=$(mktemp "$BIN_DIR/acp/bin/.wrapper.XXXXXX")
+    cat > "$wrapper" <<'WRAPPER'
+#!/bin/sh
+dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../node_modules/.bin" && pwd) || exit 1
+export PATH="$dir:$PATH"
+exec "$dir/${0##*/}" "$@"
+WRAPPER
+    chmod 755 "$wrapper"
+    mv -f "$wrapper" "$BIN_DIR/acp/bin/$adapter"
+  done
 fi
 old_version=$([ -x "$BIN" ] && "$BIN" version 2>/dev/null || echo "none (Python or fresh install)")
 build

@@ -131,6 +131,11 @@ cargo test --locked                     # optional: the unit tests
 
 **Check:** `bin/routewise version` prints the version (`routewise 0.4.0` or newer). `scripts/install.sh` also links `~/.local/bin/routewise`, so `routewise` works from any directory once `~/.local/bin` is on `PATH`.
 
+#### Optional ACP adapters
+
+
+Run `scripts/install.sh --with-acp --no-restart` with npm available to install pinned Codex and Claude adapters and their private Node runtime under `bin/acp/`. On the next start, `scripts/serve.sh` discovers them automatically. Installation does not enable ACP or authenticate providers. The default install does not require npm.
+
 ### Step 3 — Create the routing config
 
 ```bash
