@@ -223,6 +223,11 @@ pub fn validate(cfg: &Value) -> R {
             return err(format!("{} must be boolean", field));
         }
     }
+    for field in ["codex_first_seconds", "codex_idle_seconds"] {
+        if cfg.get(field).is_some_and(|v| !matches!(v.as_u64(), Some(1..=300))) {
+            return err(format!("{field} must be an integer from 1 to 300"));
+        }
+    }
     if let Some(evo) = cfg.get("evolution") {
         validate_evolution(evo)?;
     }

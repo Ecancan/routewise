@@ -4,16 +4,24 @@
 use crate::{live_events, http::{Failure, Kind}};
 use crate::{util, warn};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const LOG: &str = "routewise.codex_subscription";
-const TURN_IDLE_TIMEOUT: f64 = 60.0;
+const PRE_OUTPUT: &str = "CodexConnectionLostBeforeOutput";
+
+fn transport_error(error: &Value) -> bool {
+    let info = &error["codexErrorInfo"];
+    ["responseStreamConnectionFailed", "responseStreamDisconnected"]
+        .iter().any(|key| info[*key].is_object() && info[*key]["httpStatusCode"].is_null())
+}
+
+fn disconnected() -> Failure {
+    Failure::new(PRE_OUTPUT, Kind::Connection, "Codex connection closed before output")
+}
 const TURN_DEADLINE: f64 = 300.0;
 
 fn not_found() -> Failure {
@@ -28,8 +36,8 @@ struct Server {
     child: Child,
     stdin: ChildStdin,
     events: Receiver<Value>,
+    pre_ack: std::collections::VecDeque<Value>,
     usage: Value,
-    stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl Server {
@@ -38,7 +46,7 @@ impl Server {
             .args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|_| not_found())?;
         let stdin = child
@@ -49,7 +57,6 @@ impl Server {
             .stdout
             .take()
             .ok_or_else(|| Failure::runtime("Codex stdout unavailable"))?;
-        let stderr = child.stderr.take();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -65,32 +72,12 @@ impl Server {
                 }
             }
         });
-        // stderr must be drained: an unread pipe fills up and blocks codex.
-        let tail = Arc::new(Mutex::new(VecDeque::with_capacity(20)));
-        if let Some(stderr) = stderr {
-            let tail = Arc::clone(&tail);
-            thread::spawn(move || {
-                for line in BufReader::new(stderr).lines() {
-                    let Ok(line) = line else { break };
-                    let line = line.trim_end();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if let Ok(mut t) = tail.lock() {
-                        if t.len() == 20 {
-                            t.pop_front();
-                        }
-                        t.push_back(util::take_chars(line, 300));
-                    }
-                }
-            });
-        }
         let mut server = Server {
             child,
             stdin,
             events: rx,
+            pre_ack: Default::default(),
             usage: json!({}),
-            stderr_tail: tail,
         };
         server.send(&json!({"method": "initialized"}))?;
         Ok(server)
@@ -105,17 +92,7 @@ impl Server {
             ),
             Err(_) => "unknown".into(),
         };
-        let tail: Vec<String> = self
-            .stderr_tail
-            .lock()
-            .map(|t| t.iter().rev().take(5).rev().cloned().collect())
-            .unwrap_or_default();
-        let joined = if tail.is_empty() {
-            "-".to_string()
-        } else {
-            tail.join(" | ")
-        };
-        format!("codex {}; stderr tail: {}", alive, joined)
+        format!("codex {}", alive)
     }
 
     fn send(&mut self, obj: &Value) -> Result<(), Failure> {
@@ -132,13 +109,22 @@ impl Server {
         loop {
             let recv = match self.events.recv_timeout(Duration::from_secs(30)) {
                 Ok(v) => v,
-                Err(_) => return Err(Failure::timeout(format!("{} timed out", method))),
+                Err(RecvTimeoutError::Disconnected) if self.pre_ack.iter().any(|event| {
+                    (event["method"] == "error" && !transport_error(&event["params"]["error"]))
+                        || matches!(event["method"].as_str(), Some("thread/tokenUsage/updated" | "turn/completed"))
+                        || event["method"].as_str().is_some_and(|m| m.starts_with("item/"))
+                }) => return Err(Failure::new("ConnectionError", Kind::Connection, "Codex stream interrupted")),
+                Err(RecvTimeoutError::Disconnected) => return Err(disconnected()),
+                Err(RecvTimeoutError::Timeout) => return Err(Failure::timeout(format!("{} timed out", method))),
             };
             if recv.get("id").and_then(Value::as_str) == Some(rid.as_str()) {
                 if let Some(err) = recv.get("error") {
                     return Err(Failure::runtime(format!("RPC error {}: {}", method, err)));
                 }
                 return Ok(recv.get("result").cloned().unwrap_or_else(|| json!({})));
+            }
+            if method == "turn/start" && recv.get("method").is_some() {
+                self.pre_ack.push_back(recv);
             }
         }
     }
@@ -150,35 +136,54 @@ impl Server {
             tool_calls: Vec::new(),
             answer: Answer::default(),
         };
+        let cfg = crate::router::read_config(None)?;
+        let seconds = |key: &str, default| cfg[key].as_u64().filter(|n| (1..=300).contains(n)).unwrap_or(default) as f64;
+        let first = seconds("codex_first_seconds", 180);
+        let idle = seconds("codex_idle_seconds", 90);
         let start = Instant::now();
-        let drain = 0.5;
+        let mut progress: Option<f64> = None;
+        let mut retry_safe = true;
         let mut events = 0usize;
         let mut last_method = String::from("None");
         loop {
             let elapsed = start.elapsed().as_secs_f64();
             let remaining = TURN_DEADLINE - elapsed;
-            let wait = if out.tool_calls.is_empty() {
-                TURN_IDLE_TIMEOUT
+            let wait = if !out.tool_calls.is_empty() {
+                0.5
+            } else if let Some(at) = progress {
+                idle - (elapsed - at)
             } else {
-                drain
+                first - elapsed
             };
-            let recv = if remaining <= 0.0 {
+            let recv = if remaining <= 0.0 || wait <= 0.0 {
                 Err(RecvTimeoutError::Timeout)
+            } else if let Some(event) = self.pre_ack.pop_front() {
+                Ok(event)
             } else {
                 self.events
                     .recv_timeout(Duration::from_secs_f64(wait.min(remaining)))
             };
             let recv = match recv {
                 Ok(v) => v,
-                Err(_) => {
+                Err(reason) => {
                     if !out.tool_calls.is_empty() {
                         return Ok(out);
                     }
                     let elapsed = start.elapsed().as_secs_f64();
+                    if reason == RecvTimeoutError::Disconnected {
+                        return Err(if retry_safe && progress.is_none() && !has_counts(&self.usage) {
+                            disconnected()
+                        } else {
+                            Failure::new("ConnectionError", Kind::Connection, "Codex stream interrupted")
+                        });
+                    }
                     let why = if elapsed >= TURN_DEADLINE {
                         format!("turn deadline {:.0}s reached", TURN_DEADLINE)
                     } else {
-                        format!("no event for {:.0}s", wait)
+                        match progress {
+                            None => format!("first output timeout {first}s"),
+                            Some(_) => format!("stream idle timeout {idle}s"),
+                        }
                     };
                     let detail = format!(
                         "{} after {:.1}s, {} events, last={}, agent_text={} chars; {}",
@@ -213,11 +218,25 @@ impl Server {
                 Some(p) if util::truthy(p) => p.clone(),
                 _ => json!({}),
             };
+            if params["turnId"].as_str().is_some_and(|id| id != turn_id) {
+                continue;
+            }
+            // Metadata is not output and must not extend either timer.
+            let text = match method.as_str() {
+                "item/agentMessage/delta" => params["delta"].as_str(),
+                "item/completed" if params["item"]["type"] == "agentMessage" => params["item"]["text"].as_str(),
+                _ => None,
+            };
+            if text.is_some_and(|s| !s.is_empty()) {
+                progress = Some(start.elapsed().as_secs_f64());
+            }
+            if (method == "error" && !transport_error(&params["error"]))
+                || method == "item/tool/call" || method == "thread/tokenUsage/updated"
+                || (method.starts_with("item/") && !matches!(params["item"]["type"].as_str(), Some("userMessage" | "reasoning" | "agentMessage"))) {
+                retry_safe = false;
+            }
             match method.as_str() {
                 "thread/tokenUsage/updated" => {
-                    if params["turnId"].as_str().is_some_and(|id| id != turn_id) {
-                        continue;
-                    }
                     if let Some(usage) = params.get("tokenUsage").filter(|v| has_counts(v) || has_counts(&v["total"]) || has_counts(&v["last"])) {
                         self.usage = usage.clone();
                     }
@@ -229,6 +248,16 @@ impl Server {
                 }
                 "item/tool/call" if recv.get("id").is_some() => out.tool_calls.push(params),
                 "turn/completed" => {
+                    let turn = &params["turn"];
+                    if retry_safe && progress.is_none() && turn["id"] == turn_id
+                        && turn["status"] == "failed" && transport_error(&turn["error"])
+                        && turn["tokenUsage"].is_null()
+                        && turn["items"].as_array().is_some_and(|items| items.iter().all(|item| {
+                            matches!(item["type"].as_str(), Some("userMessage" | "reasoning"))
+                        }))
+                    {
+                        return Err(disconnected());
+                    }
                     out.completed = Some(params);
                     return Ok(out);
                 }
@@ -347,6 +376,16 @@ pub fn complete_exact(body: &Value, model: &str, sid: &str) -> Result<Value, Fai
 }
 
 fn complete_inner(body: &Value, model: &str, sid: &str, exact: bool) -> Result<Value, Failure> {
+    match attempt(body, model, sid, exact) {
+        Err(e) if e.type_name == PRE_OUTPUT => {
+            warn!(LOG, "Codex disconnected before output; retrying once");
+            attempt(body, model, sid, exact)
+        }
+        result => result,
+    }
+}
+
+fn attempt(body: &Value, model: &str, sid: &str, exact: bool) -> Result<Value, Failure> {
     ensure_codex_available()?;
     let mut server = Server::start()?;
     server.initialize()?;

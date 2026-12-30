@@ -133,6 +133,8 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
   const token = readFileSync(join(xdg, 'routewise', 'routewise-token'), 'utf8').trim()
   const port = 20000 + Math.floor(Math.random() * 20000)
   const child = spawn(BIN, ['serve', '--port', String(port)], { env: full, stdio: ['ignore', 'ignore', 'pipe'] })
+  let logs = ''
+  child.stderr.on('data', chunk => { logs = (logs + chunk).slice(-8192) })
   const stop = () => { child.kill(); rmSync(dir, { recursive: true, force: true }) }
   try {
     await waitForRoutewise(child, `http://127.0.0.1:${port}`)
@@ -159,7 +161,7 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
     return response.json()
   }
   const client = (args, body) => runClient(`http://127.0.0.1:${port}`, token, args, body)
-  return { ask, models, client, stop, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8'), workerPreflights: () => readFileSync(preflights, 'utf8') }
+  return { ask, models, client, stop, logs: () => logs, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8'), workerPreflights: () => readFileSync(preflights, 'utf8') }
 }
 
 test('ACP dashboard persists policy and gates bridge traffic', async t => {
@@ -705,6 +707,71 @@ test('tool-free Codex streams only a fixed status before a single final answer',
     ['codex', 'turn_start', {}], ['codex', 'done', {}],
   ])
 })
+
+for (const mode of ['recover', 'disconnect', 'partial', 'pre-ack', 'pre-ack-no-response', 'first', 'idle', 'network', 'quota', 'early-quota']) {
+  test(`Codex transport: ${mode}`, async t => {
+    const bin = mkdtempSync(join(tmpdir(), 'rw-timeout-'))
+    t.after(() => rmSync(bin, { recursive: true, force: true }))
+    const count = join(bin, 'attempts')
+    writeFileSync(count, '')
+    writeFileSync(join(bin, 'codex'), `#!${process.execPath}
+      if (process.argv[2] === 'login') { console.log('Logged in'); process.exit(0) }
+      const fs = require('node:fs')
+      const send = event => console.log(JSON.stringify(event))
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method } = JSON.parse(line)
+        if (!id) return
+        const results = {
+          'account/read': { account: { type: 'chatgpt' } },
+          'thread/start': { thread: { id: 'thread' }, model: 'gpt-test' },
+          'turn/start': { turn: { id: 'turn' } },
+        }
+        if (method !== 'turn/start') return send({ id, result: results[method] || {} })
+        if (process.env.MODE === 'early-quota') {
+          fs.appendFileSync(process.env.COUNT, 'x')
+          const error = { codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 429 } } }
+          send({ method: 'error', params: { error, willRetry: false } })
+          return setTimeout(() => process.exit(1), 50)
+        }
+        if (process.env.MODE.startsWith('pre-ack')) {
+          send({ method: 'item/agentMessage/delta', params: { turnId: 'turn', delta: 'draft' } })
+        }
+        if (process.env.MODE !== 'pre-ack-no-response') send({ id, result: results[method] })
+        console.error('bubblewrap PRIVATE-WARNING')
+        fs.appendFileSync(process.env.COUNT, 'x')
+        const mode = process.env.MODE
+        if (mode === 'recover' && fs.statSync(process.env.COUNT).size === 2) {
+          const items = [{ type: 'agentMessage', text: 'RECOVERED' }]
+          return send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed', items } } })
+        }
+        if (['network','quota'].includes(mode)) {
+          const codexErrorInfo = { responseStreamDisconnected: { httpStatusCode: mode === 'quota' ? 429 : null } }
+          const error = { message: 'interrupted', codexErrorInfo }
+          send({ method: 'error', params: { error, willRetry: false } })
+          return send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'failed', error, items: [] } } })
+        }
+        if (['partial','idle'].includes(mode)) send({ method: 'item/agentMessage/delta', params: { delta: 'draft' } })
+        if (['idle','first'].includes(mode)) {
+          setInterval(() => send({ method: 'turn/moderationMetadata' }), 100)
+          setTimeout(() => process.exit(1), 3000)
+        } else setTimeout(() => process.exit(1), 50)
+      })
+    `, { mode: 0o700 })
+    const rw = await boot({ route: { provider: 'openai-codex', model: 'gpt-test' },
+      env: { PATH: bin, MODE: mode, COUNT: count }, configure(cfg) {
+        cfg.codex_first_seconds = mode === 'first' ? 1 : 5
+        cfg.codex_idle_seconds = 1
+      } })
+    t.after(rw.stop)
+    const response = await rw.ask({})
+    const body = await response.text()
+    assert.equal(readFileSync(count, 'utf8'), ['recover','disconnect','network'].includes(mode) ? 'xx' : 'x')
+    assert.doesNotMatch(body + rw.logs(), /PRIVATE-WARNING/)
+    if (mode === 'recover') assert.match(body, /RECOVERED/)
+    else assert.ok(!response.ok, body)
+    if (mode === 'first' || mode === 'idle') assert.match(rw.logs(), new RegExp(mode + '.*1s'))
+  })
+}
 
 test('Codex seat is served by an OpenAI API key when no codex CLI exists', async () => {
   const mock = await startMock()

@@ -25,6 +25,8 @@ const KEYS = [
   'premium_enabled',
   'allow_delegation',
   'fallback_free_only',
+  'codex_first_seconds',
+  'codex_idle_seconds',
   'minimum_openrouter_balance_usd',
 ] as const satisfies readonly (keyof RouterConfig)[]
 
@@ -53,7 +55,11 @@ export function RoutingPage() {
   const subscription = list(draft.routes.subscription)
   const budget = list(draft.routes.budget)
   const premium = list(draft.routes.premium)
-  const invalid = !MODEL_RE.test(draft.decision_model)
+  const first = draft.codex_first_seconds ?? 180
+  const idle = draft.codex_idle_seconds ?? 90
+  const invalid = [first, idle].some(v => !Number.isInteger(v) || v < 1 || v > 300)
+    ? 'Use whole seconds from 1 to 300 for Codex timeouts'
+    : !MODEL_RE.test(draft.decision_model)
     ? 'Decision model id is not valid'
     : !candidatesValid([...backends, ...subscription, ...budget, ...premium])
       ? 'Fix the highlighted model ids'
@@ -221,6 +227,17 @@ export function RoutingPage() {
             </Panel>
           )
         })}
+
+        <Panel title="Codex timeouts" description="Native Codex waits for the first text, then limits gaps between updates. Each turn has a 300-second limit.">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="First output (seconds)">
+              {(id) => <NumberInput id={id} integer min={1} max={300} value={first} onChange={(v) => set('codex_first_seconds', v ?? 0)} />}
+            </Field>
+            <Field label="Stream idle (seconds)">
+              {(id) => <NumberInput id={id} integer min={1} max={300} value={idle} onChange={(v) => set('codex_idle_seconds', v ?? 0)} />}
+            </Field>
+          </div>
+        </Panel>
 
         <Panel title="OpenRouter balance floor" description="Below this balance the paid OpenRouter routes are skipped">
           <div className="max-w-48">
