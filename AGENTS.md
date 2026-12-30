@@ -89,7 +89,7 @@ Authorization: Bearer ${ROUTEWISE_API_KEY:?Set the Routewise client bearer}
 EOF
 ```
 
-The unfiltered response lists `auto`, enabled profiles, and only direct targets currently eligible under the effective capability matrix, credentials/readiness, and catalog policy. The `?provider=openrouter` filter excludes `auto` and all profiles. Listing a direct model is visibility, not a promise of continuing entitlement. Use an exact advertised `provider/model` ID in a chat request for direct routing; that request uses one provider/attempt and does not fall back. `auto` instead uses legacy automatic routing and may choose a different upstream. See `docs/swarm-catalog.md` for filters and policy details.
+The unfiltered response lists `auto`, enabled profiles, and only direct targets currently eligible under the effective capability matrix, credentials/readiness, and catalog policy. The `?provider=openrouter` filter excludes `auto` and all profiles. Listing a direct model is visibility, not a promise of continuing entitlement. Use an exact advertised `provider/model` ID in a chat request for direct routing; that request uses one provider/attempt and does not fall back. `auto` instead uses legacy automatic routing and may choose a different upstream. See `docs/orchestration-catalog.md` for filters and policy details.
 
 Verify separately:
 - `curl --fail http://127.0.0.1:8766/health` — server process is healthy.

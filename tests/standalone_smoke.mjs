@@ -17,9 +17,9 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const BIN = process.env.ROUTEWISE_BIN || join(ROOT, 'target/release/routewise')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-function runClient(origin, key, args, body) {
+function runClient(origin, key, args, body, entry = 'integrations/orchestration/client.mjs') {
   return new Promise((resolve, reject) => {
-    const proc = execFile(process.execPath, [join(ROOT, 'integrations/swarm/client.mjs'), ...args], {
+    const proc = execFile(process.execPath, [join(ROOT, entry), ...args], {
       env: { ROUTEWISE_BASE_URL: origin, ROUTEWISE_API_KEY: key },
     }, (err, stdout, stderr) => err ? reject(new Error(stderr)) : resolve({ stdout, stderr }))
     proc.stdin.end(body === undefined ? undefined : JSON.stringify(body))
@@ -243,21 +243,28 @@ test('runtime profiles, scoped grants and actual reviewer linkage', async t => {
   const call = metadata => fetch(rw.origin+'/v1/chat/completions',{method:'POST',headers,body:JSON.stringify({model:'auto-quality',messages:[{role:'user',content:'hello'}],metadata})})
   const { stdout, stderr } = await runClient(rw.origin, secret, ['chat', '--show-swarm-id'], {
     model: 'auto-quality', messages: [{ role: 'user', content: 'hello' }], metadata: { agent_id: 'lead' },
-  })
+  }, 'integrations/swarm/client.mjs')
   assert.equal(JSON.parse(stdout).model, 'auto-quality')
   assert.match(stderr, /^X-Routewise-Swarm: [0-9a-f]{32}\n$/)
   const swarm_id = stderr.trim().split(': ')[1]
   const child = {agent_id:'check',swarm_id,parent_agent_id:'lead'}
   for (const bad of [{depth:0},{priority:1},{role:'orchestrator'},{parent_agent_id:'unknown'},{rule_version:2},{swarm_id:'fake'},{subscription_only:true}]) assert.ok(!(await call({...child,...bad})).ok)
-  assert.equal((await call(child)).status,200)
+  const response = await call(child)
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('x-routewise-orchestration'), swarm_id)
+  assert.equal(response.headers.get('x-routewise-swarm'), swarm_id)
+  await response.json()
   assert.deepEqual(mock.seen.slice(2).map(x=>[x.body.model,x.body.messages[0].content]),[['b','private-orchestrator'],['a','private-reviewer']])
   const url=rw.origin+'/api/swarm/monitor'
   assert.equal((await fetch(url,{headers})).status,401)
-  const monitor=await (await fetch(url,{headers:await dashboardSession(rw.origin)})).json()
+  const session = await dashboardSession(rw.origin)
+  const monitor=await (await fetch(url,{headers:session})).json()
   assert.equal(monitor.scheduler.active,0)
   assert.equal(monitor.runs.length,2)
   assert.equal(monitor.runs[0].parent_event_id,monitor.runs[1].event_id)
-  assert.doesNotMatch(await (await fetch(rw.origin+'/api/stats')).text(),/private-|swarm_id|agent_id/)
+  const canonical = await (await fetch(rw.origin + '/api/orchestration/monitor', { headers: session })).json()
+  assert.deepEqual(canonical.runs, monitor.runs.map(({ swarm_id, ...row }) => ({ ...row, orchestration_id: swarm_id })))
+  assert.doesNotMatch(await (await fetch(rw.origin+'/api/stats')).text(),/private-|swarm_id|orchestration_id|agent_id/)
 })
 
 test('switching active profile pools changes the actual JSON and SSE upstream', async t => {
@@ -274,7 +281,7 @@ test('switching active profile pools changes the actual JSON and SSE upstream', 
   }
   const rw = await boot({ route: { provider: 'openai-api', model: 'a' }, env: {
     ROUTEWISE_OPENAI_API_KEY: 'fixture', ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${mock.port}/v1`,
-    ROUTEWISE_SWARM_BINDINGS: JSON.stringify({ [digest]: { owner, client: 'local' } }),
+    ROUTEWISE_ORCHESTRATION_BINDINGS: JSON.stringify({ [digest]: { owner, client: 'local' } }),
   }, configure(cfg, vars) {
     cfg.matrix_refresh = { max_age_seconds: 0 }
     cfg.swarm = { catalog: { allow: ['openai-api/a', 'openai-api/b', 'openai-api/c'] },

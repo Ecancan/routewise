@@ -22,8 +22,8 @@ pub const MAX_REQUEST: usize = 16 * 1024 * 1024;
 /// Process-wide router state (the Python `Handler` class attributes plus management globals).
 pub struct App {
     pub progress: crate::client_progress::Registry,
-    pub dag: crate::swarm_dag::Engine,
-    pub runtime: crate::swarm_runtime::Runtime,
+    pub dag: crate::orchestration_dag::Engine,
+    pub runtime: crate::orchestration_runtime::Runtime,
     pub cfg: RwLock<Value>,
     pub key: RwLock<String>,
     pub local_token: String,
@@ -113,7 +113,7 @@ pub enum Msg {
 }
 
 struct SinkInner {
-    swarm: Arc<std::sync::OnceLock<String>>,
+    orchestration: Arc<std::sync::OnceLock<String>>,
     tx: Sender<Msg>,
     sse_open: AtomicBool,
     responded: AtomicBool,
@@ -154,7 +154,7 @@ mod stream_tests {
 }
 
 impl Sink {
-    pub fn scope(&self,id:&str){let _=self.0.swarm.set(id.to_owned());}
+    pub fn scope(&self,id:&str){let _=self.0.orchestration.set(id.to_owned());}
     pub async fn closed(&self){self.0.tx.closed().await}
     pub fn disconnected(&self)->bool{self.0.tx.is_closed()}
 
@@ -163,7 +163,7 @@ impl Sink {
         let (tx, rx) = channel(16);
         (
             Sink(Arc::new(SinkInner {
-                swarm: Default::default(),
+                orchestration: Default::default(),
                 tx,
                 sse_open: AtomicBool::new(false),
                 responded: AtomicBool::new(false),
@@ -253,8 +253,8 @@ async fn handle(
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".into());
-    let bytes = if method == "PUT" && crate::swarm_control::handles(parts.uri.path()) {
-        let max = crate::swarm_control::MAX_BODY;
+    let bytes = if method == "PUT" && crate::orchestration_control::route_tail(parts.uri.path()).is_some() {
+        let max = crate::orchestration_control::MAX_BODY;
         axum::body::to_bytes(body, max)
             .await
             .unwrap_or_else(|_| Bytes::from(vec![0; max + 1]))
@@ -273,7 +273,7 @@ async fn handle(
         body: bytes,
     };
     let (sink, mut rx) = Sink::new();
-    let scope = sink.0.swarm.clone();
+    let scope = sink.0.orchestration.clone();
     let task = tokio::task::spawn_blocking(move || dispatch(&app, &r, &sink));
     let first = rx.recv().await;
     let mut resp = match first {
@@ -313,22 +313,28 @@ async fn handle(
         }
     };
     if let Some(id)=scope.get() {
-        resp.headers_mut().insert("x-routewise-swarm",id.parse().unwrap());
+        let value = HeaderValue::from_str(id).expect("generated Orchestration ID");
+        resp.headers_mut().insert("x-routewise-orchestration", value.clone());
+        resp.headers_mut().insert("x-routewise-swarm", value);
     }
     info!(
         "routewise.proxy",
         "{} - \"{} {} HTTP/1.1\" {} -",
         peer.ip(),
         method,
-        if path.starts_with("/api/swarm"){"/api/swarm"}else{path.split('?').next().unwrap_or("")},
+        if path.starts_with(crate::orchestration_control::API_PREFIX) || path.starts_with(crate::orchestration_control::LEGACY_API_PREFIX) {
+            crate::orchestration_control::API_PREFIX
+        } else {
+            path.split('?').next().unwrap_or("")
+        },
         resp.status().as_u16()
     );
     resp
 }
 
 fn dispatch(app: &App, req: &Req, sink: &Sink) {
-    if crate::swarm_control::handles(req.route()) {
-        return crate::swarm_control::handle(app, req, sink);
+    if let Some(tail) = crate::orchestration_control::route_tail(req.route()) {
+        return crate::orchestration_control::handle(app, req, sink, tail);
     }
     match req.method.as_str() {
         "GET" => do_get(app, req, sink),
@@ -587,7 +593,7 @@ pub fn build_app(port: u16) -> Result<App, String> {
     Ok(App {
         progress: Default::default(),
         dag: Default::default(),
-        runtime: crate::swarm_runtime::Runtime::new(&cfg,&token)?,
+        runtime: crate::orchestration_runtime::Runtime::new(&cfg,&token)?,
         cfg: RwLock::new(cfg),
         key: RwLock::new(key),
         local_token: token,

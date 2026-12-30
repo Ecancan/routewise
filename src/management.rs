@@ -123,7 +123,8 @@ pub fn ready_account(email: &str) -> bool {
 
 pub fn legacy_config(mut cfg: Value) -> Value {
     if let Some(o) = cfg.as_object_mut() {
-        o.remove("swarm");
+        o.remove("orchestration");
+        o.remove("swarm"); // Never expose pre-migration private configuration.
     }
     cfg
 }
@@ -552,8 +553,8 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
                 }
                 Some("remove") => {
                     let email = users::normalize_email(util::get(body, "email"));
-                    if crate::swarm_control::owns_records(&app.cfg(), &email) {
-                        sink.error(409, "Delete the account's Swarm records before removing it");
+                    if crate::orchestration_control::owns_records(&app.cfg(), &email) {
+                        sink.error(409, "Delete the account's Orchestration records before removing it");
                         return Ok(true);
                     }
                     users::remove_user(util::get(body, "email"), &acting)?;

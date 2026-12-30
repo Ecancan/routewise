@@ -147,7 +147,7 @@ pub fn state_dir() -> PathBuf {
     config_dir()
 }
 
-pub fn swarm_file() -> PathBuf {
+pub fn orchestration_runs_file() -> PathBuf {
     state_dir().join("routewise-dag.sqlite3")
 }
 

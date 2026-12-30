@@ -8,7 +8,7 @@ keywords: [self-hosted llm router, openai compatible proxy, codex subscription, 
 
 **Routewise** is a self-hosted, OpenAI-compatible LLM router. Your coding agents (Hermes Agent, OpenCode, or any
 OpenAI-compatible client) can use the legacy `auto` model. Authenticated model discovery may also list
-enabled profiles and eligible direct `provider/model` targets; see [model discovery and direct chat](../swarm-catalog.md).
+enabled profiles and eligible direct `provider/model` targets; see [model discovery and direct chat](../orchestration-catalog.md).
 For every new prompt sent to `auto`, Routewise classifies the
 task and sends it to the best available **subscription** you already pay for — ChatGPT **Codex**,
 **Claude Code** or **OpenCode Go** — and falls back to **OpenRouter** (including free models) when a
@@ -478,7 +478,7 @@ legacy `auto` and may include enabled `auto-*` profiles and eligible direct `pro
 subject to the effective capability matrix, readiness and catalog policy. The `?provider=openrouter`
 filter excludes `auto` and all profiles. Visibility is not a lasting
 entitlement. `auto` uses legacy automatic routing; an exact advertised direct ID selects that
-provider/model for one attempt and does not fall back. See [model discovery and direct chat](../swarm-catalog.md).
+provider/model for one attempt and does not fall back. See [model discovery and direct chat](../orchestration-catalog.md).
 
 **Can I use my Claude subscription as a normal model through the router?**
 No. Routewise does not reuse Claude subscription credentials as an API. It runs the official Claude Code

@@ -75,13 +75,13 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
   for (const [i,id] of ids.entries()) {
     await chooser.selectOption(id)
     await expect(chooser.locator('option:checked')).toContainText(clients[i])
-    await expect(flow.locator('ol')).toContainText(clients[i])
-    await expect(flow.locator('ol')).toContainText(`Selected: ${models[i]}`)
-    await expect(flow.locator('ol')).not.toContainText(models[1-i])
+    await expect(flow.getByRole('list', { name: 'Observed routing path' })).toContainText(clients[i])
+    await expect(flow.getByRole('list', { name: 'Observed routing path' })).toContainText(`Selected: ${models[i]}`)
+    await expect(flow.getByRole('list', { name: 'Observed routing path' })).not.toContainText(models[1-i])
   }
   await page.waitForResponse(r => r.url() === BASE_URL + endpoint && r.ok())
   await expect(chooser).toHaveValue(ids[1])
-  await expect(flow.locator('ol')).toContainText(clients[1])
+  await expect(flow.getByRole('list', { name: 'Observed routing path' })).toContainText(clients[1])
 
   await page.evaluate(() => document.fonts.ready.then(() => undefined))
   const geometry = await flow.evaluate(section => {
@@ -94,7 +94,7 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
       document: document.documentElement.scrollWidth,
       section: bounds(section),
       selector: bounds(section.querySelector('select')!),
-      cards: [...section.querySelectorAll('ol > li')].map(bounds),
+      cards: [...section.querySelectorAll('[role="list"][aria-label="Observed routing path"] [role="listitem"]')].map(bounds),
     }
   })
   await info.attach('routing-flow-geometry', {body: JSON.stringify(geometry), contentType: 'application/json'})
@@ -102,7 +102,7 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
   expect.soft(geometry.document, 'document horizontal scroll width').toBeLessThanOrEqual(geometry.viewport)
   expect.soft(geometry.section.left).toBeGreaterThanOrEqual(0)
   expect.soft(geometry.section.right).toBeLessThanOrEqual(geometry.viewport)
-  expect(geometry.cards).toHaveLength(4)
+  expect(geometry.cards).toHaveLength(5) // Four stages plus the primary execution branch.
   for (const [name, box] of Object.entries({selector: geometry.selector, ...Object.fromEntries(geometry.cards.map((card, i) => [`card ${i + 1}`, card]))})) {
     expect.soft(box.left, `${name} left edge`).toBeGreaterThanOrEqual(geometry.section.left)
     expect.soft(box.right, `${name} right edge`).toBeLessThanOrEqual(geometry.section.right)
@@ -121,7 +121,7 @@ test('flow follows live updates without mixing requests', async ({page},info)=>{
   await page.goto('/dashboard#/live-routing')
   const flow=page.getByRole('region',{name:'Routing flow'})
   const pin=flow.getByLabel('Follow request')
-  const diagram=flow.locator('ol')
+  const diagram=flow.getByRole('list', { name: 'Observed routing path' })
   await expect(diagram).toContainText('other')
   await pin.selectOption('one')
   await expect(diagram).toContainText('candidate')
