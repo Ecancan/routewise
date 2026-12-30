@@ -1,24 +1,41 @@
-import { useState } from 'react'
+import { Activity, useId, useState } from 'react'
 import { ApiError } from '@/api/client'
 import { profiles, recordPath, roles, swarmApi } from '@/api/swarm'
-import type { Agent, Budget, Client, Graph, Options, Provider, Role, Run, Scheduler, Start, Swarm } from '@/api/swarm'
+import type { Agent, Budget, Client, Graph, Options, Profiles, Provider, Role, Run, Scheduler, Start, Swarm } from '@/api/swarm'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import type { Act } from '../SwarmPage'
+import { help, panel as box, SectionTitle, selectClass, summary, wrap } from './Presentation'
+import { ProfilePools } from './ProfilePools'
 
 type Editor = { busy: boolean; save: (path: string, body: unknown, after?: () => void) => Promise<void>; remove: (path: string, after?: () => void) => Promise<void> }
 const split = (s: string) => [...new Set(s.split(/\s+/).filter(Boolean))]
-const selectClass = 'w-full rounded-md border bg-background px-3 py-2 text-sm'
-const box = 'min-w-0 space-y-3 rounded-lg border bg-card p-4 sm:p-5'
 const idPattern = '[A-Za-z0-9_\\-]{1,64}'
+const check = 'size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
 
-function Choices({ ids, chosen, onChange }: { ids: string[]; chosen: string[]; onChange: (next: string[]) => void }) {
-  return ids.length ? <div className="flex flex-wrap gap-3">{ids.map(id => <label key={id} className="flex items-center gap-2 break-all text-sm"><input type="checkbox" checked={chosen.includes(id)} onChange={e => onChange(e.target.checked ? [...chosen, id] : chosen.filter(i => i !== id))} />{id}</label>)}</div> : <p className="text-sm text-muted-foreground">No records available.</p>
+function useRecordDrafts() {
+  const [current, setCurrent] = useState('')
+  const [visited, setVisited] = useState([''])
+  const [newVersion, setNewVersion] = useState(0)
+  function pick(id: string) {
+    setVisited(ids => ids.includes(id) ? ids : [...ids, id])
+    setCurrent(id)
+  }
+  function finish(id: string) {
+    if (!current) setNewVersion(v => v + 1)
+    if (!id) setVisited(ids => ids.filter(key => key !== current))
+    pick(id)
+  }
+  return { current, visited, newVersion, pick, finish }
 }
 
-function Picker({ ids, current, label, select }: { ids: string[]; current: string; label: string; select: (v: string) => void }) {
-  return <div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant={!current ? 'secondary' : 'outline'} onClick={() => select('')}>New {label}</Button>{ids.map(id => <Button type="button" key={id} size="sm" variant={id === current ? 'secondary' : 'outline'} className="h-auto min-h-8 max-w-full whitespace-normal break-all" onClick={() => select(id)}>{id}</Button>)}</div>
+function Choices({ ids, chosen, onChange }: { ids: string[]; chosen: string[]; onChange: (next: string[]) => void }) {
+  return ids.length ? <div className="flex flex-wrap gap-x-4 gap-y-1">{ids.map(id => <label key={id} className="flex min-h-8 min-w-0 items-center gap-2 text-sm"><input className={check} type="checkbox" checked={chosen.includes(id)} onChange={e => onChange(e.target.checked ? [...chosen, id] : chosen.filter(i => i !== id))} /><span className={wrap}>{id}</span></label>)}</div> : <p className={help}>No records to grant. Create one in the corresponding section first.</p>
+}
+
+function Picker({ ids, current, label, select, busy }: { ids: string[]; current: string; label: string; select: (v: string) => void; busy: boolean }) {
+  return <fieldset disabled={busy} aria-label={`Choose ${label}`} className="flex min-w-0 flex-wrap gap-2 border-b pb-4"><Button type="button" size="sm" aria-pressed={!current} variant={!current ? 'secondary' : 'outline'} onClick={() => select('')}>New {label}</Button>{ids.map(id => <Button type="button" key={id} size="sm" aria-pressed={id === current} variant={id === current ? 'secondary' : 'outline'} className="h-auto min-h-8 max-w-full whitespace-normal wrap-anywhere text-left" onClick={() => select(id)}>{id}</Button>)}</fieldset>
 }
 
 function Remove({ label, action }: { label: string; action: () => void }) {
@@ -32,41 +49,53 @@ export function ModelEditor(props: Editor & { swarm: Swarm; options: Options }) 
   const [restricted, setRestricted] = useState(swarm.catalog.allow !== undefined)
   const [allow, setAllow] = useState((swarm.catalog.allow ?? []).join('\n'))
   const [deny, setDeny] = useState((swarm.catalog.deny ?? []).join('\n'))
-  const [auto, setAuto] = useState(swarm.profiles)
+  const [listsOpen, setListsOpen] = useState(restricted || !!deny)
+  const [profileDraft, setProfileDraft] = useState<Profiles>()
+  const auto = profileDraft ?? swarm.profiles
   const [query, setQuery] = useState('')
   const modelIds = [...new Set([...options.models, ...split(allow), ...split(deny), ...Object.values(swarm.agents).map(a => a.model)])].sort()
+  const matching = [...new Set(['auto', ...profiles, ...modelIds])].filter(id => id.toLowerCase().includes(query.trim().toLowerCase()))
   return <div className="space-y-4">
     {!options.administrator && <p className="text-sm text-muted-foreground">Instance policy is read-only for this account.</p>}
     <form className={box} onSubmit={e => { e.preventDefault(); void save('catalog', { enabled, ...(restricted ? { allow: split(allow) } : {}), deny: split(deny) }) }}>
-      <h2 className="font-semibold">Direct catalog</h2>
-      <p className="text-sm text-muted-foreground">Visibility does not grant billing entitlement or bypass tool/modality checks. Legacy Auto remains available.</p>
+      <SectionTitle title="Direct catalog">Choose which direct model IDs eligible clients can discover and request. This does not grant billing access or bypass capability checks. Legacy Auto is separate.</SectionTitle>
       <fieldset className="space-y-3" disabled={!options.administrator || busy}>
-        <label className="block text-sm"><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /> Enable direct catalog</label>
-        <label className="block text-sm"><input type="checkbox" checked={restricted} onChange={e => setRestricted(e.target.checked)} /> Use explicit allowlist (empty means none)</label>
-        {restricted && <label className="block text-sm">Allowed model IDs <Textarea value={allow} onChange={e => setAllow(e.target.value)} /></label>}
-        <label className="block text-sm">Denied model IDs <Textarea value={deny} onChange={e => setDeny(e.target.value)} /></label>
+        <label className="flex min-h-8 items-center gap-2 text-sm"><input className={check} type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /> Enable direct catalog</label>
+        <details open={listsOpen} onToggle={e => setListsOpen(e.currentTarget.open)} className="border-t pt-2">
+          <summary className={summary}>Visibility lists</summary>
+          <div className="space-y-3 pb-2">
+            <label className="flex min-h-8 items-center gap-2 text-sm"><input className={check} type="checkbox" checked={restricted} onChange={e => setRestricted(e.target.checked)} /> Use explicit allowlist</label>
+            <p className={help}>Enter one model ID per line. An empty explicit allowlist hides all direct models; the denylist always takes precedence.</p>
+            <div className="grid gap-3 lg:grid-cols-2">
+              {restricted && <label className="grid min-w-0 gap-1 text-sm">Allowed model IDs<Textarea className="font-mono" value={allow} onChange={e => setAllow(e.target.value)} /></label>}
+              <label className="grid min-w-0 gap-1 text-sm">Denied model IDs<Textarea className="font-mono" value={deny} onChange={e => setDeny(e.target.value)} /></label>
+            </div>
+          </div>
+        </details>
         {options.administrator && <div className="flex flex-wrap gap-2"><Button>Save catalog</Button><Remove label="Reset catalog" action={() => void remove('catalog', () => { setEnabled(true); setRestricted(false); setAllow(''); setDeny('') })} /></div>}
       </fieldset>
     </form>
-    <form className={box} onSubmit={e => { e.preventDefault(); void save('profiles', auto) }}><h2 className="font-semibold">Auto profiles</h2><fieldset disabled={!options.administrator || busy} className="space-y-3">
-      <div className="flex flex-wrap gap-3">{profiles.map(id => <label className="text-sm" key={id}><input type="checkbox" checked={auto[id]?.enabled === true} onChange={e => setAuto({ ...auto, [id]: { enabled: e.target.checked } })} /> {id}</label>)}</div>
-      {options.administrator && <div className="flex flex-wrap gap-2"><Button>Save profiles</Button><Remove label="Reset profiles" action={() => void remove('profiles', () => setAuto({}))} /></div>}
-    </fieldset></form>
-    <section className={box}><h2 className="font-semibold">Models → agents</h2><Input aria-label="Filter models" value={query} onChange={e => setQuery(e.target.value)} />
-      <ul className="max-h-80 divide-y overflow-auto text-sm">{['auto', ...profiles, ...modelIds.filter(id => id.includes('/'))].filter(id => id.toLowerCase().includes(query.toLowerCase())).map(id => {
+    <ProfilePools saved={swarm.profiles} draft={auto} setDraft={setProfileDraft} options={options} busy={busy} save={save}
+      resetControl={Object.keys(swarm.profiles).length > 0 && <Remove label="Reset all profiles and pools" action={() => void remove('profiles', () => setProfileDraft(undefined))} />} />
+    <section className={box}><SectionTitle title="Model assignments">Compare draft visibility with saved agent assignments. To change an assignment, open Agents.</SectionTitle>
+      <label className="grid max-w-sm gap-1 text-sm">Filter models<Input type="search" value={query} onChange={e => setQuery(e.target.value)} /></label>
+      {matching.length === 0 ? <p role="status" className={help}>No matching model IDs. Clear the filter to see all assignments.</p> : <div>
+        <div aria-hidden="true" className="hidden gap-4 pb-2 text-sm font-medium text-subtle sm:grid sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)]"><span>Model ID</span><span>Draft visibility</span><span>Assigned agents</span></div>
+        <ul className="divide-y border-t text-sm" aria-label="Model assignments">{matching.map(id => {
         const assigned = Object.entries(swarm.agents).filter(([, a]) => a.model === id)
-        const policy = id === 'auto' ? 'Legacy Auto' : id.includes('/') ? (!enabled || split(deny).includes(id) || (restricted && !split(allow).includes(id)) ? 'Hidden by draft' : 'Allowed by draft; runtime eligibility varies') : auto[id]?.enabled ? 'Enabled in draft' : 'Disabled in draft'
-        return <li key={id} className="grid gap-1 py-2 break-all sm:grid-cols-3"><span className="font-mono">{id}</span><span className="text-muted-foreground">{policy}</span><span>{assigned.map(([name, a]) => `${name} (${a.role})`).join(', ') || 'No assigned agents'}</span></li>
-      })}</ul>
+        const policy = id === 'auto' ? 'Legacy Auto' : profiles.includes(id) ? auto[id]?.enabled ? 'Enabled in draft' : 'Disabled in draft' : id.includes('/') ? (!enabled || split(deny).includes(id) || (restricted && !split(allow).includes(id))) ? 'Hidden by draft' : 'Allowed by draft' : 'Unknown model type'
+        return <li key={id} className="grid min-w-0 gap-1 py-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)] sm:gap-4"><span className="font-mono wrap-anywhere">{id}</span><span className="text-subtle">{policy}</span><span className={wrap}>{assigned.map(([name, a]) => `${name} (${a.role})`).join(', ') || 'No assigned agents'}</span></li>
+      })}</ul></div>}
     </section>
   </div>
 }
 
 export function AgentEditor(props: Editor & { swarm: Swarm; models: string[] }) {
-  const [current, setCurrent] = useState('')
-  return <section className={box}><h2 className="font-semibold">Agents → models and rules</h2>
-    <Picker label="agent" ids={Object.keys(props.swarm.agents)} current={current} select={setCurrent} />
-    <AgentForm key={current} {...props} current={current} agent={props.swarm.agents[current]} select={setCurrent} />
+  const { current, visited, newVersion, pick, finish } = useRecordDrafts()
+  const ids = Object.keys(props.swarm.agents)
+  return <section className={box}><SectionTitle title="Agent assignments and rules">Pair a role and a model request with versioned instructions. {ids.length ? 'Select an agent to edit it, or start a new agent.' : 'Create an agent to assign it to an orchestration.'}</SectionTitle>
+    <Picker label="agent" ids={ids} current={current} select={pick} busy={props.busy} />
+    {visited.map(id => <Activity key={id || `:${newVersion}`} mode={current === id ? 'visible' : 'hidden'}><AgentForm {...props} current={id} agent={props.swarm.agents[id]} select={finish} /></Activity>)}
   </section>
 }
 
@@ -75,25 +104,34 @@ function AgentForm({ current, agent, select, models, swarm, save, remove, busy }
   const [role, setRole] = useState<Role>(agent?.role ?? 'worker')
   const [model, setModel] = useState(agent?.model ?? 'auto')
   const [rule, setRule] = useState(agent?.rules.at(-1)?.content ?? '')
+  const modelList = useId()
+  const versions = agent?.rules ?? []
   return <form onSubmit={e => { e.preventDefault(); void save(recordPath('agents', current || id), { role, model, rule }, () => select(id)) }}>
     <fieldset disabled={busy} className="space-y-3">
       <label className="block text-sm">Agent ID<Input required pattern={idPattern} value={id} readOnly={!!current} onChange={e => setId(e.target.value)} /></label>
-      <label className="block text-sm">Role<select className={selectClass} value={role} onChange={e => setRole(e.target.value as Role)}>{roles.map(r => <option key={r}>{r}</option>)}</select></label>
-      <label className="block text-sm">Requested model<Input required list="swarm-models" value={model} onChange={e => setModel(e.target.value)} autoComplete="off" /></label>
-      <datalist id="swarm-models">{[...new Set(['auto', ...profiles, ...models, ...(swarm.catalog.allow ?? [])])].map(m => <option key={m} value={m} />)}</datalist>
-      <label className="block text-sm">Rule text<Textarea rows={8} required value={rule} onChange={e => setRule(e.target.value)} /></label>
-      <p className="text-sm text-muted-foreground">The selected provider receives this text. Do not include secrets. Saving different text appends a version.</p>
+      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+        <label className="grid min-w-0 gap-1 text-sm">Role<select className={selectClass} value={role} onChange={e => setRole(e.target.value as Role)}>{roles.map(r => <option key={r}>{r}</option>)}</select></label>
+        <label className="grid min-w-0 gap-1 text-sm">Assigned model<Input required list={modelList} value={model} onChange={e => setModel(e.target.value)} autoComplete="off" /></label>
+      </div>
+      <p className={help}>The role guides Auto routing. The assigned model is the request; check what actually ran in Live runs.</p>
+      <datalist id={modelList}>{[...new Set(['auto', ...profiles, ...models, ...(swarm.catalog.allow ?? [])])].map(m => <option key={m} value={m} />)}</datalist>
+      <label className="grid gap-1 text-sm">Rule text<Textarea rows={6} required value={rule} onChange={e => setRule(e.target.value)} /></label>
+      <p className={help}>Providers receive these instructions. Do not include secrets. Saving changed text creates a new version without changing rules pinned to existing runs.</p>
       <div className="flex flex-wrap gap-2"><Button disabled={!rule.trim() || (!current && Object.hasOwn(swarm.agents, id))}>Save agent</Button>{current && <Remove label="Delete agent" action={() => void remove(recordPath('agents', current), () => select(''))} />}</div>
-      {(agent?.rules ?? []).slice().reverse().map(({ version, content }) => <details key={version} className="rounded border p-2 text-sm"><summary>Version {version}</summary><pre className="my-2 whitespace-pre-wrap break-all">{content}</pre><Button type="button" variant="outline" size="sm" onClick={() => setRule(content)}>Use version {version} as draft</Button></details>)}
+      {versions.length > 0 && <details className="border-t pt-2"><summary className={summary}>Rule history · {versions.length} {versions.length === 1 ? 'version' : 'versions'}</summary>
+        <p className={help}>Load an older version into the editor, then save it to make a new version.</p>
+        {versions.slice().reverse().map(({ version, content }) => <details key={version} className="border-b pb-2 text-sm"><summary className={summary}>Version {version}{version === versions.at(-1)?.version && ' · Current'}</summary><pre className="mb-2 whitespace-pre-wrap wrap-anywhere">{content}</pre><Button type="button" variant="outline" size="sm" onClick={() => setRule(content)}>Use version {version} as draft</Button></details>)}
+      </details>}
     </fieldset>
   </form>
 }
 
 export function ClientEditor(props: Editor & { swarm: Swarm }) {
-  const [current, setCurrent] = useState('')
-  return <section className={box}><h2 className="font-semibold">Registered clients</h2><p className="text-sm text-muted-foreground">Grants are not credentials. Client bearer bindings are provisioned separately; orchestration grants do not let a client start panel runs.</p>
-    <Picker ids={Object.keys(props.swarm.clients)} current={current} label="client" select={setCurrent} />
-    <ClientForm key={current} {...props} current={current} client={props.swarm.clients[current]} select={setCurrent} />
+  const { current, visited, newVersion, pick, finish } = useRecordDrafts()
+  const ids = Object.keys(props.swarm.clients)
+  return <section className={box}><SectionTitle title="Registered clients">{ids.length ? 'Select a client to manage its grants.' : 'No registered clients yet. Use New client to add one.'} Credentials are provisioned separately; grants do not authorize panel runs.</SectionTitle>
+    <Picker ids={ids} current={current} label="client" select={pick} busy={props.busy} />
+    {visited.map(id => <Activity key={id || `:${newVersion}`} mode={current === id ? 'visible' : 'hidden'}><ClientForm {...props} current={id} client={props.swarm.clients[id]} select={finish} /></Activity>)}
   </section>
 }
 
@@ -109,11 +147,11 @@ function ClientForm({ current, client, swarm, select, save, remove, busy }: Edit
     <label className="block text-sm">Client integration<select className={selectClass} value={integration} onChange={e => setIntegration(e.target.value as typeof integration)}>
       <option value="">Generic Chat Completions</option><option value="hermes">Hermes</option><option value="opencode">OpenCode</option><option value="codex">Codex (MCP)</option><option value="claude">Claude Code (MCP)</option>
     </select></label>
-    <div className="space-y-1 rounded border p-3 text-sm">
+    <details className="space-y-1 border-t pt-2 text-sm"><summary className={summary}>Client setup instructions</summary>
       <p>{sync ? 'Generate a fresh config fragment from the bearer catalog. Review it before merging into a client config.' : integration ? 'Use the repository stdio MCP example. Routewise is an explicit tool call, not the native model provider.' : 'Fetch the current bearer catalog, then send the exact model ID or auto.'}</p>
       <code className="break-all">node integrations/swarm/client.mjs {sync ? `sync ${integration}` : integration ? 'mcp' : 'models'}</code>
-      <p className="text-muted-foreground">Setup hint only. No credentials are stored, no sync runs from the browser, and this selection does not alter grants or routing.</p>
-    </div>
+      <p className={help}>Setup hint only. No credentials are stored, no sync runs from the browser, and this selection does not alter grants or routing.</p>
+    </details>
     <label className="block text-sm"><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /> Client enabled</label>
     <fieldset><legend>Agent grants</legend><Choices ids={Object.keys(swarm.agents)} chosen={agents} onChange={setAgents} /></fieldset>
     <fieldset><legend>Orchestration grants</legend><Choices ids={Object.keys(swarm.orchestrations)} chosen={graphs} onChange={setGraphs} /></fieldset>
@@ -122,11 +160,12 @@ function ClientForm({ current, client, swarm, select, save, remove, busy }: Edit
 }
 
 export function GraphEditor(props: Editor & { swarm: Swarm; act: Act; onRun: (id: string) => void }) {
-  const [current, setCurrent] = useState('')
-  return <div className="space-y-4"><section className={box}><h2 className="font-semibold">Orchestration definitions</h2>
-    <Picker ids={Object.keys(props.swarm.orchestrations)} current={current} label="orchestration" select={setCurrent} />
-    <GraphForm key={current} {...props} current={current} graph={props.swarm.orchestrations[current]} select={setCurrent} />
-  </section>{current && props.swarm.orchestrations[current] && <Launch key={current} id={current} act={props.act} onRun={props.onRun} busy={props.busy} />}</div>
+  const { current, visited, newVersion, pick, finish } = useRecordDrafts()
+  const ids = Object.keys(props.swarm.orchestrations)
+  return <div className="space-y-4"><section className={box}><SectionTitle title="Orchestration definitions">Assign an agent to each task and set which tasks must finish first. {ids.length ? 'Save your changes before starting a run.' : 'Add a task to create your first orchestration.'}</SectionTitle>
+    <Picker ids={ids} current={current} label="orchestration" select={pick} busy={props.busy} />
+    {visited.map(id => <Activity key={id || `:${newVersion}`} mode={current === id ? 'visible' : 'hidden'}><GraphForm {...props} current={id} graph={props.swarm.orchestrations[id]} select={finish} /></Activity>)}
+  </section>{visited.filter(id => id && Object.hasOwn(props.swarm.orchestrations, id)).map(id => <Activity key={id} mode={current === id ? 'visible' : 'hidden'}><Launch id={id} act={props.act} onRun={props.onRun} busy={props.busy} /></Activity>)}</div>
 }
 
 function GraphForm({ current, graph, swarm, select, save, remove, busy }: Editor & { current: string; graph?: Graph; swarm: Swarm; select: (id: string) => void }) {
@@ -142,14 +181,14 @@ function GraphForm({ current, graph, swarm, select, save, remove, busy }: Editor
   }
   return <form onSubmit={e => { e.preventDefault(); void save(recordPath('orchestrations', current || id), { nodes: Object.fromEntries(nodes), edges }, () => select(id)) }}><fieldset className="space-y-3" disabled={busy}>
     <label className="block text-sm">Orchestration ID<Input required pattern={idPattern} value={id} readOnly={!!current} onChange={e => setId(e.target.value)} /></label>
-    {!agentIds.length && <p className="text-sm text-muted-foreground">Create an agent before adding nodes.</p>}
-    {nodes.map(([node, a], i) => <div key={i} className="grid items-end gap-2 sm:grid-cols-[1fr_1fr_auto]"><label className="text-sm">Node ID<Input required pattern={idPattern} value={node} onChange={e => rename(i, e.target.value)} /></label>
-      <label className="text-sm">Assigned agent<select className={selectClass} value={a} onChange={e => setNodes(nodes.map((x, j) => j === i ? [x[0], e.target.value] : x))}>{agentIds.map(name => <option key={name}>{name}</option>)}</select></label>
+    <div className="space-y-1 border-t pt-3"><h3 className="text-sm font-medium">Tasks</h3><p className={help}>{!agentIds.length ? 'Create an agent in Agents before adding a task.' : 'Each node runs one task with its assigned agent.'}</p></div>
+    {nodes.map(([node, a], i) => <div key={i} className="grid min-w-0 items-end gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"><label className="grid min-w-0 gap-1 text-sm">Node ID<Input required pattern={idPattern} value={node} onChange={e => rename(i, e.target.value)} /></label>
+      <label className="grid min-w-0 gap-1 text-sm">Assigned agent<select className={selectClass} value={a} onChange={e => setNodes(nodes.map((x, j) => j === i ? [x[0], e.target.value] : x))}>{agentIds.map(name => <option key={name}>{name}</option>)}</select></label>
       <Button type="button" variant="outline" onClick={() => { setNodes(nodes.filter((_, j) => j !== i)); setEdges(edges.filter(edge => !edge.includes(node))) }}>Remove node</Button></div>)}
     <Button type="button" variant="outline" disabled={!agentIds.length} onClick={() => { let n = nodes.length + 1; while (nodeIds.includes(`node-${n}`)) n++; setNodes([...nodes, [`node-${n}`, agentIds[0]]]) }}>Add node</Button>
-    <h3 className="text-sm font-medium">Dependencies (prerequisite → dependent)</h3>
-    {edges.map(([a, b], i) => <div key={i} className="grid items-end gap-2 sm:grid-cols-[1fr_1fr_auto]">
-      {([a, b] as const).map((v, j) => <label key={j} className="text-sm">{j === 0 ? 'Prerequisite' : 'Dependent'}<select required className={selectClass} value={v} onChange={e => setEdges(edges.map((x, k) => k === i ? (j === 0 ? [e.target.value, b] : [a, e.target.value]) : x))}>{[...new Set(nodeIds)].map(n => <option key={n}>{n}</option>)}</select></label>)}
+    <div className="space-y-1 border-t pt-3"><h3 className="text-sm font-medium">Dependencies</h3><p className={help}>{nodes.length < 2 ? 'Add two tasks to set their order.' : 'The dependent task waits for its prerequisite. Without prerequisites, a task can start independently.'}</p></div>
+    {edges.map(([a, b], i) => <div key={i} className="grid min-w-0 items-end gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+      {([a, b] as const).map((v, j) => <label key={j} className="grid min-w-0 gap-1 text-sm">{j === 0 ? 'Prerequisite' : 'Dependent'}<select required className={selectClass} value={v} onChange={e => setEdges(edges.map((x, k) => k === i ? (j === 0 ? [e.target.value, b] : [a, e.target.value]) : x))}>{[...new Set(nodeIds)].map(n => <option key={n}>{n}</option>)}</select></label>)}
       <Button type="button" variant="outline" onClick={() => setEdges(edges.filter((_, j) => j !== i))}>Remove dependency</Button>
     </div>)}
     <div><Button type="button" variant="outline" disabled={nodes.length < 2} onClick={() => setEdges([...edges, [nodeIds[0], nodeIds[1]]])}>Add dependency</Button></div>
@@ -178,14 +217,14 @@ function Launch({ id, act, onRun, busy }: { id: string; act: Act; onRun: (id: st
         }
         throw err
       }
-      if (!signal.aborted) onRun(request.id)
+      if (!signal.aborted) { setPending(undefined); setInput(''); setParallelism(2); setSubscription(false); onRun(request.id) }
     }, 'Run accepted')
-  }}><h2 className="font-semibold">Run saved orchestration</h2>
-    <p className="text-sm text-muted-foreground">Starts inference using the saved graph, not unsaved edits. Providers receive the task and relevant rule text; calls may incur costs.</p>
+  }}><SectionTitle title="Run saved orchestration">Start uses the saved definition, not the draft above. Providers receive the run input and relevant rules; calls may incur costs. Follow the result in Live runs.</SectionTitle>
     <fieldset disabled={busy || !!pending} className="space-y-3">
       <label className="block text-sm">Run input<Textarea rows={4} required value={input} onChange={e => setInput(e.target.value)} /></label>
       <label className="block text-sm">Parallelism<Input type="number" min={1} max={8} required value={parallelism || ''} onChange={e => setParallelism(Number(e.target.value))} /></label>
-      <label className="block text-sm"><input type="checkbox" checked={subscription} onChange={e => setSubscription(e.target.checked)} /> Subscription only</label>
+      <label className="flex min-h-8 items-center gap-2 text-sm"><input className={check} type="checkbox" checked={subscription} onChange={e => setSubscription(e.target.checked)} /> Subscription only</label>
+      <p className={help}>Parallelism caps simultaneous ready tasks. Subscription only excludes metered API routes.</p>
     </fieldset>
     <div className="flex flex-wrap gap-2"><Button disabled={busy || !input.trim() || !parallelism}>{pending ? 'Retry same start request' : 'Start run'}</Button>{pending && !busy && <Button type="button" variant="outline" onClick={() => onRun(pending.id)}>Check run before starting another</Button>}</div>
   </form>
@@ -203,8 +242,7 @@ export function SchedulerEditor({ value, administrator, busy, save, remove }: Ed
   const [providerId, setProviderId] = useState('')
   const [providers, setProviders] = useState<Record<string, Provider>>(value.providers ?? {})
   return <form className={box} onSubmit={e => { e.preventDefault(); void save('scheduler', { ...draft, providers }) }}>
-    <h2 className="font-semibold">Admission, queue and budgets</h2>
-    <p className="text-sm text-muted-foreground">{administrator ? 'Changes are persisted and apply after router restart. Blank fields use defaults.' : 'Only the instance administrator can change these settings.'} Monetary limits are router estimates, not provider billing caps.</p>
+    <SectionTitle title="Admission, queue and budgets">{administrator ? 'Set how much work the router admits and how long it waits. Blank fields use defaults; saved changes apply after a router restart.' : 'Only the instance administrator can change these settings.'} Monetary limits are estimates, not provider billing caps.</SectionTitle>
     <fieldset className="space-y-4" disabled={!administrator || busy}>
       <div className="grid gap-3 sm:grid-cols-2">{baseFields.map(([key, label, fallback]) => <OptionalNumber key={key} label={label} fallback={fallback} value={draft[key]} set={v => setDraft({ ...draft, [key]: v })} />)}</div>
       {(['agent', 'swarm'] as const).map(scope => <fieldset key={scope} className="rounded border p-3"><legend className="px-1 capitalize">{scope} budget</legend><div className="grid gap-2 sm:grid-cols-3">{budgetFields.map(([key, label], i) => <OptionalNumber key={key} label={label} fallback={(scope === 'agent' ? [100000, 1000000, 8] : [1000000, 10000000, 8])[i]} value={draft[scope]?.[key]} set={v => setDraft({ ...draft, [scope]: { ...draft[scope] as Budget, [key]: v } })} />)}</div></fieldset>)}

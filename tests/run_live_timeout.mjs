@@ -22,6 +22,10 @@ case "$1" in
   -p) ;;
   *) exit 1 ;;
 esac
+if [ "$2" = 'Reply OK' ]; then
+  echo '{"type":"result","is_error":false,"result":"OK"}'
+  exit 0
+fi
 /bin/cat > /dev/null
 printf '%s\n' "$$" >> "$HOME/parent.pid"
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"fixture progress"}]}}'

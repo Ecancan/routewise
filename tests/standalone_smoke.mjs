@@ -2,6 +2,7 @@
 // Run: `cargo build --release && node --test tests/standalone_smoke.mjs`
 import assert from 'node:assert/strict'
 import { execFile, spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { Readable } from 'node:stream'
@@ -25,7 +26,7 @@ function runClient(origin, key, args, body) {
   })
 }
 
-function startMock({ failModel, accountModels } = {}) {
+function startMock({ failModel, failSeed, accountModels } = {}) {
   const seen = []
   const server = http.createServer((req, res) => {
     let raw = ''
@@ -34,7 +35,7 @@ function startMock({ failModel, accountModels } = {}) {
       const body = raw ? JSON.parse(raw) : null
       seen.push({ method: req.method, url: req.url, headers: req.headers, body })
       res.setHeader('content-type', 'application/json')
-      if (failModel && body?.model === failModel) {
+      if (failModel && body?.model === failModel && (failSeed === undefined || body.seed === failSeed)) {
         res.statusCode = 429
         res.end(JSON.stringify({ error: { message: 'test quota exceeded' } }))
         return
@@ -93,9 +94,15 @@ async function boot({ route, env, pool = false, worker = false, configure = () =
   cfg.routes.subscription = seats
   cfg.claude_worker = { ...cfg.claude_worker, enabled: false }
   const runs = join(dir, 'worker-runs')
+  const preflights = join(dir, 'worker-preflights')
   if (worker) {
     const binary = join(dir, 'fake-worker')
     writeFileSync(binary, `#!/bin/sh
+if [ "$2" = "Reply OK" ]; then
+  printf 'preflight\\n' >> "$HOME/../worker-preflights"
+  printf '%s\\n' '{"type":"result","is_error":false,"result":"OK","session_id":"preflight"}'
+  exit 0
+fi
 printf 'run\\n' >> "$HOME/../worker-runs"
 /bin/cat >/dev/null
 printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_id":"test"}'
@@ -103,6 +110,7 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
     cfg.claude_worker = { enabled: true, binary, workdir: join(dir, 'vm'), workloads: ['general', 'coding', 'agentic'], min_difficulty: 'simple', pool_with_tools: true }
     cfg.decision_backends = [cfg.decision_backends[0]]
     writeFileSync(runs, '')
+    writeFileSync(preflights, '')
   }
   if (pool) {
     cfg.pool = { ...cfg.pool, subscriptions: seats.map(({ provider }) => ({ provider, credential: provider })),
@@ -147,7 +155,7 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
     return response.json()
   }
   const client = (args, body) => runClient(`http://127.0.0.1:${port}`, token, args, body)
-  return { ask, models, client, stop, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8') }
+  return { ask, models, client, stop, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8'), workerPreflights: () => readFileSync(preflights, 'utf8') }
 }
 
 test('shared admission survives disconnect, enforces budget and ranks seven profiles', async t => {
@@ -190,7 +198,6 @@ test('runtime profiles, scoped grants and actual reviewer linkage', async t => {
   t.after(() => mock.server.close())
   const owner = dashboardEnv.ROUTEWISE_DASHBOARD_EMAIL
   const secret = crypto.randomUUID()
-  const { createHash } = await import('node:crypto')
   const digest = createHash('sha256').update(secret).digest('hex')
   const agent = role => ({ owner, role, model: 'auto-quality', rules: [{ version: 1, content: `private-${role}` }] })
   const rw = await boot({route:{provider:'openai-api',model:'a'}, env:{ROUTEWISE_OPENAI_API_KEY:'fixture',
@@ -228,6 +235,106 @@ test('runtime profiles, scoped grants and actual reviewer linkage', async t => {
   assert.equal(monitor.runs.length,2)
   assert.equal(monitor.runs[0].parent_event_id,monitor.runs[1].event_id)
   assert.doesNotMatch(await (await fetch(rw.origin+'/api/stats')).text(),/private-|swarm_id|agent_id/)
+})
+
+test('switching active profile pools changes the actual JSON and SSE upstream', async t => {
+  const mock = await startMock({ failModel: 'b', failSeed: 31 })
+  t.after(() => mock.server.close())
+  const model = 'auto-fast'
+  const owner = dashboardEnv.ROUTEWISE_DASHBOARD_EMAIL
+  const grant = crypto.randomUUID()
+  const digest = createHash('sha256').update(grant).digest('hex')
+  const pools = {
+    first: { name: 'Private primary pool', models: ['openai-api/a'] },
+    second: { name: 'Private alternate pool', models: ['openai-api/b'] },
+    missing: { name: 'Private stale pool', models: ['openai-api/z'] },
+  }
+  const rw = await boot({ route: { provider: 'openai-api', model: 'a' }, env: {
+    ROUTEWISE_OPENAI_API_KEY: 'fixture', ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${mock.port}/v1`,
+    ROUTEWISE_SWARM_BINDINGS: JSON.stringify({ [digest]: { owner, client: 'local' } }),
+  }, configure(cfg, vars) {
+    cfg.matrix_refresh = { max_age_seconds: 0 }
+    cfg.swarm = { catalog: { allow: ['openai-api/a', 'openai-api/b', 'openai-api/c'] },
+      profiles: { [model]: { enabled: true }, 'auto-quality': { enabled: true } },
+      agents: { helper: { owner, model, role: 'orchestrator', rules: [{ version: 1, content: 'Private fixture rule' }] } },
+      clients: { local: { owner, enabled: true, agents: ['helper'] } },
+    }
+    writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: ['a', 'b', 'c'].map((id, i) => ({
+      provider: 'openai-api', model: id, latency_ms: 100 - i * 40, quality: { general: i },
+      quota_cost: 1, max_usd_per_m: 1, tools: id === 'c',
+    })) }))
+  } })
+  t.after(rw.stop)
+  const session = await dashboardSession(rw.origin)
+  const select = async active_pool => {
+    const saved = await fetch(rw.origin + '/api/swarm/profiles', { method: 'PUT',
+      headers: { ...session, origin: rw.origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ [model]: { enabled: true, pools, active_pool }, 'auto-quality': { enabled: true } }),
+    })
+    assert.equal(saved.status, 200)
+  }
+  await select('first')
+  const json = await rw.ask({ model })
+  assert.equal(json.status, 200)
+  assert.equal((await json.json()).model, model)
+  const sse = await rw.ask({ model, stream: true })
+  assert.match(await sse.text(), /"model":"auto-fast"[\s\S]*data: \[DONE\]/)
+  assert.equal((await rw.ask({ model, metadata: { subscription_only: true } })).status, 404)
+  await select('second')
+  for (const stream of [false, true]) {
+    const scoped = await fetch(rw.origin + '/v1/chat/completions', { method: 'POST',
+      headers: { authorization: `Bearer ${grant}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model, stream, messages: [{ role: 'user', content: 'Fixture' }], metadata: { agent_id: 'helper' } }),
+    })
+    assert.equal(scoped.status, 200)
+    assert.match(await scoped.text(), /"model":"auto-fast"/)
+  }
+  for (const stream of [false, true]) {
+    const rejected = await rw.ask({ model, stream, seed: 31, models: ['openai-api/c'], provider: { allow_fallbacks: true } })
+    assert.equal(rejected.status, 429)
+    await rejected.text()
+  }
+  await select('missing')
+  const empty = await rw.ask({ model })
+  assert.equal(empty.status, 404)
+  assert.match(await empty.text(), /No eligible models in active profile pool/)
+  assert.equal((await rw.ask({ model: 'auto-quality' })).status, 200)
+  assert.equal((await rw.ask({ model: 'openai-api/c' })).status, 200)
+  assert.deepEqual(mock.seen.map(({ body }) => [body.model, !!body.stream]), [
+    ['a', false], ['a', true], ['b', false], ['b', true], ['b', false], ['b', true], ['c', false], ['c', false],
+  ])
+  assert(mock.seen.slice(2, 4).every(({ body }) => body.messages[0].content === 'Private fixture rule'))
+  assert(mock.seen.every(({ body }) => !('provider' in body) && !('models' in body) && !('metadata' in body)))
+})
+
+test('profile discovery reflects eligible pool members without publishing pool configuration', async t => {
+  const model = 'auto-fast'
+  const rw = await boot({ route: { provider: 'openai-api', model: 'a' }, env: { ROUTEWISE_OPENAI_API_KEY: 'fixture' },
+    configure(cfg, vars) {
+      cfg.matrix_refresh = { max_age_seconds: 0 }
+      cfg.swarm = { catalog: { allow: ['openai-api/a', 'openai-api/b'], deny: ['openai-api/b'] }, profiles: {
+        [model]: { enabled: true, active_pool: 'private-pool-id', pools: {
+          'private-pool-id': { name: 'Private pool title', models: ['openai-api/a'] },
+        } },
+        'auto-quality': { enabled: true, active_pool: 'unavailable', pools: {
+          unavailable: { name: 'Unavailable', models: ['openai-api/b'] },
+        } },
+      } }
+      writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: [
+        { provider: 'openai-api', model: 'a', tools: false, vision: false },
+        { provider: 'openai-api', model: 'b', tools: true, vision: true },
+      ] }))
+    } })
+  t.after(rw.stop)
+  const list = async (query = '') => (await (await rw.models(query)).json()).data
+  const entries = await list('?provider=routewise')
+  assert.deepEqual(entries.map(m => m.id), ['auto', model])
+  assert.equal(entries[1].supports_tools, false)
+  assert.deepEqual(entries[1].input_modalities, ['text'])
+  assert.doesNotMatch(JSON.stringify(entries), /private-pool-id|Private pool title|openai-api/)
+  assert.deepEqual((await list('?tools=true')).map(m => m.id), ['auto'])
+  assert.deepEqual((await list('?input_modality=image')).map(m => m.id), ['auto'])
+  assert.deepEqual((await list('?tools=false')).map(m => m.id), [model, 'openai-api/a'])
 })
 
 test('authenticated Matrix discovery, strict direct calls and unchanged Auto', async (t) => {
@@ -397,11 +504,13 @@ test('worker-only seat refuses client capabilities before execution, even for SS
       assert.match(JSON.parse(text).error.message, /client tool/i)
       assert.doesNotMatch(text, /private-marker|mcp__client__marker/)
       assert.equal(rw.workerRuns(), '')
+      assert.equal(rw.workerPreflights(), '')
     }
     assert.equal((await rw.activity()).events.filter(e => e.kind === 'inference').length, 0)
     const control = await rw.ask()
     assert.equal((await control.json()).choices[0].message.content, 'vm-report')
     assert.equal(rw.workerRuns(), 'run\n')
+    assert.equal(rw.workerPreflights(), 'preflight\n')
   } finally { rw.stop() }
 })
 
@@ -421,6 +530,7 @@ for (const pool of [false, true]) {
       const control = await rw.ask({ messages }, session)
       assert.equal((await control.json()).choices[0].message.content, 'vm-report')
       assert.equal(rw.workerRuns(), 'run\n')
+      assert.equal(rw.workerPreflights(), 'preflight\n')
       const name = 'mcp__client__marker'
       const tools = [{ type: 'function', function: { name, parameters: { type: 'object' } } }]
       const tool_choice = { type: 'function', function: { name } }
@@ -446,6 +556,7 @@ for (const pool of [false, true]) {
       assert.deepEqual(requests[0].body.tool_choice, tool_choice)
       assert.equal(requests[1].body.messages.at(-1).content, 'client-ok')
       assert.equal(rw.workerRuns(), 'run\n', 'no worker run beyond the control')
+      assert.equal(rw.workerPreflights(), 'preflight\n', 'no preflight beyond the control')
     } finally { rw.stop(); mock.server.close() }
   })
 }

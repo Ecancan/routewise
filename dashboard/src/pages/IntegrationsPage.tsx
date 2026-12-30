@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
+import { notifySaved, notifySaveError } from '@/lib/save-feedback'
 import { api, ApiError } from '@/api/client'
 import type { DeviceLogin, IntegrationId, IntegrationState, IntegrationsStatus } from '@/api/types'
 import {
@@ -61,6 +62,9 @@ export function IntegrationsPage() {
           </Button>
         }
       />
+      {status.data && status.error && (
+        <p role="status" className="mb-3 text-sm text-muted-foreground">Could not refresh integration status. Use Check again to retry</p>
+      )}
       {status.loading ? (
         <Panel>
           <Empty>Checking each CLI</Empty>
@@ -75,7 +79,7 @@ export function IntegrationsPage() {
             const info = status.data?.[id]
             if (!info) return null
             return id === 'openrouter' ? (
-              <OpenRouterCard key={id} info={info} onChanged={status.refresh} />
+              <OpenRouterCard key={id} info={info} refresh={status.refresh} onSaved={(next) => { if (status.data) status.replace({ ...status.data, openrouter: next }) }} />
             ) : (
               <SubscriptionCard key={id} id={id} info={info} onSignIn={() => setDevice(id)} />
             )
@@ -146,27 +150,47 @@ function SubscriptionCard({ id, info, onSignIn }: { id: IntegrationId; info: Int
   )
 }
 
-function OpenRouterCard({ info, onChanged }: { info: IntegrationState; onChanged: () => Promise<void> }) {
+function OpenRouterCard({ info, refresh, onSaved }: { info: IntegrationState; refresh: () => Promise<void>; onSaved: (next: IntegrationState) => void }) {
   const [key, setKey] = useState('')
   const [busy, setBusy] = useState(false)
-  const run = async (fn: () => Promise<unknown>, done: string) => {
+  const inFlight = useRef(false)
+  const run = async (action: () => Promise<void>, isSave = true) => {
+    if (inFlight.current) return
+    inFlight.current = true
     setBusy(true)
     try {
-      await fn()
-      toast.success(done)
-      await onChanged()
+      await action()
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Action failed')
+      if (isSave) notifySaveError(err)
+      else toast.error(err instanceof ApiError ? err.message : 'Action failed')
+      return
     } finally {
+      inFlight.current = false
       setBusy(false)
     }
+    void refresh()
   }
   const save = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    const value = key
-    setKey('')
-    void run(() => api.setOpenRouterKey(value), 'Key verified and saved')
+    if (!key) return
+    void run(async () => {
+      const result = await api.setOpenRouterKey(key)
+      if (result?.status !== 'saved' || result.verified !== true) throw new Error('Unconfirmed key save')
+      setKey('')
+      onSaved({ ...info, signed_in: true, verified: true, state: 'key_verified', verified_at: null })
+      notifySaved('OpenRouter key verified and saved')
+    })
   }
+  const remove = () => void run(async () => {
+    const result = await api.removeOpenRouterKey()
+    if (result?.status !== 'removed') throw new Error('Unconfirmed key removal')
+    onSaved({ ...info, signed_in: false, verified: false, state: 'missing', verified_at: null })
+    notifySaved('OpenRouter key removed')
+  })
+  const verify = () => void run(async () => {
+    if (!(await api.verifyOpenRouterKey())?.verified) throw new Error('Unconfirmed verification')
+    toast.success('OpenRouter accepted the key')
+  }, false)
   return (
     <Panel title={info.label} description={info.note} actions={<Head info={info} />}>
       <form onSubmit={save} className="grid gap-3">
@@ -181,6 +205,7 @@ function OpenRouterCard({ info, onChanged }: { info: IntegrationState; onChanged
                 className="font-mono"
                 aria-describedby={describedBy}
                 value={key}
+                readOnly={busy}
                 onChange={(e) => setKey(e.target.value.trim())}
               />
               <Button type="submit" disabled={busy || !key}>
@@ -191,7 +216,7 @@ function OpenRouterCard({ info, onChanged }: { info: IntegrationState; onChanged
         </Field>
         {info.signed_in ? (
           <div className="flex gap-2">
-            <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => void run(() => api.verifyOpenRouterKey(), 'OpenRouter accepted the key')}>
+            <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={verify}>
               Verify current key
             </Button>
             <AlertDialog>
@@ -209,7 +234,7 @@ function OpenRouterCard({ info, onChanged }: { info: IntegrationState; onChanged
                 </AlertDialogHeader>
                 <AlertDialogFooter>
                   <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction onClick={() => void run(() => api.removeOpenRouterKey(), 'Key removed')}>Remove</AlertDialogAction>
+                  <AlertDialogAction onClick={remove}>Remove</AlertDialogAction>
                 </AlertDialogFooter>
               </AlertDialogContent>
             </AlertDialog>

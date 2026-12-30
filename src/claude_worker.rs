@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PROVIDER: &str = "claude-code";
 const TOOL_ARGS_CHARS: usize = 2000;
@@ -737,6 +737,12 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
         .unwrap_or_default();
     env.retain(|(k, _)| k != "PATH");
     env.push(("PATH".into(), format!("{}:{}", exe_dir, path)));
+    let timeout = util::num(util::get(&wcfg, "timeout_seconds")).unwrap_or(3600.0);
+    let budget = Duration::from_secs_f64(timeout);
+    let deadline = Some(Instant::now() + budget);
+    let timed_out = || {
+        worker_error(format!("claude worker timed out after {}s", timeout as i64), 504)
+    };
     // Check the subscription with an isolated, tool-free prompt before the user's
     // job is started. Only an explicit billing rejection is safe to fail over:
     // timeouts and all other errors leave the normal unknown-outcome guard intact.
@@ -749,20 +755,12 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
         env: Some(env.clone()),
         timeout: Duration::from_secs(20),
     };
-    if let Ok(out) = proc::run(probe) {
+    if let Ok(out) = proc::run_live_with_deadline(probe, deadline, |_, _| {}) {
         if serde_json::from_str::<Value>(&out.stdout).ok().is_some_and(|v| billing_rejected(&v)) {
             return Err(not_started("Claude subscription billing unavailable", 402));
         }
     }
-    let timeout = util::num(util::get(&wcfg, "timeout_seconds")).unwrap_or(3600.0);
-    let spec = proc::Spec {
-        program: &exe,
-        args,
-        stdin: Some(prompt),
-        cwd: Some(&workdir),
-        env: Some(env),
-        timeout: Duration::from_secs_f64(timeout),
-    };
+
     // Share the turn tag and its progress counter with the reader thread.
     let turn = live_events::current_context();
     let progress = crate::client_progress::current();
@@ -771,7 +769,15 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
     let observed = counters.clone();
     let stream_sid = sid.to_owned();
     let finish = || std::mem::take(&mut *counters.lock().unwrap_or_else(|e| e.into_inner())).finish();
-    let out = match proc::run_live(spec, move |line, deadline| {
+    let spec = proc::Spec {
+        program: &exe,
+        args,
+        stdin: Some(prompt),
+        cwd: Some(&workdir),
+        env: Some(env),
+        timeout: budget,
+    };
+    let out = match proc::run_live_with_deadline(spec, deadline, move |line, deadline| {
         let Ok(event) = serde_json::from_str::<Value>(line) else { return };
         observed.lock().unwrap_or_else(|e| e.into_inner()).observe(&event);
         if let Some(ev) = live_event(&event, &mut pending) {
@@ -782,10 +788,7 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
     }) {
         Ok(o) => o,
         Err(proc::RunError::Timeout) => {
-            return Err(worker_error(
-                format!("claude worker timed out after {}s", timeout as i64),
-                504,
-            ).with_usage(finish()))
+            return Err(timed_out().with_usage(finish()));
         }
         Err(proc::RunError::Spawn(e)) => {
             let name = if e.kind() == std::io::ErrorKind::NotFound {
@@ -1199,6 +1202,104 @@ pub fn last_limits() -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    fn preflight_fixture(exact: bool, mode: &str, timeout: f64) -> (Result<Value, Failure>, String, Duration) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("claude-fixture");
+        std::fs::write(dir.path().join("mode"), mode).unwrap();
+        std::fs::write(&cli, r#"#!/bin/sh
+set -eu
+mode=$(/bin/cat mode)
+if [ "$2" = 'Reply OK' ]; then
+    [ "$#" = 7 ] && [ "$3" = --output-format ] && [ "$4" = json ] &&
+        [ "$5" = --tools ] && [ -z "$6" ] && [ "$7" = --no-session-persistence ] || exit 2
+    printf 'probe\n' >> calls
+    case "$mode" in
+        billing) printf '%s\n' "{\"type\":\"result\",\"is_error\":true,\"result\":\"Claude Code can't use your Claude subscription; payment is past due\"}"; exit 1 ;;
+        probe-malformed) printf 'invalid JSON\n'; exit 0 ;;
+        probe-timeout) exec /bin/sleep 2 ;;
+        probe-pipes) /bin/sleep 2 & ;;
+        shared) /bin/sleep 0.7 ;;
+    esac
+    printf '%s\n' '{"type":"result","is_error":false,"result":"OK"}'
+else
+    [ "$2" = --output-format ] && [ "$3" = stream-json ] || exit 2
+    printf 'job\n' >> calls
+    [ "$(/bin/cat)" = 'USER: Finish the task' ] || exit 2
+    case "$mode" in
+        job-malformed) printf 'invalid JSON\n'; exit 0 ;;
+        shared) /bin/sleep 0.7 ;;
+    esac
+    printf '%s\n' '{"type":"result","is_error":false,"result":"done"}'
+fi
+"#).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = json!({"claude_worker": {
+            "enabled": true, "binary": cli, "workdir": dir.path(),
+            "install_skills": false, "timeout_seconds": timeout,
+        }});
+        let body = json!({"messages":[{"role":"user","content":"Finish the task"}]});
+        let sid = util::uuid_hex();
+        let start = Instant::now();
+        let result = if exact {
+            complete_exact(&body, "claude-test", &sid, &cfg)
+        } else {
+            complete(&body, "claude-test", &sid, &cfg, &mut false)
+        };
+        let elapsed = start.elapsed();
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+        (result, calls, elapsed)
+    }
+
+    #[test]
+    fn preflight_and_job_share_timeout() {
+        let mut unexpected = Vec::new();
+        for exact in [false, true] {
+            for (mode, timeout, expected_calls) in [
+                ("zero", 0.0, ""),
+                ("probe-timeout", 0.5, "probe\n"),
+                ("probe-pipes", 0.5, "probe\n"),
+                ("shared", 1.0, "probe\njob\n"),
+            ] {
+                let (result, calls, elapsed) = preflight_fixture(exact, mode, timeout);
+                let outcome = result.as_ref().err().map(|e| (e.status, e.kind));
+                eprintln!("exact={exact} {mode}: {elapsed:?}, {calls:?}, {outcome:?}");
+                if calls != expected_calls
+                    || outcome != Some((Some(504), Kind::WorkerOutcomeUnknown))
+                    || elapsed > Duration::from_secs_f64(timeout + 0.7)
+                {
+                    unexpected.push((exact, mode, calls, outcome, elapsed));
+                }
+            }
+        }
+        assert!(unexpected.is_empty(), "{unexpected:?}");
+    }
+
+    #[test]
+    fn preflight_preserves_billing_and_single_job_outcomes() {
+        for exact in [false, true] {
+            for (mode, status, expected_calls) in [
+                ("billing", 402, "probe\n"),
+                ("job-malformed", 502, "probe\njob\n"),
+                ("probe-malformed", 200, "probe\njob\n"),
+                ("success", 200, "probe\njob\n"),
+            ] {
+                let (result, calls, _) = preflight_fixture(exact, mode, 2.0);
+                assert_eq!(calls, expected_calls, "exact={exact} {mode}");
+                match status {
+                    200 => assert_eq!(result.unwrap()["choices"][0]["message"]["content"], "done"),
+                    _ => {
+                        let err = result.unwrap_err();
+                        assert_eq!(err.status, Some(status));
+                        assert_eq!(err.kind, if status == 402 { Kind::WorkerNotStarted } else { Kind::WorkerOutcomeUnknown });
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn billing_preflight_requires_explicit_provider_error() {
         let msg = "Claude Code can't use your Claude subscription, usually because a payment is past due";

@@ -24,7 +24,8 @@ class Auto(unittest.TestCase):
         fragment = json.loads((ROOT / 'integrations/opencode/provider.json').read_text())
         model = {'name': 'Custom', 'limit': {'context': 100000}}
         delta = fragment['provider']['routewise']['models']['auto']
-        model.update(delta)
+        model.update({key: delta[key] for key in ('attachment', 'tool_call', 'modalities')})
+        self.assertEqual(model['limit'], {'context': 100000})
         self.assertEqual(model['name'], 'Custom')
         self.assertTrue(model['attachment'] and model['tool_call'])
         self.assertEqual(model['modalities']['input'], ['text', 'image'])

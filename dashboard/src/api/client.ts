@@ -21,9 +21,32 @@ import type {
 } from './types'
 import { ApiError } from './types'
 
-// Thin fetch wrapper matching the server's contract: JSON body, cookie
-// session, no-store, 401 means "sign in again". Never caches.
+let generation = 0
+const expiryListeners = new Set<() => void>()
+
+export function advanceSession() {
+  return ++generation
+}
+
+export function watchSessionExpiry(listener: () => void) {
+  expiryListeners.add(listener)
+  return () => { expiryListeners.delete(listener) }
+}
+
+function isSessionDenial(url: string, method: string, message?: string) {
+  const [path, query] = url.split('?')
+  if (['/api/stats', '/api/activity/summary', '/api/me', '/api/session', '/api/logout'].includes(path)) return false
+  if (path === '/api/limits' && !new URLSearchParams(query).has('refresh')) return false
+  // Provider requests may report an upstream 401. Only dashboard auth errors
+  // from these operations should send the operator to the account login.
+  const providerOperation = path.startsWith('/api/integrations/') && path !== '/api/integrations/status'
+    || path === '/api/custom-providers' && method !== 'GET'
+  return !providerOperation || message === 'Sign in to continue' || message === 'invalid local bearer token'
+}
+
+// Scope responses to the session that issued them, including personalized public reads.
 export async function call<T>(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', signal?: AbortSignal): Promise<T> {
+  const startedIn = generation
   const init: RequestInit = {
     method,
     cache: 'no-store',
@@ -46,12 +69,17 @@ export async function call<T>(path: string, body?: unknown, method = body === un
   } catch {
     // Non-JSON body; fall through with a status-derived message.
   }
+  if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+  if (startedIn !== generation) throw new Error('Session changed')
   if (!response.ok) {
     const message =
       data && typeof data === 'object' && 'error' in data
         ? (data as { error?: { message?: string } }).error?.message
         : undefined
     const hasErrorBody = typeof message === 'string' && message.length > 0
+    if (response.status === 401 && isSessionDenial(path, method, message)) {
+      expiryListeners.forEach((listener) => listener())
+    }
     throw new ApiError(response.status, hasErrorBody ? message : `Request failed (HTTP ${response.status})`, hasErrorBody)
   }
   return data as T
@@ -89,6 +117,9 @@ export const api = {
     }
     const qs = query.toString()
     return call(`/api/activity${qs ? `?${qs}` : ''}`)
+  },
+  activitySummary(days: number): Promise<{ total: number }> {
+    return call(`/api/activity/summary?days=${days}`)
   },
   stats(): Promise<StatsResponse> {
     return call('/api/stats')

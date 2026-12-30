@@ -4,7 +4,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import { CandidateList } from '@/components/app/CandidateList'
-import { Empty } from '@/components/app/Empty'
+import { ConfigLoadState } from '@/components/app/ConfigLoadState'
 import { Field, ToggleRow } from '@/components/app/Field'
 import { NumberInput } from '@/components/app/NumberInput'
 import { PageHeader } from '@/components/app/PageHeader'
@@ -36,7 +36,7 @@ export function RoutingPage() {
       <>
         <PageHeader title="Routes and decisions" />
         <Panel>
-          <Empty>Loading configuration</Empty>
+          <ConfigLoadState />
         </Panel>
       </>
     )

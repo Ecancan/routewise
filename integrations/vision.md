@@ -14,7 +14,7 @@ Do not use confidential material. Pulling this repo does not migrate client file
    do not copy its loopback URL or credential variable over a remote installation.
    Check the copy with `python3 -m py_compile COPY.py`.
 3. **OpenCode:** in the active `~/.config/opencode/opencode.json` merge only the
-   fields under `provider.routewise.models.auto` from [this fragment](opencode/provider.json)
+   `attachment`, `tool_call` and `modalities` fields under `provider.routewise.models.auto` from [this fragment](opencode/provider.json)
    into the same existing object. Do not replace the provider or install the switching plugin.
    Check strict JSON with `python3 -m json.tool COPY.json >/dev/null`; for JSONC use
    a JSONC-aware editor and preserve comments.

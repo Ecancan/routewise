@@ -10,15 +10,15 @@ import { RoutePath } from '@/components/app/RoutePath'
 import { StatusDot } from '@/components/app/StatusDot'
 import { formatRelative } from '@/lib/format'
 import { useSession } from '@/state/session-context'
+import { requiresAccount, ROUTES } from '@/state/route'
 import type { PageId } from '@/state/route'
 
 interface LoginPageProps {
   stats: StatsResponse | null
   next: PageId
-  onSignedIn: (next: PageId) => void
 }
 
-export function LoginPage({ stats, next, onSignedIn }: LoginPageProps) {
+export function LoginPage({ stats, next }: LoginPageProps) {
   const session = useSession()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -34,7 +34,6 @@ export function LoginPage({ stats, next, onSignedIn }: LoginPageProps) {
     setPassword('')
     try {
       await session.signIn(email.trim(), value)
-      onSignedIn(next)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Sign-in failed')
     } finally {
@@ -43,14 +42,16 @@ export function LoginPage({ stats, next, onSignedIn }: LoginPageProps) {
   }
 
   return (
-    <div className="grid min-h-svh place-items-center px-6 py-16">
+    <main className="grid min-h-svh place-items-center px-6 py-16">
       <div className="enter w-full max-w-[380px]">
         <div className="mb-10 flex items-center gap-2.5">
           <Mark className="size-6" />
           <span className="text-[17px] font-medium tracking-[-0.01em]">Routewise</span>
         </div>
         <h1 className="text-[28px] leading-9 font-medium tracking-[-0.01em]">Sign in to the router</h1>
-        <p className="mt-2 text-subtle">Routes, subscriptions, limits and accounts for every harness that asks for auto</p>
+        <p className="mt-2 text-subtle">
+          {requiresAccount(next) ? `Sign in to continue to ${ROUTES[next].label}` : 'Routes, subscriptions, limits and accounts for every harness that asks for auto'}
+        </p>
 
         <form onSubmit={submit} className="mt-8 grid gap-4" noValidate>
           <Field label="E-mail">
@@ -100,6 +101,6 @@ export function LoginPage({ stats, next, onSignedIn }: LoginPageProps) {
           </p>
         </div>
       </div>
-    </div>
+    </main>
   )
 }

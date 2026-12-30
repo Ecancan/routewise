@@ -19,12 +19,14 @@ function assertNoUnexpectedProblems(problems: string[]) {
   expect(unexpected, unexpected.join('\n')).toEqual([])
 }
 
-async function signIn(page: Page, password = PASSWORD, email = EMAIL) {
-  await page.goto('/dashboard#/login')
+async function signIn(page: Page, password = PASSWORD, email = EMAIL, hash = 'login', destination = 'Overview') {
+  await page.goto(`/dashboard#/${hash}`)
   await page.getByLabel('E-mail').fill(email)
   await page.getByLabel('Password').fill(password)
+  const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/session')
   await page.getByRole('button', { name: 'Sign in' }).click()
-  await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
+  expect((await response).status()).toBe(200)
+  await expect(page.getByRole('heading', { name: destination })).toBeVisible()
 }
 
 async function shot(page: Page, name: string, project: string) {
@@ -116,7 +118,7 @@ for (const loss of ['network abort', 'unreadable success']) {
 }
 
 test.describe('dashboard', () => {
-  test('public overview renders aggregates; activity filters require an account', async ({ page }, info) => {
+  test('public Overview, Activity and Limits; detailed activity requires an account', async ({ page }, info) => {
     const problems = trackPageHealth(page)
     await page.goto('/dashboard')
     await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
@@ -125,8 +127,18 @@ test.describe('dashboard', () => {
     await expect(totals).not.toContainText(/Model calls\s*0\b/)
     await shot(page, 'public', info.project.name)
     await page.goto('/dashboard#/activity')
-    await expect(page.getByText('Sign in to continue')).toBeVisible()
-    await expect(page.getByRole('row')).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible()
+    await expect(page.getByText('Events in the last seven days')).toBeVisible()
+    await expect(page.getByText('studio-mac')).toHaveCount(0)
+    const summary = await page.request.get('/api/activity/summary?days=7')
+    expect(summary.status()).toBe(200)
+    expect(await summary.json()).toEqual({ total: expect.any(Number) })
+    expect((await page.request.get('/api/activity')).status()).toBe(401)
+    expect((await page.request.get('/api/limits')).status()).toBe(200)
+    expect((await page.request.get('/api/limits?refresh=1')).status()).toBe(401)
+    await page.goto('/dashboard#/limits')
+    await expect(page.getByRole('heading', { name: 'Limits' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Refresh' })).toHaveCount(0)
     await signIn(page)
     await page.goto('/dashboard#/activity')
     await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible()
@@ -159,16 +171,17 @@ test.describe('dashboard', () => {
 
   test('a failed call opens its error details in a modal', async ({ page }, info) => {
     const problems = trackPageHealth(page)
-    // Anonymous viewers no longer receive the individual failure at all.
+    // Anonymous viewers only receive the aggregate count.
     await page.goto('/dashboard#/activity')
-    await expect(page.getByText('Sign in to continue')).toBeVisible()
+    await expect(page.getByText('Events in the last seven days')).toBeVisible()
     await expect(page.getByRole('button', { name: 'Show error details' })).toHaveCount(0)
     await signIn(page)
     await page.goto('/dashboard#/activity')
     await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible()
     await page.getByRole('combobox', { name: 'Status' }).click()
     await page.getByRole('option', { name: 'Failed' }).click()
-    const details = page.getByRole('button', { name: 'Show error details' }).first()
+    const details = page.getByRole('row').filter({ hasText: 'claude-sonnet-5-5' })
+      .getByRole('button', { name: 'Show error details' }).first()
     await expect(details).toBeVisible()
     await details.click()
     const dialog = page.getByRole('dialog')
@@ -189,7 +202,10 @@ test.describe('dashboard', () => {
     await expect(page.getByText(/token/i)).toHaveCount(0)
     await page.getByLabel('E-mail').fill(EMAIL)
     await page.getByLabel('Password').fill('not-the-password')
+    // Wait for the fixture's real password verification before checking the UI.
+    const rejected = page.waitForResponse(r => new URL(r.url()).pathname === '/api/session' && r.request().method() === 'POST')
     await page.getByRole('button', { name: 'Sign in' }).click()
+    expect((await rejected).status()).toBe(401)
     await expect(page.getByRole('alert')).toHaveText('E-mail or password is incorrect')
   })
 
@@ -201,7 +217,7 @@ test.describe('dashboard', () => {
     const before = await toggle.getAttribute('aria-checked')
     await toggle.click()
     await page.getByRole('button', { name: 'Save changes' }).click()
-    await expect(page.getByText('Saved. The router uses it from the next request')).toBeVisible()
+    await expect(page.getByRole('region', { name: /Notifications/ }).getByText('Saved', { exact: true })).toBeVisible()
     await page.reload()
     await expect(page.getByRole('switch', { name: 'Delegation hints' })).not.toHaveAttribute('aria-checked', before ?? '')
     // Put it back so the next project starts from the same config.
@@ -225,7 +241,7 @@ test.describe('dashboard', () => {
     for (const name of names) before[name] = await page.getByRole('switch', { name }).getAttribute('aria-checked')
     for (const name of names) await page.getByRole('switch', { name }).click()
     await page.getByRole('button', { name: 'Save changes' }).click()
-    await expect(page.getByText('Saved. The router uses it from the next request')).toBeVisible()
+    await expect(page.getByRole('region', { name: /Notifications/ }).getByText('Saved', { exact: true })).toBeVisible()
     await page.reload()
     for (const name of names) await expect(page.getByRole('switch', { name })).not.toHaveAttribute('aria-checked', before[name] ?? '')
     await shot(page, 'worker-claude-access', info.project.name)
@@ -246,15 +262,21 @@ test.describe('dashboard', () => {
       const trigger = page.getByRole('button', { name: 'Toggle Sidebar' })
       if (await trigger.isVisible()) await trigger.click()
       await page.getByRole('button', { name: account }).click()
+      const logout = page.waitForResponse(r => new URL(r.url()).pathname === '/api/logout')
       await page.getByRole('menuitem', { name: 'Sign out' }).click()
+      expect((await logout).status()).toBe(200)
+      await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
+      if (await trigger.isVisible()) await trigger.click()
       await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible()
     }
     await signOut(EMAIL)
-    await signIn(page, PASSWORD, email)
+    await signIn(page, PASSWORD, email, 'evolution', 'Account')
+    await expect(page).toHaveURL(/#\/evolution$/)
+    await page.reload()
     await expect(page.getByText(/This account still uses its initial password/)).toBeVisible()
+    expect((await page.request.get('/api/system')).status()).toBe(401)
     expect((await page.request.get('/api/evolution')).status()).toBe(401)
     const change = async (from: string, to: string) => {
-      await page.goto('/dashboard#/account')
       await page.getByLabel('Current password').fill(from)
       await page.getByLabel('New password', { exact: true }).fill(to)
       await page.getByLabel('Repeat new password').fill(to)
@@ -264,6 +286,8 @@ test.describe('dashboard', () => {
       await expect(page.getByText(/Password changed/)).toBeVisible()
     }
     await change(PASSWORD, 'a-new-e2e-password')
+    await expect(page.getByRole('heading', { name: 'Model evolution' })).toBeVisible()
+    await expect(page).toHaveURL(/#\/evolution$/)
     expect((await page.request.get('/api/evolution')).status()).toBe(200)
     await page.goto('/dashboard#/overview')
     await expect(page.getByText(/This account still uses its initial password/)).toHaveCount(0)

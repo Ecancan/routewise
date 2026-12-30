@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 pub const SESSION_SECONDS: i64 = 12 * 3600;
-pub const PUBLIC_READS: [&str; 1] = ["/api/stats"];
+pub const PUBLIC_READS: [&str; 3] = ["/api/stats", "/api/activity/summary", "/api/limits"];
 pub const UNAUTHENTICATED_POSTS: [&str; 2] = ["/api/session", "/api/logout"];
 const EDITABLE: [&str; 17] = [
     "routes",
@@ -157,7 +157,9 @@ pub fn bearer(app: &App, req: &Req) -> bool {
 }
 
 pub fn authorized(app: &App, req: &Req) -> bool {
-    bearer(app, req) || session_user(app, req).is_some()
+    bearer(app, req) || session_user(app, req).is_some_and(|email| {
+        matches!(req.route(), "/api/me" | "/api/account/password") || ready_account(&email)
+    })
 }
 
 fn drop_sessions(app: &App, email: &str, keep: Option<&str>) {
@@ -294,7 +296,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
         return true;
     }
     let path = req.route();
-    if PUBLIC_READS.contains(&path) {
+    if PUBLIC_READS.contains(&path) && !(path == "/api/limits" && req.q1("refresh").is_some()) {
         return false;
     }
     let allowed = if session_only(path) {

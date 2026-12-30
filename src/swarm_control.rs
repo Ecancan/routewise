@@ -167,8 +167,31 @@ pub(crate) fn validate_config(cfg: &Value) -> Check {
             }
             "profiles" => for (id, profile) in entries(value, PROFILES.len())? {
                 if !PROFILES.contains(&id.as_str()) { return Err("unknown profile"); }
-                fields(object(profile)?, &["enabled"])?;
+                fields(object(profile)?, &["enabled", "pools", "active_pool"])?;
                 required_bool(profile, "enabled")?;
+                if let Some(pools) = profile.get("pools") {
+                    for (pool_id, pool) in entries(pools, 32)? {
+                        if pool_id.len() > 48 || !identifier(pool_id) || pool_id.eq_ignore_ascii_case("default") {
+                            return Err("invalid profile pool ID");
+                        }
+                        fields(object(pool)?, &["name", "models"])?;
+                        let name = string(pool, "name")?;
+                        if name.trim().is_empty() || name.len() > 120 || name.chars().any(char::is_control) {
+                            return Err("invalid profile pool name");
+                        }
+                        let models = pool["models"].as_array().filter(|a| !a.is_empty() && a.len() <= 2048)
+                            .ok_or("profile pool requires 1–2048 models")?;
+                        let mut seen = HashSet::new();
+                        for model in models {
+                            let id = model.as_str().filter(|id| direct_model(id)).ok_or("invalid profile pool model ID")?;
+                            if !seen.insert(id) { return Err("duplicate profile pool model ID"); }
+                        }
+                    }
+                }
+                if profile.get("active_pool").is_some() {
+                    let id = string(profile, "active_pool")?;
+                    if profile["pools"].get(id).is_none() { return Err("active profile pool not found"); }
+                }
             },
             "scheduler" => {
                 scheduler(value)?;

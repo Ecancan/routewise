@@ -1,7 +1,8 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { Plus, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
+import { notifySaved, notifySaveError } from '@/lib/save-feedback'
 import { api, ApiError } from '@/api/client'
 import type { CustomBilling, CustomModel, CustomProvider, CustomProvidersResponse } from '@/api/types'
 import {
@@ -49,8 +50,10 @@ export function CustomApisPage() {
   const providers = list.data?.providers ?? []
   const full = list.data ? providers.length >= list.data.max_providers : false
 
-  const changed = async () => {
-    await Promise.all([list.refresh(), config.refresh()])
+  const changed = (providers: CustomProvider[]) => {
+    if (list.data) list.replace({ ...list.data, providers })
+    void list.refresh()
+    void config.refresh()
   }
 
   return (
@@ -64,6 +67,9 @@ export function CustomApisPage() {
           </Button>
         }
       />
+      {list.data && (list.error || config.error) && (
+        <p role="status" className="mb-3 text-sm text-muted-foreground">Could not refresh custom APIs or router settings. Reopen Custom APIs to try again</p>
+      )}
       {list.loading ? (
         <Panel>
           <Empty>Loading custom APIs</Empty>
@@ -100,26 +106,31 @@ export function CustomApisPage() {
         maxModels={list.data?.max_models ?? 200}
         defaultShare={list.data?.default_share ?? 0.1}
         onClose={() => setEditing(null)}
-        onSaved={async () => {
+        onSaved={(providers) => {
           setEditing(null)
-          await changed()
+          changed(providers)
         }}
       />
     </>
   )
 }
 
-function ProviderCard({ provider, onEdit, onChanged }: { provider: CustomProvider; onEdit: () => void; onChanged: () => Promise<void> }) {
+function ProviderCard({ provider, onEdit, onChanged }: { provider: CustomProvider; onEdit: () => void; onChanged: (providers: CustomProvider[]) => void }) {
   const [busy, setBusy] = useState(false)
+  const inFlight = useRef(false)
   const remove = async () => {
+    if (inFlight.current) return
+    inFlight.current = true
     setBusy(true)
     try {
-      await api.deleteCustomProvider(provider.id)
-      toast.success(`${provider.label} removed. Rebuilding the capability matrix`)
-      await onChanged()
+      const result = await api.deleteCustomProvider(provider.id)
+      if (result?.status !== 'deleted' || !Array.isArray(result.providers)) throw new Error('Unconfirmed provider removal')
+      notifySaved(result.matrix_refresh_started ? 'Custom API removed. The capability matrix is rebuilding' : 'Custom API removed')
+      onChanged(result.providers)
     } catch (err) {
-      toast.error(errorText(err, 'Could not remove'))
+      notifySaveError(err)
     } finally {
+      inFlight.current = false
       setBusy(false)
     }
   }
@@ -219,7 +230,7 @@ function EditorDialog({
   maxModels: number
   defaultShare: number
   onClose: () => void
-  onSaved: () => Promise<void>
+  onSaved: (providers: CustomProvider[]) => void
 }) {
   const existing = target && target !== 'new' ? target : null
   const [prevTarget, setPrevTarget] = useState(target)
@@ -236,6 +247,7 @@ function EditorDialog({
   const [fetchError, setFetchError] = useState<string | null>(null)
   const [noBenchmarks, setNoBenchmarks] = useState(false)
   const [saving, setSaving] = useState(false)
+  const inFlight = useRef(false)
 
   if (target !== prevTarget) {
     // Reset the form whenever the dialog opens for another provider.
@@ -297,7 +309,8 @@ function EditorDialog({
 
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!canSave) return
+    if (!canSave || inFlight.current) return
+    inFlight.current = true
     setSaving(true)
     try {
       const models: CustomModel[] = selected.map((r) => {
@@ -318,15 +331,15 @@ function EditorDialog({
         key,
         share === undefined ? undefined : share / 100,
       )
-      toast.success(
-        result.matrix_refresh_started
-          ? 'Saved. The capability matrix is being rebuilt with these models'
-          : 'Saved. A matrix rebuild is already running; refresh it on the Capability matrix page if the models are missing',
-      )
-      await onSaved()
+      if (result?.status !== 'saved' || !Array.isArray(result.providers)) throw new Error('Unconfirmed provider save')
+      notifySaved(result.matrix_refresh_started
+        ? 'Custom API updated. The capability matrix is rebuilding'
+        : 'Custom API updated. Rebuild the capability matrix if the models do not appear')
+      onSaved(result.providers)
     } catch (err) {
-      toast.error(errorText(err, 'Could not save'))
+      notifySaveError(err)
     } finally {
+      inFlight.current = false
       setSaving(false)
     }
   }

@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   Activity,
   Blocks,
@@ -45,12 +45,13 @@ import {
   SidebarMenuItem,
   SidebarProvider,
   SidebarTrigger,
+  useSidebar,
 } from '@/components/ui/sidebar'
 import { Mark } from '@/components/app/Mark'
 import { StatusDot } from '@/components/app/StatusDot'
 import { formatClock } from '@/lib/format'
 import { useSession } from '@/state/session-context'
-import { PUBLIC_PAGES, useRoute } from '@/state/route'
+import { requiresAccount, ROUTES, useRoute } from '@/state/route'
 import type { PageId } from '@/state/route'
 import { usePolling } from '@/state/usePolling'
 import { LoginPage } from '@/pages/LoginPage'
@@ -71,7 +72,6 @@ import { SwarmPage } from '@/pages/SwarmPage'
 
 interface NavItem {
   id: PageId
-  label: string
   icon: LucideIcon
 }
 
@@ -79,29 +79,29 @@ const NAV: { label: string; items: NavItem[] }[] = [
   {
     label: 'Monitor',
     items: [
-      { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-      { id: 'activity', label: 'Activity', icon: Activity },
-      { id: 'limits', label: 'Limits', icon: Gauge },
-      { id: 'evolution', label: 'Model evolution', icon: TrendingUp },
+      { id: 'overview', icon: LayoutDashboard },
+      { id: 'activity', icon: Activity },
+      { id: 'limits', icon: Gauge },
+      { id: 'evolution', icon: TrendingUp },
     ],
   },
   {
     label: 'Routing',
     items: [
-      { id: 'routing', label: 'Routes and decisions', icon: Workflow },
-      { id: 'swarm', label: 'Swarm', icon: Network },
-      { id: 'pool', label: 'Subscription pool', icon: Network },
-      { id: 'matrix', label: 'Capability matrix', icon: Grid3x3 },
-      { id: 'worker', label: 'Claude Code worker', icon: Server },
-      { id: 'integrations', label: 'Integrations', icon: PlugZap },
-      { id: 'custom', label: 'Custom APIs', icon: Blocks },
+      { id: 'routing', icon: Workflow },
+      { id: 'swarm', icon: Network },
+      { id: 'pool', icon: Network },
+      { id: 'matrix', icon: Grid3x3 },
+      { id: 'worker', icon: Server },
+      { id: 'integrations', icon: PlugZap },
+      { id: 'custom', icon: Blocks },
     ],
   },
   {
     label: 'Admin',
     items: [
-      { id: 'access', label: 'Access', icon: ShieldCheck },
-      { id: 'system', label: 'System', icon: KeyRound },
+      { id: 'access', icon: ShieldCheck },
+      { id: 'system', icon: KeyRound },
     ],
   },
 ]
@@ -117,25 +117,54 @@ export default function App() {
     setRefreshedAt(new Date())
     return data
   }, [])
-  const stats = usePolling<StatsResponse>(fetchStats, STATS_INTERVAL_MS, false)
+  const stats = usePolling<StatsResponse>(fetchStats, STATS_INTERVAL_MS, false, undefined, session.status !== 'checking')
   const live = !stats.error && stats.data !== null
   const signedIn = session.status === 'signed_in'
 
+  const needsPassword = signedIn && session.user?.must_change_password === true
+  const current = page === 'login' ? (needsPassword ? 'account' : 'overview')
+    : needsPassword && requiresAccount(page) ? 'account' : page
+
+  useEffect(() => {
+    if (signedIn && page === 'login' && /^#\/?login(?:\?|$)/.test(window.location.hash)) go(current, true)
+  }, [signedIn, page, current, go])
+
   if (session.status === 'checking') {
-    return <div className="min-h-svh" aria-busy="true" />
+    return <div className="min-h-svh" role="status" aria-busy="true"><span className="sr-only">Checking session</span></div>
   }
 
-  const wantsLogin = page === 'login' || (!signedIn && !PUBLIC_PAGES.has(page))
-  if (wantsLogin && !signedIn) {
-    return <LoginPage stats={stats.data} next={page === 'login' ? 'overview' : page} onSignedIn={(next) => go(next)} />
+  if (!signedIn && (page === 'login' || requiresAccount(page))) {
+    return <LoginPage key={page} stats={stats.data} next={page} />
   }
-  const current: PageId = page === 'login' ? 'overview' : page
 
   return (
     <SidebarProvider>
+      <DashboardShell current={current} go={go} stats={stats} live={live} refreshedAt={refreshedAt} />
+    </SidebarProvider>
+  )
+}
+
+function DashboardShell({ current, go, stats, live, refreshedAt }: {
+  current: PageId
+  go: (page: PageId) => void
+  stats: ReturnType<typeof usePolling<StatsResponse>>
+  live: boolean
+  refreshedAt: Date | null
+}) {
+  const session = useSession()
+  const signedIn = session.status === 'signed_in'
+  const needsPassword = session.user?.must_change_password === true
+  const { setOpenMobile } = useSidebar()
+  const navigate = (next: PageId) => {
+    setOpenMobile(false)
+    go(next)
+  }
+
+  return (
+    <>
       <Sidebar collapsible="offcanvas">
         <SidebarHeader className="px-3 pt-4 pb-2">
-          <a href="#/overview" className="flex items-center gap-2 rounded-md px-2 py-1">
+          <a href="#/overview" onClick={() => setOpenMobile(false)} className="flex items-center gap-2 rounded-md px-2 py-1">
             <Mark />
             <span className="text-[16px] leading-none font-medium tracking-[-0.01em]">Routewise</span>
           </a>
@@ -147,7 +176,9 @@ export default function App() {
               <SidebarGroupContent>
                 <SidebarMenu className="gap-0.5">
                   {group.items.map((item) => {
-                    const locked = !signedIn && !PUBLIC_PAGES.has(item.id)
+                    const label = ROUTES[item.id].label
+                    const locked = requiresAccount(item.id) && (!signedIn || needsPassword)
+                    const lockReason = needsPassword ? 'password change required' : 'sign-in required'
                     const Icon = item.icon
                     return (
                       <SidebarMenuItem key={item.id}>
@@ -156,10 +187,13 @@ export default function App() {
                           isActive={current === item.id}
                           className="h-8 gap-2.5 text-[14px] data-[active=true]:font-normal data-[active=true]:shadow-[inset_0_1px_0_rgb(255_255_255/0.06)]"
                         >
-                          <a href={`#/${item.id}`} aria-current={current === item.id ? 'page' : undefined}>
+                          <a href={`#/${item.id}`} aria-current={current === item.id ? 'page' : undefined}
+                            aria-label={locked ? `${label}, ${lockReason}` : undefined}
+                            onClick={() => setOpenMobile(false)}
+                          >
                             <Icon className="size-4 text-muted-foreground" strokeWidth={1.5} />
-                            <span className="flex-1">{item.label}</span>
-                            {locked ? <Lock className="size-3.5 text-muted-foreground/70" strokeWidth={1.5} aria-label="Sign in required" /> : null}
+                            <span className="flex-1">{label}</span>
+                            {locked ? <Lock className="size-3.5 text-muted-foreground" strokeWidth={1.5} aria-hidden="true" /> : null}
                           </a>
                         </SidebarMenuButton>
                       </SidebarMenuItem>
@@ -172,9 +206,9 @@ export default function App() {
         </SidebarContent>
         <SidebarFooter className="p-3">
           {signedIn && session.user ? (
-            <UserMenu email={session.user.email} onAccount={() => go('account')} onSignOut={() => void session.signOut()} />
+            <UserMenu email={session.user.email} onAccount={() => navigate('account')} onSignOut={() => void session.signOut()} />
           ) : (
-            <Button variant="secondary" className="w-full justify-start" onClick={() => go('login')}>
+            <Button variant="secondary" className="w-full justify-start" onClick={() => navigate('login')}>
               <LogIn /> Sign in
             </Button>
           )}
@@ -193,10 +227,10 @@ export default function App() {
           </div>
         </header>
         <main className="mx-auto w-full max-w-[1440px] px-4 pt-6 pb-16 sm:px-6 sm:pt-8 lg:px-8">
-          {signedIn && session.user?.must_change_password && current !== 'account' ? (
+          {needsPassword && current !== 'account' ? (
             <Alert className="mb-6 border-warn/30 bg-warn/5">
               <AlertDescription className="flex flex-wrap items-center justify-between gap-3 text-subtle">
-                This account still uses its initial password. Set a new one before relying on the panel
+                Change your initial password to open protected pages
                 <Button size="sm" variant="secondary" onClick={() => go('account')}>
                   Change password
                 </Button>
@@ -208,7 +242,7 @@ export default function App() {
           </div>
         </main>
       </SidebarInset>
-    </SidebarProvider>
+    </>
   )
 }
 
@@ -253,7 +287,7 @@ function UserMenu({ email, onAccount, onSignOut }: { email: string; onAccount: (
           type="button"
           className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         >
-          <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-secondary text-[12px] font-medium uppercase">
+          <span aria-hidden="true" className="flex size-7 shrink-0 items-center justify-center rounded-md bg-secondary text-[12px] font-medium uppercase">
             {email.slice(0, 1)}
           </span>
           <span className="min-w-0 flex-1 truncate text-[13px]">{email}</span>

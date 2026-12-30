@@ -1,3 +1,4 @@
+import { useSession } from '@/state/session-context'
 import { useCallback, useMemo, useState, type ReactNode } from 'react'
 import { ChevronDown, CircleAlert, Laptop, Search, Server, X } from 'lucide-react'
 import { visionCount } from '@/lib/vision'
@@ -26,6 +27,29 @@ const UNKNOWN = '__unknown__'
 type Filters = Required<Pick<ActivityFilters, 'days'>> & Omit<ActivityFilters, 'days' | 'limit' | 'before_id'>
 
 export function ActivityPage() {
+  const { user } = useSession()
+  return user?.must_change_password === false ? <ActivityLog /> : <PublicActivity />
+}
+
+function PublicActivity() {
+  const load = useCallback(() => api.activitySummary(7), [])
+  const activity = usePolling(load, 30_000, false)
+  return (
+    <>
+      <PageHeader title="Activity" description="Routing activity over the last seven days" />
+      <Panel title="Events in the last seven days">
+        {activity.loading || !activity.data ? (
+          <Empty>{activity.error ?? 'Loading activity'}</Empty>
+        ) : (
+          <p className="text-2xl font-medium tabular">{formatNumber(activity.data.total)}</p>
+        )}
+        <p className="mt-3 text-sm text-muted-foreground">Sign in with an account that has changed its initial password to see the event log</p>
+      </Panel>
+    </>
+  )
+}
+
+function ActivityLog() {
   const [filters, setFilters] = useState<Filters>({ days: 7 })
   const [query, setQuery] = useState('')
   const [older, setOlder] = useState<{ key: string; events: RecentEvent[]; next: number | null } | null>(null)
@@ -60,10 +84,16 @@ export function ActivityPage() {
     )
   }, [loaded, query])
 
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
   const loadMore = async () => {
+    setLoadMoreError(null)
     if (!nextId) return
-    const page = await api.activity({ ...filters, limit: 200, before_id: nextId })
-    setOlder({ key, events: [...(older && older.key === key ? older.events : []), ...page.events], next: page.next_before_id })
+    try {
+      const page = await api.activity({ ...filters, limit: 200, before_id: nextId })
+      setOlder({ key, events: [...(older && older.key === key ? older.events : []), ...page.events], next: page.next_before_id })
+    } catch (err) {
+      setLoadMoreError(err instanceof Error ? err.message : 'Could not load older events')
+    }
   }
 
   const [details, setDetails] = useState<RecentEvent | null>(null)
@@ -204,6 +234,7 @@ export function ActivityPage() {
           </>
         )}
       </Panel>
+      {loadMoreError && <p role="alert" className="mt-2 text-sm text-muted-foreground">{loadMoreError}</p>}
       <ErrorDetailsDialog event={details} locked={data?.details_visible === false} onClose={() => setDetails(null)} />
     </>
   )

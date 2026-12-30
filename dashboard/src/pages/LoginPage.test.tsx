@@ -16,23 +16,21 @@ function mockFetch(handler: (url: string, init?: RequestInit) => { status: numbe
 describe('LoginPage', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  it('signs in with e-mail and password and moves on', async () => {
+  it('signs in with e-mail and password', async () => {
     const fetchMock = mockFetch((url) =>
       url === '/api/me'
         ? { status: 401, body: { error: { message: 'Sign in to continue' } } }
         : { status: 200, body: { email: 'ops@example.com', must_change_password: true } },
     )
-    const onSignedIn = vi.fn()
     render(
       <SessionProvider>
-        <LoginPage stats={null} next="routing" onSignedIn={onSignedIn} />
+        <LoginPage stats={null} next="routing" />
       </SessionProvider>,
     )
     expect(screen.queryByText(/token/i)).not.toBeInTheDocument()
     await userEvent.type(screen.getByLabelText('E-mail'), 'ops@example.com')
     await userEvent.type(screen.getByLabelText('Password'), 'routewise')
     await userEvent.click(screen.getByRole('button', { name: 'Sign in' }))
-    expect(onSignedIn).toHaveBeenCalledWith('routing')
     const call = fetchMock.mock.calls.find(([url]) => url === '/api/session')
     expect(JSON.parse(String(call?.[1]?.body))).toEqual({ email: 'ops@example.com', password: 'routewise' })
   })
@@ -45,7 +43,7 @@ describe('LoginPage', () => {
     )
     render(
       <SessionProvider>
-        <LoginPage stats={null} next="overview" onSignedIn={vi.fn()} />
+        <LoginPage stats={null} next="overview" />
       </SessionProvider>,
     )
     await userEvent.type(screen.getByLabelText('E-mail'), 'ops@example.com')

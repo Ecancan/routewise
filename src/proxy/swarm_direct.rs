@@ -384,12 +384,21 @@ pub(crate) fn chat(
     } else {
         requested
     };
-    let ranked = requested == "auto" || swarm_catalog::enabled_profile(cfg, requested).is_some();
+    let policy = swarm_catalog::enabled_profile(cfg, requested);
+    let ranked = requested == "auto" || policy.is_some();
     let mut account = None;
-    let mut reason = (404, "Model not available");
+    let named_pool = policy.is_some_and(|p| p.get("active_pool").is_some());
+    let mut reason = if named_pool {
+        (404, "No eligible models in active profile pool")
+    } else {
+        (404, "Model not available")
+    };
     let mut best = None;
     let mut high = f64::NEG_INFINITY;
-    for (_, mut t) in swarm_catalog::targets(cfg, &key, (!ranked).then_some(requested)) {
+    for (id, mut t) in swarm_catalog::targets(cfg, &key, (!ranked).then_some(requested)) {
+        if policy.is_some_and(|p| !swarm_catalog::profile_allows(p, &id)) {
+            continue;
+        }
         if child.as_ref().is_some_and(|c| {
             c.excluded
                 .iter()
@@ -432,6 +441,9 @@ pub(crate) fn chat(
         }
     }
     let Some(mut target) = best else {
+        if let Some(c) = child.as_mut().filter(|_| named_pool) {
+            c.error = Some(reason.1);
+        }
         if let Some(r) = scope {
             app.runtime.abandon(r)
         }

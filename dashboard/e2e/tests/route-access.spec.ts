@@ -1,0 +1,108 @@
+import { expect, test } from '@playwright/test'
+import type { Page } from '@playwright/test'
+import path from 'node:path'
+import { ARTIFACTS_DIR, BASE_URL, EMAIL, PASSWORD } from '../fixtures/paths'
+
+const publicRoutes = [['overview', 'Overview'], ['activity', 'Activity'], ['limits', 'Limits']] as const
+const protectedRoutes = [
+  ['evolution', 'Model evolution'], ['routing', 'Routes and decisions'], ['swarm', 'Swarm'],
+  ['pool', 'Subscription pool'], ['matrix', 'Capability matrix'], ['worker', 'Claude Code worker'],
+  ['integrations', 'Integrations'], ['custom', 'Custom APIs'], ['access', 'Access'], ['system', 'System'],
+  ['account', 'Account'],
+] as const
+
+const route = (id: string) => `/dashboard#/${id}`
+const title = (page: Page, name: string) => page.getByRole('heading', { level: 1, name, exact: true })
+const toggle = (page: Page) => page.getByRole('button', { name: 'Toggle Sidebar' })
+async function login(page: Page) {
+  await page.getByLabel('E-mail').fill(EMAIL)
+  await page.getByLabel('Password').fill(PASSWORD)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+}
+
+// Restrict the browser itself to the real Rust fixture, not provider URLs.
+test.beforeEach(async ({ page }) => {
+  await page.route('**/*', (r) => new URL(r.request().url()).origin === BASE_URL ? r.continue() : r.abort())
+})
+
+test('all dashboard routes obey the same access policy', async ({ page }, info) => {
+  test.setTimeout(90_000)
+  const screenshots = path.join(ARTIFACTS_DIR, 'screenshots')
+  const shot = (name: string) => page.screenshot({ path: path.join(screenshots, `${info.project.name}-${name}.png`), animations: 'disabled' })
+  const faults: string[] = []
+  page.on('pageerror', (error) => faults.push(error.message))
+  const requested: string[] = []
+  page.on('request', (request) => requested.push(new URL(request.url()).pathname))
+
+  for (const [id, label] of publicRoutes) {
+    await page.goto(route(id))
+    await expect(title(page, label)).toBeVisible()
+    await shot(`public-${id}`)
+  }
+  await page.goto(route('overview'))
+  if (await toggle(page).isVisible()) await toggle(page).click()
+  for (const [id, label] of protectedRoutes.filter(([id]) => id !== 'account')) {
+    const link = page.getByRole('link', { name: `${label}, sign-in required`, exact: true })
+    await expect(link).toHaveAttribute('href', `#/${id}`)
+  }
+  await shot('locked-navigation')
+  await page.getByRole('link', { name: 'Swarm, sign-in required' }).press('Enter')
+  await expect(page.getByText('Sign in to continue to Swarm')).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByLabel('E-mail')).toBeFocused()
+  await shot('protected-login')
+  await page.goBack()
+  await expect(title(page, 'Overview')).toBeVisible()
+  await page.goForward()
+  await expect(page.getByText('Sign in to continue to Swarm')).toBeVisible()
+  await page.reload()
+  await expect(page.getByText('Sign in to continue to Swarm')).toBeVisible()
+
+  for (const [id, label] of protectedRoutes) {
+    await page.goto(route(id))
+    await expect(title(page, 'Sign in to the router')).toBeVisible()
+    await expect(page.getByText(`Sign in to continue to ${label}`, { exact: true })).toBeVisible()
+  }
+  await page.goto(route('login'))
+  await expect(title(page, 'Sign in to the router')).toBeVisible()
+  expect(requested.filter((url) => url.startsWith('/api/') && ![
+    '/api/me', '/api/stats', '/api/limits', '/api/activity/summary',
+  ].includes(url))).toEqual([])
+
+  await page.goto(route('swarm'))
+  await login(page)
+  await expect(title(page, 'Swarm')).toBeVisible()
+  await expect(page).toHaveURL(/#\/swarm$/)
+  await page.reload()
+  await expect(title(page, 'Swarm')).toBeVisible()
+
+  for (const [id, label] of [...publicRoutes, ...protectedRoutes]) {
+    await page.goto(route(id))
+    await expect(title(page, label)).toBeVisible()
+    await shot(`signed-in-${id}`)
+  }
+  if (await toggle(page).isVisible()) await toggle(page).click()
+  await page.getByRole('button', { name: EMAIL, exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Sign out' }).click()
+  await expect(page.getByText('Sign in to continue to Account')).toBeVisible()
+  await expect(page.getByLabel('Current password')).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByText('Sign in to continue to Account')).toBeVisible()
+  expect((await page.request.get('/api/config')).status()).toBe(401)
+  expect(faults).toEqual([])
+})
+
+test('private 401 drops the page and re-login keeps the protected hash', async ({ page }) => {
+  await page.goto(route('system'))
+  await login(page)
+  await expect(title(page, 'System')).toBeVisible()
+  await page.route('**/api/system', (request) => request.fulfill({ status: 401, json: { error: { message: 'Sign in to continue' } } }), { times: 1 })
+  await page.goto(route('overview'))
+  await expect(title(page, 'Overview')).toBeVisible()
+  await page.goto(route('system'))
+  await expect(page.getByText('Sign in to continue to System')).toBeVisible()
+  await expect(title(page, 'System')).toHaveCount(0)
+  await login(page)
+  await expect(title(page, 'System')).toBeVisible()
+  await expect(page).toHaveURL(/#\/system$/)
+})

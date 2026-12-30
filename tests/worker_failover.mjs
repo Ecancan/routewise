@@ -20,6 +20,11 @@ case "$1" in
   -p) ;;
   *) exit 1 ;;
 esac
+if [ "$2" = 'Reply OK' ]; then
+  echo probe >> "$HOME/probes"
+  echo '{"type":"result","result":"OK","is_error":false}'
+  exit 0
+fi
 /bin/cat >/dev/null
 echo start >> "$HOME/starts"
 [ "$CUT" = silent ] || echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Write","input":{}}]}}'
@@ -46,7 +51,7 @@ async function exercise(t, mode, stream, cut) {
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const file = name => join(home, name)
   for (const name of ['bin', 'var', 'xdg']) mkdirSync(file(name))
-  for (const name of ['effects', 'starts']) writeFileSync(file(name), '')
+  for (const name of ['effects', 'starts', 'probes']) writeFileSync(file(name), '')
   const cli = file('bin/claude')
   writeFileSync(cli, cut === 'spawn' ? '#!/nonexistent/rw-interpreter\n' : worker, { mode: 0o700 })
   const calls = []
@@ -113,6 +118,7 @@ async function exercise(t, mode, stream, cut) {
     assert.equal(activity.status, 200)
     const { events } = await activity.json()
     const attempts = events.filter(e => e.kind === 'inference')
+    assert.equal(readFileSync(file('probes'), 'utf8'), cut === 'spawn' ? '' : 'probe\n')
     assert.equal(readFileSync(file('starts'), 'utf8'), cut === 'spawn' ? '' : 'start\n')
     assert.equal(readFileSync(file('effects'), 'utf8'), cut === 'spawn' ? '' : 'worker\n')
     assert.deepEqual(calls, cut === 'spawn' ? ['gpt-test'] : [])

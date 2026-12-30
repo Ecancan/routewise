@@ -356,6 +356,11 @@ const ACTIVITY_FILTERS: [(&str, &str); 5] = [
 ];
 
 /// Filtered event list plus facet counts for the Activity view (metadata only).
+pub fn activity_total(days: i64) -> DbResult<i64> {
+    let since = util::now_i() - days.clamp(1, 365) * 86400;
+    Ok(connect()?.query_row("SELECT COUNT(*) FROM events WHERE ts>=?", [since], |r| r.get(0))?)
+}
+
 pub fn activity(
     filters: &Map<String, Value>,
     limit: i64,

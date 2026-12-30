@@ -3,7 +3,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Plus, X } from 'lucide-react'
-import { Empty } from '@/components/app/Empty'
+import { ConfigLoadState } from '@/components/app/ConfigLoadState'
 import { Field } from '@/components/app/Field'
 import { NumberInput } from '@/components/app/NumberInput'
 import { PageHeader } from '@/components/app/PageHeader'
@@ -55,7 +55,7 @@ export function PoolPage() {
       <>
         <PageHeader title="Subscription pool" />
         <Panel>
-          <Empty>Loading configuration</Empty>
+          <ConfigLoadState />
         </Panel>
       </>
     )

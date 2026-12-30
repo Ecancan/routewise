@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useRef, useState } from 'react'
-import { toast } from 'sonner'
-import { api, ApiError } from '@/api/client'
+import { notifySaved, notifySaveError } from '@/lib/save-feedback'
+import { api } from '@/api/client'
 import type { RouterConfig } from '@/api/types'
 
 export interface ConfigValue {
@@ -49,6 +49,8 @@ export function useConfigEditor<K extends keyof RouterConfig>(keys: readonly K[]
   const [draft, setDraft] = useState<Section<K> | null>(config ? pick(config, keys) : null)
   const [source, setSource] = useState(config)
   const [dirty, setDirty] = useState(false)
+  const inFlight = useRef(false)
+  const revision = useRef(0)
   const [saving, setSaving] = useState(false)
 
   if (config !== source) {
@@ -57,6 +59,7 @@ export function useConfigEditor<K extends keyof RouterConfig>(keys: readonly K[]
   }
 
   const update = useCallback((fn: (draft: Section<K>) => Section<K>) => {
+    revision.current += 1
     setDraft((prev) => (prev ? fn(prev) : prev))
     setDirty(true)
   }, [])
@@ -67,20 +70,26 @@ export function useConfigEditor<K extends keyof RouterConfig>(keys: readonly K[]
   }, [config])
 
   const save = useCallback(async () => {
-    if (!draft) return
+    if (!draft || !dirty || inFlight.current) return
+    inFlight.current = true
+    const savedRevision = revision.current
     setSaving(true)
     try {
       const result = await api.updateConfig(draft)
+      if (result?.status !== 'updated' || !result.config) throw new Error('Unconfirmed update')
       replace(result.config)
-      setDraft(pick(result.config, keysRef.current))
-      setDirty(false)
-      toast.success('Saved. The router uses it from the next request')
+      if (revision.current === savedRevision) {
+        setDraft(pick(result.config, keysRef.current))
+        setDirty(false)
+      }
+      notifySaved('The router uses these settings from the next request')
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Save failed')
+      notifySaveError(err)
     } finally {
+      inFlight.current = false
       setSaving(false)
     }
-  }, [draft, replace])
+  }, [dirty, draft, replace])
 
   return { draft, dirty, saving, update, save, discard }
 }
