@@ -58,6 +58,17 @@ async function boot(page: Page, rows: Trace[], history: Trace[] = []) {
   return { feed, lanes, diagram, button: (name: string) => page.getByRole('button', { name, exact: true }) }
 }
 
+test('one shared viewport keeps a verified loop and a parallel session visible', async ({page}) => {
+  const {diagram} = await boot(page,[tool, complete(first), {...other,harness:'OpenCode'}])
+  await expect(diagram).toHaveCount(1)
+  await expect(diagram.locator('.react-flow__viewport')).toHaveCount(1)
+  await expect(diagram.getByTestId('cycle-loop')).toBeVisible()
+  await expect(diagram).toContainText(other.selected)
+  await expect(diagram).toContainText(tool.selected)
+  await expect(diagram.locator('.react-flow__controls')).toHaveCount(1)
+  await diagram.screenshot({path:`${process.env.E2E_ARTIFACTS_DIR ?? test.info().outputDir}/${test.info().project.name}-combined.png`})
+})
+
 test('parallel live sessions keep separate lanes and Focus switches the observed path', async ({ page }) => {
   const { lanes, diagram } = await boot(page, [first, other])
   await expect(lanes).toHaveCount(2)
@@ -78,6 +89,7 @@ test('a tool cycle loops back in its turn but a new user starts a fresh path', a
   await expect(diagram).toContainText(tool.selected)
   await expect(lanes).toHaveCount(1)
   await expect(page.getByTestId('cycle-loop')).toBeVisible()
+  await diagram.screenshot({path:`${process.env.E2E_ARTIFACTS_DIR ?? test.info().outputDir}/${test.info().project.name}-loop.png`})
   feed.rows = [next, complete(tool), complete(first)]
   await expect(diagram).toContainText(next.selected)
   await expect(lanes).toHaveCount(1)
@@ -138,7 +150,7 @@ test('Pause freezes the pinned request; Resume updates it without following a ne
   await expect(diagram).not.toContainText('alpha-result')
   await expect(diagram).toContainText(first.selected)
   await button('Resume').click()
-  const pinned = lanes.filter({hasText: first.session_ref}).getByRole('list', {name:'Observed routing path'})
+  const pinned = lanes.filter({hasText: first.session_ref})
   await expect(pinned).toContainText('alpha-result')
   await expect(pinned).not.toContainText(other.selected)
   await expect(lanes).toHaveCount(2)
@@ -150,10 +162,14 @@ for (const theme of ['dark', 'light'] as const) {
     const { lanes, diagram } = await boot(page, [long, other])
     await page.evaluate(dark => document.documentElement.classList.toggle('dark', dark), theme === 'dark')
     await expect(lanes).toHaveCount(2)
-    await expect(diagram).toHaveCount(2)
+    await expect(diagram).toHaveCount(1)
+    await expect(diagram.locator('.react-flow')).toHaveCount(1)
+    await expect(diagram.locator('.react-flow__viewport').getByTestId('session-lane')).toHaveCount(2)
+    await expect(diagram.locator('.react-flow__controls')).toHaveCount(1)
     await expect(diagram.filter({hasText:long.selected})).toBeVisible()
     const flow = page.getByRole('region', { name: 'Routing flow' })
     await expect(flow).toBeVisible()
+    await page.screenshot({path:`${process.env.E2E_ARTIFACTS_DIR ?? test.info().outputDir}/${test.info().project.name}-${theme}.png`,fullPage:true})
     for (const element of [page.locator('html'), flow, ...await lanes.all()]) {
       await expect(element).toBeVisible()
       expect(await element.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
