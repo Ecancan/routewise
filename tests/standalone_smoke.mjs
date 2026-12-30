@@ -203,6 +203,10 @@ test('Auto Compress settings save an exact threshold and reject invalid writes a
   assert.equal((await fetch(url)).status, 401)
   assert.equal((await write({ enabled: false }, {})).status, 401)
   assert.equal((await read()).threshold, 0.612345)
+  assert.equal((await write({ summarizer: null })).status, 200)
+  for (const summarizer of [{}, 'auto', {provider:'anthropic',model:'bad'}, {provider:'openai-codex',model:'missing'}]) {
+    assert.equal((await write({ summarizer })).status, 400)
+  }
   assert.equal((await write({ enabled: false, threshold: 0.537125 })).status, 200)
   const config = { enabled: false, threshold: 0.537125, windows: { 'openai-api': 2000 } }
   assert.deepEqual(await read(), config)

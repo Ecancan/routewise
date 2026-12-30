@@ -102,10 +102,16 @@ try {
   cfg.matrix_refresh = { max_age_seconds: 0 }
   cfg.fallback_free_only = false
   cfg.orchestration = { catalog: { allow: ['openai-api/e2e-dag', 'openai-api/e2e-alternate'] } }
+  const summaries = process.env.E2E_COMPACTION_ACTIVITY === '1'
+  if (summaries) {
+    env.OPENCODE_GO_API_KEY = 'fixture'
+    cfg.orchestration.catalog.allow.push('opencode-go/summary-fixture')
+  }
   writeFileSync(env.ROUTEWISE_CONFIG, JSON.stringify(cfg))
   writeFileSync(path.join(home, 'capability_matrix.json'), JSON.stringify({ models: [
     { provider: 'openai-api', model: 'e2e-dag', max_usd_per_m: 1, quota_cost: 1 },
     { provider: 'openai-api', model: 'e2e-alternate', max_usd_per_m: 1, quota_cost: 1 },
+    ...(summaries ? [{ provider: 'opencode-go', model: 'summary-fixture', quota_cost: 1 }] : []),
   ] }))
 
   start(port + 1)
@@ -180,6 +186,8 @@ function seedLedger(db) {
     const compaction = db.prepare(`INSERT INTO events (ts, session, kind, provider, model, workload,
       status, reason, cost_basis, compaction_method, compaction_threshold, compaction_before_tokens,
       compaction_after_tokens) VALUES (?, '', 'compaction', ?, ?, '', 'complete', ?, 'none', ?, ?, ?, ?)`)
+    compaction.run(now - 30, 'openai-api', 'e2e-dag', 'initial', 'model_summary', 0.6, 2100, 720)
+    db.prepare('UPDATE events SET compaction_summarizer = ? WHERE id = last_insert_rowid()').run('opencode-go/summary-fixture')
     compaction.run(now - 20, 'openai-api', 'e2e-dag', 'rolling', 'extractive_fallback', 0.537125, 1800, 690)
     compaction.run(now - 10, 'claude-code', 'claude-sonnet-5-5', 'worker_rotation', 'fresh_session', 0.6, 135000, null)
   }

@@ -784,7 +784,7 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
     if rotated && started.get() {
         crate::compaction::record(
             PROVIDER, window_model, "worker_rotation", "fresh_session",
-            crate::compaction::threshold(cfg), session_tokens, None,
+            crate::compaction::threshold(cfg), session_tokens, None, None,
         );
     }
     let out = match outcome {

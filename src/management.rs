@@ -663,11 +663,26 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             for (key, value) in obj {
                 if key == "context_compaction" {
                     let patch = value.as_object().filter(|patch| {
-                        patch.keys().all(|k| matches!(k.as_str(), "enabled" | "threshold"))
-                    }).ok_or_else(|| Failure::value("Auto Compress accepts only enabled and threshold"))?;
+                        patch.keys().all(|k| matches!(k.as_str(), "enabled" | "threshold" | "summarizer"))
+                    }).ok_or_else(|| Failure::value("Auto Compress accepts only enabled, threshold and summarizer"))?;
                     validate::context_compaction(value).map_err(Failure::value)?;
                     let mut saved = cfg.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+                    if let Some(choice) = patch.get("summarizer").filter(|v| !v.is_null()) {
+                        if saved.get("summarizer") != Some(choice) {
+                            let eligible = crate::proxy::fixed_subscription_candidates(&cfg, &app.key());
+                            if !eligible.iter().any(|row| {
+                                choice.as_object().is_some_and(|v| v.len() == 2)
+                                    && matches!(choice["provider"].as_str(), Some("openai-codex" | "opencode-go" | "opencode-console"))
+                                    && choice["provider"] == row["provider"] && choice["model"] == row["model"]
+                            }) {
+                                return Err(Failure::value("Choose an available Codex or OpenCode subscription model"));
+                            }
+                        }
+                    }
                     saved.extend(patch.clone());
+                    if saved.get("summarizer").is_some_and(Value::is_null) {
+                        saved.remove("summarizer");
+                    }
                     cfg[key.as_str()] = Value::Object(saved);
                 } else if key == "routes" && value.is_object() {
                     let old = util::get(&cfg, "routes").clone();
