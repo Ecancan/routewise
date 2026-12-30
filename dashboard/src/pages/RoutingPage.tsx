@@ -12,6 +12,7 @@ import { Panel } from '@/components/app/Panel'
 import { MODEL_RE, PROVIDER_LABELS, ROUTED_PROVIDERS, candidatesValid, modelProblem } from '@/components/app/providers'
 import { SaveBar } from '@/components/app/SaveBar'
 import { useConfigEditor } from '@/state/config-context'
+import { SubscriptionPriority } from './routing/SubscriptionPriority'
 
 const KEYS = [
   'routing_mode',
@@ -61,7 +62,7 @@ export function RoutingPage() {
     ? 'Use whole seconds from 1 to 300 for Codex timeouts'
     : !MODEL_RE.test(draft.decision_model)
     ? 'Decision model id is not valid'
-    : !candidatesValid([...backends, ...subscription, ...budget, ...premium])
+    : !candidatesValid([...backends, ...budget, ...premium])
       ? 'Fix the highlighted model ids'
       : draft.min_confidence < 0 || draft.min_confidence > 1
         ? 'Minimum confidence is between 0 and 1'
@@ -147,19 +148,15 @@ export function RoutingPage() {
           />
         </Panel>
 
-        <Panel
-          title="Subscription route"
-          description="This order sets priorities for Fixed routes and the backup order for Subscription pool. Credential identifies a sign-in on the host."
-          className="xl:col-span-2"
-        >
-          <CandidateList
-            name="Subscription"
-            items={subscription}
-            providers={[...ROUTED_PROVIDERS, 'claude-code']}
-            withCredential
-            onChange={(items) => setRoute('subscription', items, false)}
-          />
-        </Panel>
+        {(draft.routing_mode ?? 'legacy') === 'legacy' && (
+          <Panel
+            title="Fixed routes"
+            description="The first eligible model in this order serves the request. Each request is checked again for access, capabilities and limits."
+            className="xl:col-span-2"
+          >
+            <SubscriptionPriority items={subscription} disabled={editor.saving} onChange={(items) => setRoute('subscription', items, false)} />
+          </Panel>
+        )}
 
         {(['budget', 'premium'] as const).map((name) => {
           const route = name === 'budget' ? budget : premium

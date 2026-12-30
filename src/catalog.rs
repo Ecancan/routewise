@@ -1,7 +1,7 @@
 //! Live account catalogs and task-matched OpenRouter benchmark shortlists.
 
 use crate::http::{Failure, Request};
-use crate::{codex, debug, util};
+use crate::{codex, credentials, debug, util};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -175,7 +175,8 @@ pub fn free_models(
     tools_required: bool,
     minimum_context: f64,
 ) -> Result<Vec<Value>, Failure> {
-    let catalog = cached("https://openrouter.ai/api/v1/models", key)?;
+    let base = credentials::base_url(credentials::Api::OpenRouter);
+    let catalog = cached(&format!("{base}/models"), key)?;
     let models = catalog
         .get("data")
         .and_then(Value::as_array)
@@ -264,9 +265,10 @@ pub fn benchmark_scores(key: &str, workload: &str) -> (HashMap<String, f64>, Str
         return (HashMap::new(), String::new());
     }
     let (query, metric) = benchmark(workload);
+    let base = credentials::base_url(credentials::Api::OpenRouter);
     let mut scores: HashMap<String, f64> = HashMap::new();
     if let Ok(payload) = cached(
-        &format!("https://openrouter.ai/api/v1/benchmarks?{}", query),
+        &format!("{base}/benchmarks?{query}"),
         key,
     ) {
         for entry in util::get(&payload, "data").as_array().into_iter().flatten() {
@@ -296,7 +298,8 @@ pub fn openrouter_models(
     if key.is_empty() {
         return Ok((Vec::new(), HashMap::new()));
     }
-    let catalog = cached("https://openrouter.ai/api/v1/models/user", key)?;
+    let base = credentials::base_url(credentials::Api::OpenRouter);
+    let catalog = cached(&format!("{base}/models/user"), key)?;
     let rows = catalog
         .get("data")
         .and_then(Value::as_array)

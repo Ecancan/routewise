@@ -234,7 +234,7 @@ pub fn window_pressure(windows: Option<&Value>, now: f64) -> (f64, f64) {
     (max_used, max_pace)
 }
 
-fn pool_family_ok(provider: &str, model: &str) -> bool {
+pub(crate) fn pool_family_ok(provider: &str, model: &str) -> bool {
     // A custom gateway serves whatever its operator configured, any vendor included.
     if crate::custom::is_custom_id(provider) {
         return true;
@@ -255,6 +255,10 @@ fn pool_family_ok(provider: &str, model: &str) -> bool {
 /// Missing or malformed capability metadata must never authorize image input.
 pub fn supports_vision(row: &Value) -> bool {
     row.get("vision").and_then(Value::as_bool) == Some(true)
+}
+
+pub(crate) fn hard_limited(settings: &Settings, used: f64) -> bool {
+    used >= settings.n("limit_used_hard")
 }
 
 /// Every eligible Candidate, best first.
@@ -308,7 +312,7 @@ pub fn rank(
         };
         share_pen.insert(provider.clone(), s.n("share_alpha") * mean);
         let (used, pace) = window_pressure(limits.get(provider), now);
-        if used >= s.n("limit_used_hard") || !available(provider) {
+        if hard_limited(&s, used) || !available(provider) {
             excluded.insert(provider.clone());
         }
         limit_pen.insert(
