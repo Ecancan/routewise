@@ -344,10 +344,10 @@ impl Engine {
         })
     }
     // Durable point of no return. Serialize against cancellation before sending.
-    pub fn authorize(&self, c: &Child, provider: &str, model: &str) -> bool {
+    pub fn authorize(&self, c: &Child, provider: &str, model: &str, safe_retry: bool) -> bool {
         self.update(&c.key, |run| {
             let n = &mut run["nodes"][&c.node];
-            if n["status"] != "admitting" {
+            if n["status"] != if safe_retry { "running" } else { "admitting" } {
                 return Err(CONFLICT);
             }
             n["status"] = json!("running");
@@ -542,6 +542,7 @@ fn infer_request(
         scope.subscription,
         Some(c),
         managed.map(|c| (c, None)),
+        None,
     )
     .inspect_err(|_| turn.flow.end("error"))
     .ok()?;

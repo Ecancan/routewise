@@ -128,7 +128,8 @@ const install = async f => {
 test('custom profile validation, persistence and assigned-agent deletion protection', async t => {
   const f = await fixture(t)
   await f.request('/api/swarm/profiles', 401, { headers: {} })
-  for (const alias of ['team', 'auto', 'auto-', 'auto-Team', 'auto--team', 'auto-team-', 'auto-é', 'auto-' + 'a'.repeat(60)]) {
+  await f.put('profiles', { auto: { ...profile, enabled: false } }, 400)
+  for (const alias of ['team', 'auto-', 'auto-Team', 'auto--team', 'auto-team-', 'auto-é', 'auto-' + 'a'.repeat(60)]) {
     await f.put('profiles', { [alias]: profile }, 400)
   }
   for (const invalid of [{ strategy: model }, { strategy: undefined }, { active_pool: undefined },

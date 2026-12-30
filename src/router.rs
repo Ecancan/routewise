@@ -271,7 +271,9 @@ pub fn pick_subscription(
 }
 
 pub fn openrouter_balance(key: &str) -> Result<f64, Failure> {
-    let payload = Request::new("https://openrouter.ai/api/v1/credits", 10.0)
+    let base = credentials::base_url(credentials::Api::OpenRouter);
+    let payload = Request::new(&format!("{base}/credits"), 10.0)
+        .no_redirects()
         .bearer(key)
         .get_json()?;
     let data = payload
@@ -334,6 +336,17 @@ pub fn decide(
 
 pub type CreditsFn<'a> = Option<&'a dyn Fn(&str) -> Result<f64, Failure>>;
 
+pub fn minimum_balance(cfg: &Value) -> f64 {
+    util::num(util::get(cfg, "minimum_openrouter_balance_usd")).unwrap_or(0.05)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionSelection {
+    Legacy,
+    Fixed,
+    FixedPool,
+}
+
 /// Route decision for one prompt; updates `state[session]`.
 pub fn resolve(
     prompt: &str,
@@ -345,6 +358,7 @@ pub fn resolve(
     sink: UsageSink<'_>,
     chat: Option<ChatFn<'_>>,
     flow: Option<&crate::flow::Flow>,
+    selection: SubscriptionSelection,
 ) -> Result<Value, Failure> {
     let previous = state.get(session).cloned();
     let (judgment, mut reason) = decide(prompt, previous.as_ref(), cfg, key, sink, chat);
@@ -379,10 +393,14 @@ pub fn resolve(
             reason = "low_confidence".into();
         }
     }
-    let min_balance = util::num(util::get(cfg, "minimum_openrouter_balance_usd")).unwrap_or(0.05);
+    let min_balance = minimum_balance(cfg);
     if route_name == "premium" && !util::truthy(util::get(cfg, "premium_enabled")) {
         route_name = "subscription".into();
         reason = "premium_disabled".into();
+    }
+    if route_name != "subscription" && selection == SubscriptionSelection::FixedPool {
+        route_name = "subscription".into();
+        reason = "active_pool".into();
     }
     if route_name != "subscription" {
         if let Some(check) = credits {
@@ -401,7 +419,10 @@ pub fn resolve(
     }
     let routes = util::get(cfg, "routes");
     let route: Value;
-    if route_name == "subscription" {
+    if route_name == "subscription" && selection != SubscriptionSelection::Legacy {
+        // The fixed selector owns eligibility and cooldowns for exact model/transport pairs.
+        route = Value::Null;
+    } else if route_name == "subscription" {
         let (candidate, healthy) = pick_subscription(cfg, None)?;
         if healthy {
             route = candidate;
@@ -751,6 +772,7 @@ pub fn main(argv: &[String]) -> i32 {
         &mut |_| {},
         None,
         None,
+        SubscriptionSelection::Legacy,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -823,7 +845,8 @@ mod tests {
             "budget": {"provider": "openrouter", "model": "a/b"},
             "premium": {"provider": "openrouter", "model": "a/c"}}});
         let mut state = Map::new();
-        let r = resolve("hello", "s", &cfg, &mut state, "", None, &mut |_| {}, None, None).unwrap();
+        let r = resolve("hello", "s", &cfg, &mut state, "", None, &mut |_| {}, None, None,
+            SubscriptionSelection::Legacy).unwrap();
         assert_eq!(r["route"], "subscription");
         assert_eq!(r["reason"], "missing_openrouter_key");
         assert_eq!(state["s"]["task"], "hello");
