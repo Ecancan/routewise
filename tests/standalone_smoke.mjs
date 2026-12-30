@@ -194,7 +194,7 @@ test('Auto Compress settings save an exact threshold and reject invalid writes a
   } })
   t.after(rw.stop)
   const url = rw.origin + '/api/config'
-  const account = await dashboardSession(rw.origin)
+  const account = rw.session
   const read = async () => (await (await fetch(url, { headers: account })).json()).context_compaction
   const write = (context_compaction, headers = account) => fetch(url, {
     method: 'POST', headers: { ...headers, origin: rw.origin, 'content-type': 'application/json' },
