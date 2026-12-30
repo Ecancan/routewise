@@ -26,6 +26,7 @@ type Trace = {
   input?: {messages: number; tools: number; stream: boolean}
   threshold?: number
   classification?: Record<string, Answer>
+  economy?: { id: string | null; floor: number; count: number; quality: number; quota: number }
   ranking?: {id: string; score: number; quality: number; quota: number}[]
 }
 
@@ -93,6 +94,8 @@ function BranchNode({ branch, index, current }: { branch: Branch; index: number;
 function percent(n: number) { return `${Number((100 * n).toFixed(2))}%` }
 
 function DecisionEvidence({ row }: { row: Trace }) {
+  const economy = row.economy
+  const outside = economy?.id && row.ranking?.length && row.ranking.every(c => c.id && c.id !== economy.id)
   return <>
     {row.classification && <section>
       <h3 className="font-medium">Classification · threshold {percent(row.threshold!)}</h3>
@@ -104,14 +107,20 @@ function DecisionEvidence({ row }: { row: Trace }) {
     {row.events?.map(({pick}, i) => pick && <section key={i}>
       <h3 className="font-medium">Backend choice: {pick.choice || 'Not reported'}</h3>
       <p>{percent(pick.confidence)} confidence · {percent(pick.threshold)} threshold</p>
-      {pick.confidence < pick.threshold && <p>Below threshold. The router used a default instead.</p>}
+      {pick.confidence < pick.threshold && <p>Below threshold. The backend choice was not accepted.</p>}
       <p className="mt-1 text-muted-foreground">Candidates ({pick.options.length} of {pick.total}): {pick.options.join(', ')}</p>
     </section>)}
+    {economy && <section className="space-y-1 rounded-md bg-muted p-3 tabular-nums">
+      <h3 className="font-medium">Simple economy · {economy.id || 'Not reported'}</h3>
+      <p>{outside ? 'Outside the shortlist. ' : ''}The router compared {economy.count} eligible models and chose the lowest quota cost among those with quality ≥ {economy.floor.toFixed(3)}.</p>
+      <p className="text-muted-foreground">Selected quality {economy.quality.toFixed(3)} · Quota cost {economy.quota.toFixed(3)}</p>
+    </section>}
     {row.ranking?.length ? <section>
       <h3 className="font-medium">Pool shortlist</h3>
       <p className="mb-2 text-muted-foreground">Router scores, not probabilities. The first candidate is the router’s recommendation.</p>
       {row.ranking.map((c,i) => <div key={i} className="border-t py-2">
         {i+1}. {c.id || 'Not reported'}
+        {economy && c.quality < economy.floor && <span> · Below quality floor</span>}
         <p className="text-xs text-muted-foreground">Score {c.score?.toFixed(3)} · Quality {c.quality?.toFixed(3)} · Quota cost {c.quota?.toFixed(3)}</p>
       </div>)}
     </section> : null}
