@@ -51,7 +51,7 @@ fn public_reason(code: &str) -> Option<&'static str> {
         }
         "simple_economy" => "Selected a lower quota option for a simple reply",
         "simple_low_confidence" => "Preferred lower quota use for a simple task after an uncertain choice",
-        "model_low_confidence" => "Used the default candidate because selection confidence was low",
+        "model_low_confidence" => "Backend choice fell below the confidence threshold",
         "no_model_decision" => "Used the default candidate without a model decision",
         "no_text" => "No new user text; used the subscription route",
         "same_task" => "Reused the model for the same task",
@@ -159,14 +159,20 @@ impl Flow {
             }
         });
     }
+    pub fn economy(&self, pick: &crate::pool::Candidate, floor: f64, count: usize) {
+        self.update(|r| r["economy"] = json!({
+            "id":model_id(&pick.ident()), "floor":floor, "count":count,
+            "quality":pick.quality, "quota":pick.quota_cost
+        }));
+    }
     pub fn ranking(&self, candidates: &[crate::pool::Candidate]) {
-        let ranked: Vec<_> = candidates.iter().take(16).map(|c| json!({
+        let ranked: Vec<_> = candidates.iter().take(20).map(|c| json!({
             "id":model_id(&c.ident()), "score":c.score, "quality":c.quality, "quota":c.quota_cost
         })).collect();
         self.update(|r| r["ranking"] = json!(ranked));
     }
     pub fn pick(&self, choices: &crate::router::Choices, choice: &str, confidence: f64, threshold: f64) {
-        let ids: Vec<_> = choices.iter().take(16).filter_map(|(id, _)| model_id(id)).collect();
+        let ids: Vec<_> = choices.iter().take(20).filter_map(|(id, _)| model_id(id)).collect();
         self.update(|r| {
             let pick = json!({"choice":model_id(choice),"confidence":confidence,
                 "threshold":threshold,"options":ids,"total":choices.len()});
@@ -270,6 +276,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn economy_records_full_pool_choice() {
+        let flow = Flow::start(&Value::Null, "auto", None);
+        let pick = crate::pool::Candidate { provider:"p".into(), model:"terra".into(), score:0.4, quality:0.8, quota_cost:0.2, breakdown:vec![] };
+        flow.economy(&pick, 0.757, 9);
+        let rows = snapshot();
+        let row = rows.as_array().unwrap().iter().find(|v| v["id"] == flow.0).unwrap();
+        assert_eq!(row["economy"], json!({"id":"p::terra","quality":0.8,"quota":0.2,"floor":0.757,"count":9}));
+    }
+    #[test]
     fn inspect_validated_pick_before_policy_override() {
         let flow = Flow::start(&Value::Null, "auto", None);
         let choices = vec![("a".into(), "PRIVATE".into()), ("b".into(), "PRIVATE".into())];
@@ -280,6 +295,7 @@ mod tests {
         let rows = snapshot();
         let row = rows.as_array().unwrap().iter().find(|v| v["id"] == flow.0).unwrap();
         assert_eq!(row["events"][2]["pick"]["choice"], "b");
+        assert_eq!(row["events"][2]["reason"], "Backend choice fell below the confidence threshold");
         assert_eq!(row["events"][2]["pick"]["confidence"], 0.4);
         assert!(!row.to_string().contains("PRIVATE"));
     }
