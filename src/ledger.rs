@@ -135,6 +135,10 @@ pub fn connect() -> DbResult<Connection> {
         ("last_step_cache_write_tokens", "INTEGER"),
         ("last_step_total_tokens", "INTEGER"),
         ("error_detail", "TEXT DEFAULT ''"),
+        ("compaction_threshold", "REAL"),
+        ("compaction_before_tokens", "INTEGER"),
+        ("compaction_after_tokens", "INTEGER"),
+        ("compaction_method", "TEXT"),
     ] {
         if !existing.iter().any(|c| c == name) {
             add_column(&db, name, decl)?;
@@ -350,6 +354,20 @@ pub fn record_linked(ev: &Event<'_>,link:Option<&crate::orchestration_runtime::S
     Ok(id)
 }
 
+/// Compaction estimates are not upstream usage, and carry no session or content.
+pub fn record_compaction(
+    provider: &str, model: &str, reason: &str, method: &str, threshold: f64,
+    before: usize, after: Option<usize>,
+) -> DbResult<()> {
+    connect()?.execute(
+        "INSERT INTO events(ts, session, kind, provider, model, workload, status, reason, cost_basis,
+          compaction_method, compaction_threshold, compaction_before_tokens, compaction_after_tokens)
+         VALUES (?, '', 'compaction', ?, ?, '', 'complete', ?, 'none', ?, ?, ?, ?)",
+        rusqlite::params![util::now_i(), provider, model, reason, method, threshold, before, after],
+    )?;
+    Ok(())
+}
+
 pub const SUBSCRIPTION_PROVIDERS: [&str; 5] = [
     "openai-codex",
     "anthropic",
@@ -365,7 +383,8 @@ const EVENT_FIELDS: &str =
                   last_step_cache_read_tokens, last_step_cache_write_tokens, last_step_total_tokens,
                   cost_usd, cost_basis,
                   client_machine, client_os, client_harness, client_version, client_address,
-                  error_class, latency_ms, error_detail";
+                  error_class, latency_ms, error_detail,
+                  compaction_threshold, compaction_before_tokens, compaction_after_tokens, compaction_method";
 
 fn event(mut row: Value) -> Value {
     let provider = util::str_or(&row, "provider", "").to_string();
@@ -406,7 +425,7 @@ const ACTIVITY_FILTERS: [(&str, &str); 5] = [
 /// Filtered event list plus facet counts for the Activity view (metadata only).
 pub fn activity_total(days: i64) -> DbResult<i64> {
     let since = util::now_i() - days.clamp(1, 365) * 86400;
-    Ok(connect()?.query_row("SELECT COUNT(*) FROM events WHERE ts>=?", [since], |r| r.get(0))?)
+    Ok(connect()?.query_row("SELECT COUNT(*) FROM events WHERE ts>=? AND kind!='compaction'", [since], |r| r.get(0))?)
 }
 
 pub fn activity(
@@ -601,7 +620,7 @@ pub fn snapshot() -> DbResult<Value> {
                 SUM(CASE WHEN kind='decision' THEN 1 ELSE 0 END) AS decisions,
                 COALESCE(SUM(cost_usd),0) AS known_cost,
                 SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS unknown_cost,
-                {} FROM events", token_sums(&columns(&db)?)),
+                {} FROM events WHERE kind!='compaction'", token_sums(&columns(&db)?)),
         &[],
     )?
     .into_iter()
@@ -612,14 +631,14 @@ pub fn snapshot() -> DbResult<Value> {
         "SELECT provider, model, kind, COUNT(*) AS calls,
                 COALESCE(SUM(cost_usd),0) AS known_cost,
                 SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS unknown_cost
-         FROM events GROUP BY provider, model, kind ORDER BY known_cost DESC, calls DESC",
+         FROM events WHERE kind!='compaction' GROUP BY provider, model, kind ORDER BY known_cost DESC, calls DESC",
         &[],
     )?;
     let daily = query_dicts(
         &db,
         "SELECT date(ts,'unixepoch','localtime') AS day,
                 COUNT(*) AS events, COALESCE(SUM(cost_usd),0) AS known_cost
-         FROM events WHERE ts>=? GROUP BY day ORDER BY day",
+         FROM events WHERE ts>=? AND kind!='compaction' GROUP BY day ORDER BY day",
         &[SqlValue::Integer(util::now_i() - 30 * 86400)],
     )?;
     let success = query_dicts(
@@ -632,7 +651,7 @@ pub fn snapshot() -> DbResult<Value> {
     let recent = query_dicts(
         &db,
         &format!(
-            "SELECT {} FROM events ORDER BY id DESC LIMIT 100",
+            "SELECT {} FROM events WHERE kind!='compaction' ORDER BY id DESC LIMIT 100",
             EVENT_FIELDS
         ),
         &[],

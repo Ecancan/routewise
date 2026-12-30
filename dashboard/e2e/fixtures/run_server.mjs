@@ -176,6 +176,13 @@ function seedLedger(db) {
     model_reason, route, input_tokens, output_tokens, cost_usd, cost_basis, client_machine, client_os,
     client_harness, client_version, client_address) VALUES (${Array(19).fill('?').join(',')})`)
   for (const row of rows) insert.run(...row)
+  if (process.env.E2E_COMPACTION_ACTIVITY === '1') {
+    const compaction = db.prepare(`INSERT INTO events (ts, session, kind, provider, model, workload,
+      status, reason, cost_basis, compaction_method, compaction_threshold, compaction_before_tokens,
+      compaction_after_tokens) VALUES (?, '', 'compaction', ?, ?, '', 'complete', ?, 'none', ?, ?, ?, ?)`)
+    compaction.run(now - 20, 'openai-api', 'e2e-dag', 'rolling', 'extractive_fallback', 0.537125, 1800, 690)
+    compaction.run(now - 10, 'claude-code', 'claude-sonnet-5-5', 'worker_rotation', 'fresh_session', 0.6, 135000, null)
+  }
   // One failed worker call (newest row) so the Activity error-details modal has data.
   db.prepare(`INSERT INTO events (ts, session, kind, provider, model, workload, status, reason, model_reason,
     route, cost_basis, client_machine, client_os, client_harness, client_version, error_class, latency_ms,

@@ -153,15 +153,15 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
   })
 
   let session
+  const account = () => (session ??= dashboardSession(`http://127.0.0.1:${port}`))
   const activity = async () => {
     const origin = `http://127.0.0.1:${port}`
-    session ??= dashboardSession(origin)
-    const response = await fetch(origin + '/api/activity', { headers: await session })
+    const response = await fetch(origin + '/api/activity', { headers: await account() })
     assert.equal(response.status, 200)
     return response.json()
   }
   const client = (args, body) => runClient(`http://127.0.0.1:${port}`, token, args, body)
-  return { ask, models, client, stop, logs: () => logs, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8'), workerPreflights: () => readFileSync(preflights, 'utf8') }
+  return { ask, models, client, stop, logs: () => logs, origin: `http://127.0.0.1:${port}`, env: full, activity, account, workerRuns: () => readFileSync(runs, 'utf8'), workerPreflights: () => readFileSync(preflights, 'utf8') }
 }
 
 test('ACP dashboard persists policy and gates bridge traffic', async t => {
@@ -185,6 +185,90 @@ test('ACP dashboard persists policy and gates bridge traffic', async t => {
   assert.equal((await ask()).status,200)
   assert.equal((await save({...policy,enabled:false})).status,200)
   assert.equal((await ask()).status,403)
+})
+
+test('Auto Compress settings save an exact threshold and reject invalid writes atomically', async t => {
+  const rw = await boot({ route: { provider: 'openai-api', model: 'fixture' }, configure(cfg) {
+    cfg.context_compaction = { enabled: true, threshold: 0.612345, windows: { 'openai-api': 2000 } }
+  } })
+  t.after(rw.stop)
+  const url = rw.origin + '/api/config'
+  const account = await dashboardSession(rw.origin)
+  const read = async () => (await (await fetch(url, { headers: account })).json()).context_compaction
+  const write = (context_compaction, headers = account) => fetch(url, {
+    method: 'POST', headers: { ...headers, origin: rw.origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ context_compaction }),
+  })
+  assert.equal((await fetch(url)).status, 401)
+  assert.equal((await write({ enabled: false }, {})).status, 401)
+  assert.equal((await read()).threshold, 0.612345)
+  assert.equal((await write({ enabled: false, threshold: 0.537125 })).status, 200)
+  const config = { enabled: false, threshold: 0.537125, windows: { 'openai-api': 2000 } }
+  assert.deepEqual(await read(), config)
+  for (const invalid of [0.05, 1, '0.6', null, true]) {
+    assert.equal((await write({ enabled: true, threshold: invalid })).status, 400)
+  }
+  for (const invalid of [{ enabled: 1 }, { windows: {} }, null]) {
+    assert.equal((await write(invalid)).status, 400)
+  }
+  assert.deepEqual(await read(), config)
+  assert.deepEqual(JSON.parse(readFileSync(join(rw.env.ROUTEWISE_VAR_DIR, 'routes.json'), 'utf8')).context_compaction, config)
+})
+
+test('Auto Compress records only new and rolling reductions and respects live settings', async t => {
+  const mock = await startMock()
+  t.after(() => mock.server.close())
+  const rw = await boot({ route: { provider: 'openai-api', model: 'fixture' }, env: {
+    ROUTEWISE_OPENAI_API_KEY: 'fixture', ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${mock.port}/v1`,
+  }, configure(cfg) {
+    cfg.context_compaction = { windows: { 'openai-api': 2000 } }
+  } })
+  t.after(rw.stop)
+  const message = (role, content) => ({ role, content })
+  const exchange = () => [message('user', 'private-synthetic-transcript '.repeat(120)), message('assistant', 'A'.repeat(1900))]
+  const messages = [...exchange(), ...exchange(), message('user', 'Continue')]
+  const ask = async (messages, sid = 'private-synthetic-session') => {
+    const response = await rw.ask({ messages }, sid)
+    assert.equal(response.status, 200, await response.text())
+    return mock.seen.at(-1).body.messages
+  }
+  assert.notDeepEqual(await ask(messages), messages)
+  const first = await rw.activity()
+  const firstRow = first.events.find(row => row.kind === 'compaction')
+  assert.equal(firstRow?.reason, 'initial')
+  assert.equal(firstRow.model, 'fixture')
+  assert.equal(firstRow.compaction_threshold, 0.6)
+  assert.equal(firstRow.compaction_method, 'extractive_fallback')
+  assert.ok(firstRow.compaction_before_tokens > firstRow.compaction_after_tokens)
+  assert.equal(firstRow.session, '')
+  assert.equal(firstRow.cost_usd, null)
+  assert.equal(firstRow.input_tokens, null)
+  assert.doesNotMatch(JSON.stringify(firstRow), /private-synthetic|Context compaction:/)
+  assert.notDeepEqual(await ask(messages), messages) // cached summary
+  await ask([message('user', 'A'.repeat(6500))], 'no-removable-prefix')
+  const rolling = [...messages, ...exchange(), ...exchange(), message('user', 'Continue again')]
+  await ask(rolling)
+  const second = await rw.activity()
+  assert.deepEqual(second.events.filter(row => row.kind === 'compaction').map(row => row.reason), ['rolling', 'initial'])
+  assert.equal(second.clients.reduce((count, row) => count + row.calls, 0), second.events.filter(row => row.kind === 'inference').length)
+  const account = await rw.account()
+  const set = async (enabled, threshold) => {
+    const response = await fetch(rw.origin + '/api/config', {
+      method: 'POST', headers: { ...account, origin: rw.origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ context_compaction: { enabled, threshold } }),
+    })
+    assert.equal(response.status, 200, await response.text())
+  }
+  await set(false, 0.537125)
+  assert.deepEqual(await ask(rolling), rolling) // existing cache must be bypassed
+  assert.deepEqual(await ask(messages, 'fresh-disabled'), messages)
+  assert.equal((await rw.activity()).events.filter(row => row.kind === 'compaction').length, 2)
+  await set(true, 0.537125)
+  assert.notDeepEqual(await ask(messages, 'fresh-disabled'), messages)
+  const rows = (await rw.activity()).events.filter(row => row.kind === 'compaction')
+  assert.deepEqual(rows.map(row => row.compaction_threshold), [0.537125, 0.6, 0.6])
+  const publicSummary = await (await fetch(rw.origin + '/api/activity/summary')).json()
+  assert.equal(publicSummary.total, (await rw.activity()).events.filter(row => row.kind !== 'compaction').length)
 })
 
 test('shared admission survives disconnect, enforces budget and ranks seven profiles', async t => {

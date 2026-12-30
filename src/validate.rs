@@ -126,7 +126,25 @@ fn unknown(v: &Value, known: &[&str]) -> Vec<String> {
     extra
 }
 
+pub fn context_compaction(value: &Value) -> R {
+    let Some(settings) = value.as_object() else {
+        return err("context_compaction must be an object");
+    };
+    if settings.get("enabled").is_some_and(|v| !v.is_boolean()) {
+        return err("Auto Compress enabled must be a boolean");
+    }
+    if settings.get("threshold").is_some_and(|v| {
+        !v.as_f64().is_some_and(|n| n > 0.05 && n < 1.0)
+    }) {
+        return err("Auto Compress threshold must be greater than 5% and less than 100%");
+    }
+    Ok(())
+}
+
 pub fn validate(cfg: &Value) -> R {
+    if let Some(settings) = cfg.get("context_compaction") {
+        context_compaction(settings)?;
+    }
     crate::orchestration_control::validate_config(cfg).map_err(str::to_owned)?;
     let Some(routes) = cfg
         .get("routes")

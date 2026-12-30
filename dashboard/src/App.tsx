@@ -72,6 +72,8 @@ import { IntegrationSettings } from '@/pages/IntegrationsPage'
 import { CustomApisPage } from '@/pages/CustomApisPage'
 import { AccessPage } from '@/pages/AccessPage'
 import { SystemPage } from '@/pages/SystemPage'
+import { SettingsPage } from '@/pages/SettingsPage'
+import { SlidersHorizontal } from 'lucide-react'
 import { AccountPage } from '@/pages/AccountPage'
 import { ModelsPage } from '@/pages/ModelsPage'
 import { OrchestrationPage } from '@/pages/OrchestrationPage'
@@ -112,6 +114,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
     items: [
       { id: 'access', icon: ShieldCheck },
       { id: 'system', icon: KeyRound },
+      { id: 'settings', icon: SlidersHorizontal },
     ],
   },
 ]
@@ -311,6 +314,8 @@ function Page({ id, stats }: { id: PageId; stats: ReturnType<typeof usePolling<S
       return <AccessPage />
     case 'system':
       return <SystemPage />
+    case 'settings':
+      return <SettingsPage />
     case 'account':
       return <AccountPage />
     default:

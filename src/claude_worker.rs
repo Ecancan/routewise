@@ -637,12 +637,6 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
     };
     let mut rotated = false;
     if resume.is_some() && crate::compaction::worker_should_rotate(cfg, window_model, session_tokens) {
-        crate::info!(
-            "routewise.compaction",
-            "session={} claude worker session at ~{} tokens is over the context threshold; starting a fresh session",
-            sid,
-            session_tokens
-        );
         resume = None;
         consumed = 0;
         rotated = true;
@@ -777,7 +771,8 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
         env: Some(env),
         timeout: budget,
     };
-    let out = match proc::run_live_with_deadline(spec, deadline, move |line, deadline| {
+    let started = std::cell::Cell::new(false);
+    let outcome = proc::run_live_with_start(spec, deadline, || started.set(true), move |line, deadline| {
         let Ok(event) = serde_json::from_str::<Value>(line) else { return };
         observed.lock().unwrap_or_else(|e| e.into_inner()).observe(&event);
         if let Some(ev) = live_event(&event, &mut pending) {
@@ -785,7 +780,14 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
                 live_events::with_context(turn.clone(), || live_events::emit_until(&stream_sid, "claude-code", "stream", ev, Some(deadline)));
             });
         }
-    }) {
+    });
+    if rotated && started.get() {
+        crate::compaction::record(
+            PROVIDER, window_model, "worker_rotation", "fresh_session",
+            crate::compaction::threshold(cfg), session_tokens, None,
+        );
+    }
+    let out = match outcome {
         Ok(o) => o,
         Err(proc::RunError::Timeout) => {
             return Err(timed_out().with_usage(finish()));
