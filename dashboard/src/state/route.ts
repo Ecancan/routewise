@@ -17,6 +17,7 @@ export const ROUTES = {
   custom: { label: 'Custom APIs', access: 'account' },
   access: { label: 'Access', access: 'account' },
   system: { label: 'System', access: 'account' },
+  settings: { label: 'Settings', access: 'account' },
   account: { label: 'Account', access: 'account' },
   login: { label: 'Sign in', access: 'login' },
 } as const

@@ -32,7 +32,11 @@ export type AccessMode = 'subscription' | 'api' | 'unknown'
 export interface RecentEvent {
   ts: number
   session: string
-  kind: 'inference' | 'decision'
+  kind: 'inference' | 'decision' | 'compaction'
+  compaction_threshold?: number | null
+  compaction_before_tokens?: number | null
+  compaction_after_tokens?: number | null
+  compaction_method?: string | null
   provider: string
   model: string
   workload: string
@@ -94,7 +98,7 @@ export interface ActivityFilters {
   machine?: string
   harness?: string
   provider?: string
-  kind?: 'inference' | 'decision'
+  kind?: RecentEvent['kind']
   status?: 'complete' | 'error'
   days?: number
   limit?: number
@@ -195,6 +199,7 @@ export interface ClaudeWorkerSettings {
 }
 
 export interface RouterConfig {
+  context_compaction?: { enabled?: boolean; threshold?: number }
   decision_model: string
   decision_backends?: DecisionBackend[]
   simple_economy?: boolean

@@ -33,6 +33,7 @@ fn pad(sid: &str, m: &mut [Value], index: usize, goal: usize) {
 #[ignore = "standalone isolated QA; no live provider"]
 fn retention() {
     let root=tempfile::tempdir().unwrap();
+    std::env::set_var("HERMES_HOME",root.path());
     std::env::set_var("ROUTEWISE_VAR_DIR",root.path());
     assert_eq!(crate::paths::var_dir(),root.path());
     let exe=root.path().join("capture");
@@ -50,6 +51,7 @@ printf '{"type":"result","result":"ACK","is_error":false,"session_id":"%s"}\n' "
 "#).unwrap();
     fs::set_permissions(&exe,fs::Permissions::from_mode(0o700)).unwrap();
     let mut failed=vec![];
+    let mut rotations=0;
     for goal in [5999,6000,6001] {
         for worker in [5999,6000,6001] {
             let sid=format!("qa-{goal}-{worker}");
@@ -114,6 +116,16 @@ printf '{"type":"result","result":"ACK","is_error":false,"session_id":"%s"}\n' "
                     if stdin.contains("This is a fresh worker session:") {"rotate"} else {"fresh"}
                 };
                 if i==1 || i==3 {assert_eq!(mode,if worker>6000 {"rotate"} else {"resume"});}
+                rotations += usize::from(mode == "rotate");
+                let rows = crate::ledger::activity(&json!({"kind":"compaction"}).as_object().unwrap().clone(), 200, None, 1).unwrap();
+                assert_eq!(rows["total"], rotations);
+                if mode == "rotate" {
+                    let row = &rows["events"][0];
+                    assert_eq!(row["reason"], "worker_rotation");
+                    assert_eq!(row["compaction_before_tokens"], worker);
+                    assert!(row["compaction_after_tokens"].is_null());
+                    assert_eq!(row["session"], "");
+                }
                 delivered.push_str(&stdin);
                 let db=util::read_json(&root.path().join("claude_worker_sessions.json")).unwrap();
                 assert_eq!(db[&sid]["context_tokens"],worker);

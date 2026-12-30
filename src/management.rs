@@ -633,7 +633,7 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             let Some(obj) = body.as_object() else {
                 return Err(Failure::value("unknown editable field"));
             };
-            if obj.keys().any(|k| !EDITABLE.contains(&k.as_str())) {
+            if obj.keys().any(|k| k != "context_compaction" && !EDITABLE.contains(&k.as_str())) {
                 return Err(Failure::value("unknown editable field"));
             }
             if obj.contains_key("allowed_hosts") && !strict_loopback(app, req) {
@@ -661,7 +661,15 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             let _g = app.lock.lock();
             let mut cfg = app.cfg();
             for (key, value) in obj {
-                if key == "routes" && value.is_object() {
+                if key == "context_compaction" {
+                    let patch = value.as_object().filter(|patch| {
+                        patch.keys().all(|k| matches!(k.as_str(), "enabled" | "threshold"))
+                    }).ok_or_else(|| Failure::value("Auto Compress accepts only enabled and threshold"))?;
+                    validate::context_compaction(value).map_err(Failure::value)?;
+                    let mut saved = cfg.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+                    saved.extend(patch.clone());
+                    cfg[key.as_str()] = Value::Object(saved);
+                } else if key == "routes" && value.is_object() {
                     let old = util::get(&cfg, "routes").clone();
                     let mut routes = Map::new();
                     for (name, route) in value.as_object().into_iter().flatten() {

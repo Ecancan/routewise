@@ -180,6 +180,15 @@ pub fn run_live(
 pub fn run_live_with_deadline(
     spec: Spec<'_>,
     latest: Option<Instant>,
+    on_line: impl FnMut(&str, Instant) + Send + 'static,
+) -> Result<Output, RunError> {
+    run_live_with_start(spec, latest, || {}, on_line)
+}
+
+pub fn run_live_with_start(
+    spec: Spec<'_>,
+    latest: Option<Instant>,
+    on_start: impl FnOnce(),
     mut on_line: impl FnMut(&str, Instant) + Send + 'static,
 ) -> Result<Output, RunError> {
     let mut cmd = Command::new(spec.program);
@@ -208,6 +217,7 @@ pub fn run_live_with_deadline(
         }
     }
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
+    on_start();
     if let (Some(input), Some(mut pipe)) = (spec.stdin, child.stdin.take()) {
         thread::spawn(move || {
             let _ = pipe.write_all(input.as_bytes());

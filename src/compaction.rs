@@ -230,20 +230,27 @@ fn rolling_excerpt(old: &[Value], limit: usize) -> String {
     blocks.into_iter().map(|b| b.3).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
-fn summarize(cfg: &Value, old: &[Value], provider: &str, model: &str, window: usize, rolling: bool) -> String {
+fn summarize(cfg: &Value, old: &[Value], provider: &str, model: &str, window: usize, rolling: bool) -> (String, &'static str) {
     let transcript_chars = util::num(util::get(ccfg(cfg), "transcript_chars"))
         .unwrap_or(DEFAULT_TRANSCRIPT_CHARS as f64) as usize;
     if let Some((p, m)) = summarizer(cfg, provider, model) {
         if let Some(t) = handoff::summarize_with(COMPACT_PROMPT, old, None, &p, &m, transcript_chars) {
-            return t;
+            return (t, "model_summary");
         }
     }
     // Deterministic fallback: an extractive excerpt of ~15% of the window.
     let limit = ((window as f64 * 0.15 * CHARS_PER_TOKEN) as usize).min(transcript_chars);
-    if rolling {
+    let excerpt = if rolling {
         rolling_excerpt(old, limit)
     } else {
         claude_worker::render(old, 0, limit)
+    };
+    (excerpt, "extractive_fallback")
+}
+
+pub fn record(provider: &str, model: &str, reason: &str, method: &str, threshold: f64, before: usize, after: Option<usize>) {
+    if crate::ledger::record_compaction(provider, model, reason, method, threshold, before, after).is_err() {
+        crate::warn!(LOG, "Could not record compaction activity");
     }
 }
 
@@ -291,7 +298,8 @@ pub fn prepare(cfg: &Value, body: &Value, sid: &str, provider: &str, model: &str
         Some(e) => build(messages, e.covered, &e.summary, pct),
         None => messages.clone(),
     };
-    if estimate_tokens(&current) <= limit {
+    let before = estimate_tokens(&current);
+    if before <= limit {
         return prior.map(|_| util::merged(body, vec![("messages", Value::Array(current))]));
     }
 
@@ -308,22 +316,29 @@ pub fn prepare(cfg: &Value, body: &Value, sid: &str, provider: &str, model: &str
     if old.is_empty() {
         return None;
     }
-    let summary = summarize(cfg, &old, provider, model, window, prior.is_some());
+    let (summary, method) = summarize(cfg, &old, provider, model, window, prior.is_some());
     if summary.trim().is_empty() {
         return None;
     }
-    store(sid, cut, messages, &summary);
     let mut out = build(messages, cut, &summary, pct);
     if estimate_tokens(&out) > limit {
         // A single huge tool result in the tail: clip it rather than overflow.
         handoff::clip_tool_results(&mut out, (window as f64 * 0.05 * CHARS_PER_TOKEN) as usize);
     }
+    let after = estimate_tokens(&out);
+    if after >= before {
+        return prior.map(|_| util::merged(body, vec![("messages", Value::Array(current))]));
+    }
+    store(sid, cut, messages, &summary);
+    let reason = if prior.is_some() { "rolling" } else { "initial" };
+    if !cfg!(test) {
+        record(provider, model, reason, method, thr, before, Some(after));
+    }
     info!(
         LOG,
-        "session={} compacted {} -> {} est. tokens (window {} for {}/{}, threshold {}%, kept {} recent messages)",
-        sid,
-        estimate_tokens(messages),
-        estimate_tokens(&out),
+        "compacted {} -> {} est. tokens (window {} for {}/{}, threshold {}%, kept {} recent messages)",
+        before,
+        after,
         window,
         provider,
         model,

@@ -23,6 +23,7 @@ import { usePolling } from '@/state/usePolling'
 
 const ALL = '__all__'
 const UNKNOWN = '__unknown__'
+const KIND_LABEL = { inference: 'Inference', decision: 'Decision', compaction: 'Compaction' } as const
 
 type Filters = Required<Pick<ActivityFilters, 'days'>> & Omit<ActivityFilters, 'days' | 'limit' | 'before_id'>
 
@@ -148,7 +149,7 @@ function ActivityLog() {
           <PlainSelect
             label="Kind"
             value={filters.kind ?? ALL}
-            options={[[ALL, 'All kinds'], ['inference', 'Inference'], ['decision', 'Decision']]}
+            options={[[ALL, 'All kinds'], ['inference', 'Inference'], ['decision', 'Decision'], ['compaction', 'Compaction']]}
             onChange={(v) => set({ kind: v === ALL ? undefined : (v as Filters['kind']) })}
           />
           <PlainSelect
@@ -206,7 +207,7 @@ function ActivityLog() {
                   <TableHead className="w-32 pl-5">Time</TableHead>
                   <TableHead className="w-40">Client</TableHead>
                   <TableHead>Route</TableHead>
-                  <TableHead className="w-20">Kind</TableHead>
+                  <TableHead className="w-28">Kind</TableHead>
                   <TableHead className="w-32">Reason</TableHead>
                   <TableHead className="w-36 text-right">Tokens in / out</TableHead>
                   <TableHead className="w-20 text-right">Cost</TableHead>
@@ -263,7 +264,7 @@ function ErrorDetailsDialog({ event, locked, onClose }: { event: RecentEvent | n
         ['Client', <ClientLabel key="c" machine={event.client_machine} harness={event.client_harness} version={event.client_version} os={event.client_os} />],
         ['Provider', providerName(event.provider)],
         ['Model', <span key="m" className="font-mono">{event.model}</span>],
-        ['Kind', event.kind === 'decision' ? 'Decision' : 'Inference'],
+        ['Kind', KIND_LABEL[event.kind]],
         ['Lane', event.route || '—'],
         ['Workload', event.workload || '—'],
         ['Route reason', event.reason || '—'],
@@ -499,6 +500,21 @@ function EventStatus({ event, onDetails }: { event: RecentEvent; onDetails: () =
   )
 }
 
+function CompactionDetails({ event }: { event: RecentEvent }) {
+  const reason = event.reason === 'worker_rotation' ? 'Worker rotation'
+    : event.reason === 'rolling' ? 'Rolling summary' : 'Initial summary'
+  const method = event.compaction_method === 'extractive_fallback' ? 'Excerpt fallback' : null
+  const before = event.compaction_before_tokens
+  const after = event.compaction_after_tokens
+  return (
+    <div className="grid gap-1 whitespace-normal text-[12px] text-muted-foreground tabular">
+      <span>{reason}{method ? ` · ${method}` : ''}</span>
+      {event.compaction_threshold != null && <span>Threshold: {Number(`${event.compaction_threshold}e2`)}%</span>}
+      {before != null && <span>Est. tokens: {formatNumber(before)}{after != null ? ` → ${formatNumber(after)}` : ' before'}</span>}
+    </div>
+  )
+}
+
 function EventCard({ event, onClient, onDetails }: { event: RecentEvent; onClient: () => void; onDetails: () => void }) {
   const images = visionCount(event.model_reason)
   const reason = images ? event.model_reason : event.reason || event.model_reason || ''
@@ -523,12 +539,12 @@ function EventCard({ event, onClient, onDetails }: { event: RecentEvent; onClien
           <RoutePath provider={event.provider} model={event.model} />
         </div>
         <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[12px] text-muted-foreground tabular">
-          <span>{event.kind === 'decision' ? 'Decision' : 'Inference'}</span>
+          <span>{KIND_LABEL[event.kind]}</span>
           {images > 0 ? <span className="text-primary">Vision · {images}</span> : null}
           {tokens ? <span>{tokens}</span> : null}
           {cost ? <span>{cost}</span> : null}
         </div>
-        {reason ? <p className="truncate text-[13px] text-subtle">{reason}</p> : null}
+        {event.kind === 'compaction' ? <CompactionDetails event={event} /> : reason ? <p className="truncate text-[13px] text-subtle">{reason}</p> : null}
       </TableCell>
     </TableRow>
   )
@@ -553,9 +569,9 @@ function EventRow({ event, onClient, onDetails }: { event: RecentEvent; onClient
       <TableCell className="overflow-hidden">
         <RoutePath provider={event.provider} model={event.model} />
       </TableCell>
-      <TableCell className="text-[13px] text-subtle">{event.kind === 'decision' ? 'Decision' : 'Inference'}</TableCell>
+      <TableCell className="text-[13px] text-subtle">{KIND_LABEL[event.kind]}</TableCell>
       <TableCell className="overflow-hidden">
-        {reason ? (
+        {event.kind === 'compaction' ? <CompactionDetails event={event} /> : reason ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <span className="flex items-center gap-2 text-[13px] text-subtle">
