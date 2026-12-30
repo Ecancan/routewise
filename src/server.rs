@@ -529,6 +529,10 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
         return Ok(());
     }
     if req.path == "/v1/chat/completions" {
+        if req.header("X-Routewise-Bridge") == "acp" && app.cfg()["acp"]["enabled"] != true {
+            sink.error(403, "ACP disabled");
+            return Ok(());
+        }
         let mut body = body;
         if let Err(reason) = crate::vision::normalize(&mut body) {
             sink.error(400, reason);

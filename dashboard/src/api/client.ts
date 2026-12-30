@@ -85,6 +85,11 @@ export async function call<T>(path: string, body?: unknown, method = body === un
   return data as T
 }
 
+export type AcpStatus = {
+  policy: { enabled: boolean } & Record<'openai-codex' | 'claude-code', 'auto' | 'acp' | 'native'>
+  installed: Record<'openai-codex' | 'claude-code', boolean>
+}
+
 export const api = {
   signIn(email: string, password: string): Promise<DashboardUser> {
     return call('/api/session', { email, password })
@@ -145,6 +150,9 @@ export const api = {
   },
   refreshMatrix(): Promise<MatrixStatus & { started: boolean }> {
     return call('/api/matrix/refresh', {})
+  },
+  acp(policy?: AcpStatus['policy']): Promise<AcpStatus> {
+    return call('/api/acp', policy)
   },
   integrationsStatus(): Promise<IntegrationsStatus> {
     return call('/api/integrations/status')

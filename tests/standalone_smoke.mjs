@@ -158,6 +158,29 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
   return { ask, models, client, stop, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8'), workerPreflights: () => readFileSync(preflights, 'utf8') }
 }
 
+test('ACP dashboard persists policy and gates bridge traffic', async t => {
+  const mock = await startMock()
+  t.after(() => mock.server.close())
+  const rw = await boot({route:{provider:'openai-api',model:'fast'},env:{ROUTEWISE_OPENAI_API_KEY:'fixture',
+    ROUTEWISE_OPENAI_BASE_URL:`http://127.0.0.1:${mock.port}/v1`}})
+  t.after(rw.stop)
+  const url = rw.origin+'/api/acp'
+  const token = readFileSync(join(rw.env.XDG_CONFIG_HOME,'routewise','routewise-token'),'utf8').trim()
+  const auth = {authorization:`Bearer ${token}`}
+  assert.equal((await fetch(url,{headers:auth})).status,401)
+  const headers = {...await dashboardSession(rw.origin),origin:rw.origin,'content-type':'application/json'}
+  const save = policy => fetch(url,{method:'POST',headers,body:JSON.stringify(policy)})
+  const ask = () => fetch(rw.origin+'/v1/chat/completions',{method:'POST', headers:{...auth,'content-type':'application/json','x-routewise-bridge':'acp'},body:JSON.stringify({model:'auto',messages:[{role:'user',content:'hi'}]})})
+  assert.equal((await ask()).status,403)
+  const policy = {enabled:true,'openai-codex':'auto','claude-code':'native'}
+  assert.equal((await save({...policy,extra:'unknown'})).status,400)
+  assert.equal((await save(policy)).status,200)
+  assert.deepEqual((await (await fetch(url,{headers})).json()).policy,policy)
+  assert.equal((await ask()).status,200)
+  assert.equal((await save({...policy,enabled:false})).status,200)
+  assert.equal((await ask()).status,403)
+})
+
 test('shared admission survives disconnect, enforces budget and ranks seven profiles', async t => {
   const mock = await startMock()
   t.after(() => mock.server.close())

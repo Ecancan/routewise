@@ -114,7 +114,7 @@ pub fn local_request(app: &App, req: &Req) -> bool {
 }
 
 pub fn session_only(path: &str) -> bool {
-    matches!(path, "/api/config" | "/api/activity" | "/api/worker/live" | "/api/evolution" | "/api/evolution/live")
+    matches!(path, "/api/acp" | "/api/config" | "/api/activity" | "/api/worker/live" | "/api/evolution" | "/api/evolution/live")
 }
 
 pub fn ready_account(email: &str) -> bool {
@@ -310,6 +310,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
     }
     let answered = (|| -> Result<bool, Failure> {
         match path {
+            "/api/acp" => sink.send_json(200, &crate::acp::status(&app.cfg())),
             "/api/config" => sink.send_json(200, &legacy_config(app.cfg())),
             "/api/me" => match session_user(app, req) {
                 Some(user) => {
@@ -579,6 +580,14 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
                 o.extend(s.clone());
             }
             sink.send_json(200, &out);
+        }
+        "/api/acp" => {
+            crate::acp::validate(body)?;
+            let _guard = app.lock.lock();
+            let mut cfg = app.cfg();
+            cfg["acp"] = body.clone();
+            write_config(app, &cfg)?;
+            sink.send_json(200, &crate::acp::status(&cfg));
         }
         "/api/config" => {
             let Some(obj) = body.as_object() else {
