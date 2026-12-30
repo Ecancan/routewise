@@ -120,6 +120,17 @@ pub fn complete_exact(body: &Value, model: &str) -> Result<Value, Failure> {
 }
 
 fn complete_with(body: &Value, model: &str, key: &str) -> Result<Value, Failure> {
+    allowance(key)?;
+    let payload = completion_payload(body, model, false)?;
+    let result = request(COMPLETIONS_URL, key, Some(&payload))?;
+    billing(&result)?;
+    if !result["choices"].as_array().is_some_and(|choices| !choices.is_empty()) {
+        return Err(go_err("Invalid OpenAI Go completion", None));
+    }
+    Ok(result)
+}
+
+fn allowance(key: &str) -> Result<(), Failure> {
     let usage = request(USAGE_URL, key, None)?;
     let usage = util::get(&usage, "usage");
     for name in ["rolling", "weekly", "monthly"] {
@@ -132,15 +143,26 @@ fn complete_with(body: &Value, model: &str, key: &str) -> Result<Value, Failure>
             return Err(go_err("Go allowance unavailable or exhausted", Some(429)));
         }
     }
+    Ok(())
+}
+
+fn completion_payload(body: &Value, model: &str, stream: bool) -> Result<Value, Failure> {
     let model = model.strip_prefix("opencode-go/").unwrap_or(model);
     if model.is_empty() || model.contains('/') {
         return Err(go_err("Expected a Go model ID", None));
     }
     let mut payload = body.as_object().cloned().unwrap_or_default();
     payload.insert("model".into(), json!(model));
-    payload.insert("stream".into(), json!(false));
-    payload.remove("stream_options");
-    let result = request(COMPLETIONS_URL, key, Some(&Value::Object(payload)))?;
+    payload.insert("stream".into(), json!(stream));
+    if stream {
+        payload.insert("stream_options".into(), json!({"include_usage": true}));
+    } else {
+        payload.remove("stream_options");
+    }
+    Ok(Value::Object(payload))
+}
+
+fn billing(result: &Value) -> Result<(), Failure> {
     let nested = util::get(util::get(&result, "usage"), "opencode");
     let sources = [
         util::get_str(util::get(&result, "opencode"), "billing_source"),
@@ -155,16 +177,93 @@ fn complete_with(body: &Value, model: &str, key: &str) -> Result<Value, Failure>
         return Err(go_err(
             "Go response reported non-subscription billing; disable Extra Usage",
             None,
-        ));
+        ).with_safe("http", ""));
     }
-    if !util::get(&result, "choices")
-        .as_array()
-        .map(|c| !c.is_empty())
-        .unwrap_or(false)
-    {
-        return Err(go_err("Invalid OpenAI Go completion", None));
+    Ok(())
+}
+
+pub fn complete_inference(body: &Value, model: &str, seconds: u64) -> Result<Value, Failure> {
+    inference_round_trip(body, model, seconds, None)?.ok_or_else(crate::inference::incomplete)
+}
+
+/// Callback receives each checked SSE event before the next upstream read.
+/// `Ok(None)` means terminal `[DONE]`; `Ok(Some(..))` is the same POST's JSON reply.
+pub fn stream_inference(
+    body: &Value, model: &str, seconds: u64,
+    mut on_event: impl FnMut(Value) -> Result<(), Failure>,
+) -> Result<Option<Value>, Failure> {
+    inference_round_trip(body, model, seconds, Some(&mut on_event))
+}
+
+fn inference_round_trip(
+    body: &Value, model: &str, seconds: u64,
+    mut on_event: Option<&mut dyn FnMut(Value) -> Result<(), Failure>>,
+) -> Result<Option<Value>, Failure> {
+    use crate::inference::{self, Response};
+    let payload = completion_payload(body, model, on_event.is_some())?;
+    let opening: Vec<_> = payload["messages"].as_array().into_iter().flatten().take(1).cloned().collect();
+    let sid = util::sha256_hex(util::py_dumps(&Value::Array(opening), true, true).as_bytes());
+    let mut last = None;
+    for (label, key) in go_credentials() {
+        let req = Request::new(COMPLETIONS_URL, TIMEOUT).bearer(&key).no_redirects().header("x-opencode-session", &sid);
+        // Only provider-scoped auth rejection may try another seat. No auth retry
+        // once a response (JSON or SSE) has been obtained.
+        let output = allowance(&key).and_then(|_| {
+            #[cfg(test)]
+            if let Some(result) = fixture::respond(COMPLETIONS_URL, &key) {
+                return result.map(Response::Json);
+            }
+            if on_event.is_some() { inference::post_sse(&req, &payload, seconds) }
+            else { inference::post_json(&req, &payload, seconds).map(Response::Json) }
+        });
+        match output {
+            Ok(Response::Json(value)) => return checked_json(value).map(Some),
+            Ok(Response::Sse(mut stream)) => {
+                let on_event = on_event.as_mut().expect("SSE requested");
+                return relay_inference(&mut stream, on_event).map(|()| None);
+            }
+            Err(e) if matches!(e.status, Some(401 | 403)) => {
+                if let Ok(mut bad) = bad().lock() { bad.insert(label, util::now()); }
+                last = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
     }
-    Ok(result)
+    Err(last.unwrap_or_else(|| go_err("No provider-scoped OpenCode Go credential", None).with_safe("auth", "")))
+}
+
+fn relay_inference(
+    stream: &mut crate::inference::Stream,
+    on_event: &mut dyn FnMut(Value) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let mut usage = None;
+    let mut model = None;
+    let forwarded = (|| {
+        while let Some(event) = stream.next_event()? {
+            if event["usage"].is_object() { usage = Some(event["usage"].clone()); }
+            if let Some(reported) = event["model"].as_str() { model = Some(reported.to_owned()); }
+            billing(&event)?;
+            on_event(event)?;
+        }
+        Ok(())
+    })();
+    forwarded.map_err(|mut f: Failure| {
+        if f.usage.is_none() { f.usage = usage.map(Box::new); }
+        if f.actual_model.is_none() { f.actual_model = model; }
+        // Even without forwarded text, the upstream may have served the turn.
+        f.kind = Kind::WorkerOutcomeUnknown;
+        f
+    })
+}
+
+fn checked_json(value: Value) -> Result<Value, Failure> {
+    billing(&value).map_err(|mut f| {
+        f.kind = Kind::WorkerOutcomeUnknown;
+        f.actual_model = value["model"].as_str().map(str::to_owned);
+        if value["usage"].is_object() { f.usage = Some(Box::new(value["usage"].clone())); }
+        f
+    })?;
+    crate::inference::chat_json(value)
 }
 
 fn key_path() -> PathBuf {
@@ -422,5 +521,62 @@ mod fixture {
         Some(Ok(
             json!({"choices":[{"message":{"content":"OK"}}],"usage":{"opencode":{"billing_source":"go"}}}),
         ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn go_sse_relays_before_finish_and_rejects_paid_usage() {
+    use crate::inference::{self, Response};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    for paid in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, wait) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n{}") {
+                let n = socket.read(&mut buffer).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buffer[..n]);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            let frame = json!({"model":"go-fixture","choices":[{"delta":{"content":"first"}}]});
+            write!(socket, "data: {frame}\n\n").unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            let frame = json!({"model":"go-fixture","choices":[{"finish_reason":"stop"}],
+                "usage":{"total_tokens":7,"opencode":{"billing_source":if paid { "balance" } else { "go" }}}});
+            write!(socket, "data: {frame}\n\ndata: [DONE]\n\n").unwrap();
+        });
+        let Response::Sse(mut stream) = inference::post_sse(&Request::new(&url, 30.0), &json!({}), 3).unwrap() else {
+            panic!("expected SSE")
+        };
+        let mut observed = Vec::new();
+        let result = relay_inference(&mut stream, &mut |frame| {
+            if observed.is_empty() {
+                assert_eq!(frame["choices"][0]["delta"]["content"], "first");
+                release.send(()).unwrap();
+            }
+            observed.push(frame);
+            Ok(())
+        });
+        server.join().unwrap();
+        if paid {
+            let e = result.unwrap_err();
+            assert_eq!(e.kind, Kind::WorkerOutcomeUnknown);
+            assert_eq!(e.actual_model.as_deref(), Some("go-fixture"));
+            assert_eq!(e.usage.unwrap()["total_tokens"], 7);
+            assert_eq!(observed.len(), 1);
+        } else {
+            result.unwrap();
+            assert_eq!(observed.len(), 2);
+            assert_eq!(observed[1]["usage"]["total_tokens"], 7);
+        }
     }
 }

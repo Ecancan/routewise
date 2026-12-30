@@ -26,8 +26,7 @@ const KEYS = [
   'premium_enabled',
   'allow_delegation',
   'fallback_free_only',
-  'codex_first_seconds',
-  'codex_idle_seconds',
+  'inference_timeout_seconds',
   'minimum_openrouter_balance_usd',
 ] as const satisfies readonly (keyof RouterConfig)[]
 
@@ -56,17 +55,16 @@ export function RoutingPage() {
   const subscription = list(draft.routes.subscription)
   const budget = list(draft.routes.budget)
   const premium = list(draft.routes.premium)
-  const first = draft.codex_first_seconds ?? 180
-  const idle = draft.codex_idle_seconds ?? 90
-  const invalid = [first, idle].some(v => !Number.isInteger(v) || v < 1 || v > 300)
-    ? 'Use whole seconds from 1 to 300 for Codex timeouts'
-    : !MODEL_RE.test(draft.decision_model)
+  const timeout = draft.inference_timeout_seconds ?? 120
+  const timeoutError = !Number.isInteger(timeout) || timeout < 1 || timeout > 300
+    ? 'Enter a whole number from 1 to 300' : null
+  const invalid = timeoutError ?? (!MODEL_RE.test(draft.decision_model)
     ? 'Decision model id is not valid'
     : !candidatesValid([...backends, ...budget, ...premium])
       ? 'Fix the highlighted model ids'
       : draft.min_confidence < 0 || draft.min_confidence > 1
         ? 'Minimum confidence is between 0 and 1'
-        : null
+        : null)
 
   return (
     <>
@@ -225,15 +223,10 @@ export function RoutingPage() {
           )
         })}
 
-        <Panel title="Codex timeouts" description="Native Codex waits for the first text, then limits gaps between updates. Each turn has a 300-second limit.">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="First output (seconds)">
-              {(id) => <NumberInput id={id} integer min={1} max={300} value={first} onChange={(v) => set('codex_first_seconds', v ?? 0)} />}
-            </Field>
-            <Field label="Stream idle (seconds)">
-              {(id) => <NumberInput id={id} integer min={1} max={300} value={idle} onChange={(v) => set('codex_idle_seconds', v ?? 0)} />}
-            </Field>
-          </div>
+        <Panel title="Inference timeout" description="Applies to every provider: the wait for the first meaningful response, then the maximum gap between progress updates. This is not a limit on total streaming time.">
+          <Field label="Inference timeout (seconds)" hint="1–300 seconds. Default: 120. Connection setup has a separate limit." error={timeoutError} className="max-w-xs">
+            {(id, describedBy) => <NumberInput id={id} integer strict min={1} max={300} value={timeout} aria-describedby={describedBy} onChange={(v) => set('inference_timeout_seconds', v ?? Number.NaN)} />}
+          </Field>
         </Panel>
 
         <Panel title="OpenRouter balance floor" description="Below this balance the paid OpenRouter routes are skipped">

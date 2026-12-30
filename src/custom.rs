@@ -285,17 +285,9 @@ pub fn complete(cfg: &Value, id: &str, model: &str, body: &Value) -> Result<Valu
     payload.remove("stream_options");
     let url = format!("{}/chat/completions", base);
     let key = credentials::custom_key(id);
-    let result = request(&url, COMPLETE_TIMEOUT, &key)
-        .post_json(&Value::Object(payload))
-        .map_err(|f| upstream_error(&name, f))?;
-    if !util::get(&result, "choices").as_array().is_some_and(|c| !c.is_empty()) {
-        return Err(Failure::new(
-            "CustomApiError",
-            Kind::Other,
-            format!("{} returned no completion choices", name),
-        ));
-    }
-    Ok(result)
+    let result = crate::inference::post_json(&request(&url, COMPLETE_TIMEOUT, &key),
+        &Value::Object(payload), crate::inference::seconds(cfg))?;
+    crate::inference::chat_json(result)
 }
 
 // ------------------------------------------------------------------ matrix

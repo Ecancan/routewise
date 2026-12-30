@@ -54,6 +54,14 @@ fn bare_model<'a>(model: &'a str, vendor: &str) -> &'a str {
 /// Buffered Chat Completions call to an OpenAI-compatible endpoint (OpenAI, OpenRouter)
 /// with the caller's own API key.
 pub fn chat_complete(api: Api, body: &Value, model: &str) -> Result<Value, Failure> {
+    chat_round_trip(api, body, model, None)
+}
+
+pub fn chat_inference(api: Api, body: &Value, model: &str, seconds: u64) -> Result<Value, Failure> {
+    chat_round_trip(api, body, model, Some(seconds))
+}
+
+fn chat_round_trip(api: Api, body: &Value, model: &str, seconds: Option<u64>) -> Result<Value, Failure> {
     let key = require_key(api)?;
     let mut payload = body.as_object().cloned().unwrap_or_default();
     let model = if api == Api::OpenAi { bare_model(model, "openai") } else { model };
@@ -65,11 +73,12 @@ pub fn chat_complete(api: Api, body: &Value, model: &str) -> Result<Value, Failu
         payload.entry("max_completion_tokens").or_insert(limit);
     }
     let url = format!("{}/chat/completions", credentials::base_url(api));
-    let result = Request::new(&url, TIMEOUT)
-        .bearer(&key)
-        .no_redirects()
-        .post_json(&Value::Object(payload))
-        .map_err(|f| api_error(api, f))?;
+    let req = Request::new(&url, TIMEOUT).bearer(&key).no_redirects();
+    let payload = Value::Object(payload);
+    if let Some(seconds) = seconds {
+        return crate::inference::chat_json(crate::inference::post_json(&req, &payload, seconds)?);
+    }
+    let result = req.post_json(&payload).map_err(|f| api_error(api, f))?;
     let ok = util::get(&result, "choices")
         .as_array()
         .is_some_and(|c| !c.is_empty());
@@ -349,20 +358,29 @@ fn anthropic_request<'a>(url: &'a str, key: &str) -> Request<'a> {
 
 /// Buffered Messages API call with the caller's own Anthropic API key.
 pub fn anthropic_complete(body: &Value, model: &str) -> Result<Value, Failure> {
-    anthropic_round_trip(body, model, false)
+    anthropic_round_trip(body, model, false, None)
 }
 
 pub fn anthropic_complete_exact(body: &Value, model: &str) -> Result<Value, Failure> {
-    anthropic_round_trip(body, model, true)
+    anthropic_round_trip(body, model, true, None)
 }
 
-fn anthropic_round_trip(body: &Value, model: &str, exact: bool) -> Result<Value, Failure> {
+pub fn anthropic_inference(body: &Value, model: &str, exact: bool, seconds: u64) -> Result<Value, Failure> {
+    anthropic_round_trip(body, model, exact, Some(seconds))
+}
+
+fn anthropic_round_trip(body: &Value, model: &str, exact: bool, seconds: Option<u64>) -> Result<Value, Failure> {
     let key = require_key(Api::Anthropic)?;
     let url = format!("{}/v1/messages", credentials::base_url(Api::Anthropic));
-    let resp = anthropic_request(&url, &key)
-        .post_json(&to_anthropic_request(body, model))
-        .map_err(|f| api_error(Api::Anthropic, f))?;
-    let mut result = from_anthropic_response(&resp, model)?;
+    let req = anthropic_request(&url, &key);
+    let payload = to_anthropic_request(body, model);
+    let resp = match seconds {
+        Some(seconds) => crate::inference::post_json(&req, &payload, seconds)?,
+        None => req.post_json(&payload).map_err(|f| api_error(Api::Anthropic, f))?,
+    };
+    let mut result = from_anthropic_response(&resp, model).map_err(|f| {
+        if seconds.is_some() { f.with_safe("incomplete_response", "") } else { f }
+    })?;
     if exact {
         result["model"] = resp["model"].clone();
     }

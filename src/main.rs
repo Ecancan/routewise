@@ -31,6 +31,7 @@ mod go;
 mod compaction;
 mod handoff;
 mod http;
+mod inference;
 mod install;
 mod ledger;
 mod live_events;

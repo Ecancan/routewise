@@ -735,7 +735,7 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
     let budget = Duration::from_secs_f64(timeout);
     let deadline = Some(Instant::now() + budget);
     let timed_out = || {
-        worker_error(format!("claude worker timed out after {}s", timeout as i64), 504)
+        worker_error("Claude worker timed out", 504)
     };
     // Check the subscription with an isolated, tool-free prompt before the user's
     // job is started. Only an explicit billing rejection is safe to fail over:
@@ -771,10 +771,43 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
         env: Some(env),
         timeout: budget,
     };
+    let clock = Arc::new(Mutex::new(crate::inference::Clock::new(crate::inference::seconds(cfg))));
+    let callback_clock = Arc::clone(&clock);
+    let observed_model = Arc::new(Mutex::new(None));
+    let callback_model = Arc::clone(&observed_model);
     let started = std::cell::Cell::new(false);
-    let outcome = proc::run_live_with_start(spec, deadline, || started.set(true), move |line, deadline| {
+    let outcome = proc::run_live_with_start(spec, deadline, Some(clock), || started.set(true), move |line, deadline| {
         let Ok(event) = serde_json::from_str::<Value>(line) else { return };
         observed.lock().unwrap_or_else(|e| e.into_inner()).observe(&event);
+        let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+        let block = |v: &Value| match v["type"].as_str() {
+            Some("text") => nonempty(&v["text"]),
+            Some("thinking") => nonempty(&v["thinking"]),
+            Some("tool_use" | "server_tool_use") => nonempty(&v["name"]),
+            _ => false,
+        };
+        let inner = &event["event"];
+        let meaningful = match event["type"].as_str() {
+            Some("assistant") => event["message"]["content"].as_array().is_some_and(|xs| xs.iter().any(block)),
+            Some("user") => event["tool_use_result"].is_object(),
+            Some("result") => nonempty(&event["result"]),
+            Some("stream_event") => match inner["type"].as_str() {
+                Some("content_block_start") => block(&inner["content_block"]),
+                Some("content_block_delta") => ["text", "thinking", "partial_json"].iter()
+                    .any(|key| nonempty(&inner["delta"][*key])),
+                _ => false,
+            },
+            _ => false,
+        };
+        if meaningful {
+            let mut clock = callback_clock.lock().unwrap_or_else(|e| e.into_inner());
+            if Instant::now() < deadline {
+                clock.mark();
+            }
+        }
+        if let Some(m) = event["message"]["model"].as_str().filter(|m| !m.is_empty()) {
+            *callback_model.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.to_owned());
+        }
         if let Some(ev) = live_event(&event, &mut pending) {
             crate::client_progress::with(progress.clone(), || {
                 live_events::with_context(turn.clone(), || live_events::emit_until(&stream_sid, "claude-code", "stream", ev, Some(deadline)));
@@ -789,8 +822,16 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
     }
     let out = match outcome {
         Ok(o) => o,
-        Err(proc::RunError::Timeout) => {
-            return Err(timed_out().with_usage(finish()));
+        Err(error @ (proc::RunError::Timeout | proc::RunError::ProgressTimeout(_) | proc::RunError::Wait)) => {
+            let mut result = match error {
+                proc::RunError::Timeout => timed_out().with_safe("timeout", crate::inference::timeout(
+                    crate::inference::Phase::OperationalCap, budget.as_secs(),
+                ).safe.unwrap().1),
+                proc::RunError::ProgressTimeout(clock) => timed_out().with_safe("timeout", clock.failure().safe.unwrap().1),
+                _ => worker_error("Claude worker status unavailable", 502),
+            }.with_usage(finish());
+            result.actual_model = observed_model.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            return Err(result);
         }
         Err(proc::RunError::Spawn(e)) => {
             let name = if e.kind() == std::io::ErrorKind::NotFound {
@@ -826,6 +867,15 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
         let detail = failure_summary(out.code, &data, &out.stderr, code, limits.as_ref());
         let mut err =
             worker_error(format!("claude worker failed (status {})", code), code).with_detail(detail);
+        err.safe = if matches!(code, 401 | 403 | 429 | 402) {
+            crate::inference::status(code).safe
+        } else if result_text.is_none() {
+            Some(("incomplete_response", String::new()))
+        } else {
+            crate::inference::status(code).safe
+        };
+        err.actual_model = data["_execution_model"].as_str().map(str::to_owned)
+            .or_else(|| observed_model.lock().unwrap_or_else(|e| e.into_inner()).clone());
         if code == 429 {
             // Bench the plan until Claude's own reset, not a fixed default.
             let text = format!("{} {}", result_s, out.stderr);

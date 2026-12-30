@@ -68,6 +68,11 @@ fn failed() -> Failure {
     )
 }
 pub fn complete(path: &str, b: &Value, model: &str) -> Result<Value, Failure> {
+    complete_inference(path, b, model, crate::inference::DEFAULT)
+}
+
+pub fn complete_inference(path: &str, b: &Value, model: &str, seconds: u64) -> Result<Value, Failure> {
+    enum Event { Prompt, Text, End(Result<Value, Failure>) }
     let cwd = std::env::current_dir().map_err(|_| failed())?;
     let mut cmd = Command::new(path);
     #[cfg(unix)]
@@ -98,6 +103,7 @@ pub fn complete(path: &str, b: &Value, model: &str) -> Result<Value, Failure> {
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap().take(16 * 1024 * 1024));
     let model = model.to_owned();
+    let observed_model = model.clone();
     let messages = b["messages"].clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -117,7 +123,7 @@ pub fn complete(path: &str, b: &Value, model: &str) -> Result<Value, Failure> {
                         if output.read_line(&mut line).map_err(|_| failed())? == 0 {
                             return Err(failed());
                         }
-                        let v: Value = serde_json::from_str(&line).map_err(|_| failed())?;
+                        let v: Value = serde_json::from_str(&line).map_err(|_| failed().with_safe("invalid_json", ""))?;
                         if v["jsonrpc"] != "2.0" {
                             return Err(failed());
                         }
@@ -131,7 +137,11 @@ pub fn complete(path: &str, b: &Value, model: &str) -> Result<Value, Failure> {
                                 && v["params"]["sessionId"] == session
                                 && u["sessionUpdate"] == "agent_message_chunk"
                             {
-                                text.push_str(u["content"]["text"].as_str().ok_or_else(failed)?);
+                                let delta = u["content"]["text"].as_str().ok_or_else(failed)?;
+                                if !delta.is_empty() {
+                                    text.push_str(delta);
+                                    tx.send(Event::Text).map_err(|_| failed())?;
+                                }
                             }
                             continue;
                         }
@@ -183,6 +193,7 @@ pub fn complete(path: &str, b: &Value, model: &str) -> Result<Value, Failure> {
                 "Answer the last user turn of this JSON conversation. Do not use tools.\n{}",
                 messages
             );
+            tx.send(Event::Prompt).map_err(|_| failed())?;
             let result = rpc(
                 4,
                 "session/prompt",
@@ -197,16 +208,36 @@ pub fn complete(path: &str, b: &Value, model: &str) -> Result<Value, Failure> {
             )
         };
         let mut run = run;
-        let _ = tx.send(run());
+        let _ = tx.send(Event::End(run()));
     });
-    let result = rx.recv_timeout(Duration::from_secs(180));
+    let setup = std::time::Instant::now() + Duration::from_secs(30);
+    let mut clock: Option<crate::inference::Clock> = None;
+    let mut result = loop {
+        use std::sync::mpsc::RecvTimeoutError;
+        let deadline = clock.map(|c| c.deadline()).unwrap_or(setup);
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        let event = rx.recv_timeout(wait);
+        match if std::time::Instant::now() >= deadline { Err(RecvTimeoutError::Timeout) } else { event } {
+            Ok(Event::Prompt) => clock = Some(crate::inference::Clock::new(seconds)),
+            Ok(Event::Text) => { if let Some(c) = &mut clock { c.mark(); } }
+            Ok(Event::End(result)) => break result,
+            Err(RecvTimeoutError::Disconnected) => break Err(failed().with_safe("network", "")),
+            Err(RecvTimeoutError::Timeout) => {
+                let timeout = clock.map(|c| c.failure()).unwrap_or_else(|| crate::inference::timeout(crate::inference::Phase::Connect, 30));
+                break Err(failed().with_status(Some(504)).with_safe("timeout", timeout.safe.unwrap().1));
+            }
+        }
+    };
     #[cfg(unix)]
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     let _ = child.kill();
     let _ = child.wait();
-    result.unwrap_or_else(|_| Err(failed()))
+    if let Err(f) = &mut result {
+        if clock.is_some() { f.actual_model = Some(observed_model); }
+    }
+    result
 }
 #[test]
 fn acp_adapter_turn() {

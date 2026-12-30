@@ -140,6 +140,28 @@ it('shows Fixed routes for the legacy configuration value', async () => {
   expect(await screen.findByRole('heading', { name: 'Fixed routes' })).toBeVisible()
 })
 
+it('validates and saves one shared inference timeout, without writing Codex overrides', async () => {
+  const api = fixture()
+  api.allow()
+  show(RoutingPage)
+  const input = await screen.findByLabelText('Inference timeout (seconds)')
+  expect(input).toHaveValue('120')
+  expect(screen.queryByText('Codex timeouts')).not.toBeInTheDocument()
+  for (const value of ['0', '301', '1.5', '', '1e2', 'not a number']) {
+    fireEvent.change(input, { target: { value } })
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled()
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+  }
+  expect(api.writes).toHaveLength(0)
+  fireEvent.change(input, { target: { value: '300' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await outcome('Saved')
+  expect(api.writes).toHaveLength(1)
+  expect(api.writes[0].body).toHaveProperty('inference_timeout_seconds', 300)
+  expect(api.writes[0].body).not.toHaveProperty('codex_first_seconds')
+  expect(api.writes[0].body).not.toHaveProperty('codex_idle_seconds')
+})
+
 it.each([
   { Page: RoutingPage, key: 'simple_economy', label: 'Simple requests', role: 'switch' },
   { Page: RoutingPage, key: 'simple_reset_affinity', label: 'Reconsider previous model', role: 'switch' },

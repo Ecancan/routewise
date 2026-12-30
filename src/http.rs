@@ -34,6 +34,9 @@ pub struct Failure {
     pub detail: Option<String>,
     pub upstream_message: Option<String>,
     pub retry_after: Option<String>,
+    /// Safe ledger classification and detail, independent of replay policy.
+    pub safe: Option<(&'static str, String)>,
+    pub actual_model: Option<String>,
     /// Normalized counters already reported before a worker failed.
     pub usage: Option<Box<Value>>,
 }
@@ -49,6 +52,8 @@ impl Failure {
             upstream_message: None,
             retry_after: None,
             usage: None,
+            safe: None,
+            actual_model: None,
         }
     }
 
@@ -81,6 +86,11 @@ impl Failure {
 
     pub fn is_value(&self) -> bool {
         self.kind == Kind::Value
+    }
+
+    pub fn with_safe(mut self, class: &'static str, detail: impl Into<String>) -> Self {
+        self.safe = Some((class, detail.into()));
+        self
     }
 }
 
@@ -154,6 +164,8 @@ fn status_failure(code: u16, resp: ureq::Response) -> Failure {
         upstream_message: upstream.filter(|s| !s.is_empty()),
         retry_after,
         usage: None,
+        safe: None,
+        actual_model: None,
     }
 }
 

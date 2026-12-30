@@ -11,7 +11,7 @@ use crate::{
     custom, go, pool, util,
 };
 use serde_json::{json, Value};
-use std::io::{BufRead, Read};
+use crate::inference::{self, Response};
 use std::time::Instant;
 
 const FIELDS: &[&str] = &[
@@ -118,73 +118,21 @@ fn write(sink: &Sink, data: Vec<u8>) -> Result<(), Failure> {
         .map_err(|_| Failure::new("BrokenPipeError", Kind::Connection, "client disconnected"))
 }
 
-/// Relay single or multiline SSE events, not raw diagnostic frames. Truncation is
-/// an error even if the upstream had already sent some content or finish_reason.
-fn relay(
-    reader: impl BufRead,
-    target: &Target,
-    sink: &Sink,
-    actual: &mut String,
-    usage: &mut Option<Value>,
+// Only validated upstream events enter the exact-model client stream.
+fn relay_frame(
+    mut frame: Value, expected: &str, id: &str, sink: &Sink,
+    actual: &mut String, usage: &mut Option<Value>,
 ) -> Result<(), Failure> {
-    let mut reader = reader;
-    let mut line = Vec::new();
-    let mut data = Vec::new();
-    let mut saw_choice = false;
-    loop {
-        const MAX_EVENT: usize = 2 * 1024 * 1024;
-        line.clear();
-        if (&mut reader)
-            .take(MAX_EVENT as u64)
-            .read_until(b'\n', &mut line)
-            .map_err(crate::http::stream_failure)?
-            == 0
-        {
-            return Err(Failure::runtime("Incomplete upstream stream"));
-        }
-        if line.len() >= MAX_EVENT {
-            return Err(Failure::runtime("Oversized upstream event"));
-        }
-        let line = line.strip_suffix(b"\n").unwrap_or(&line);
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if let Some(data_line) = line.strip_prefix(b"data:") {
-            if !data.is_empty() {
-                data.push(b'\n');
-            }
-            data.extend_from_slice(data_line.strip_prefix(b" ").unwrap_or(data_line));
-            if data.len() >= MAX_EVENT {
-                return Err(Failure::runtime("Oversized upstream event"));
-            }
-        } else if line.is_empty() && !data.is_empty() {
-            if data == b"[DONE]" {
-                return if saw_choice {
-                    Ok(())
-                } else {
-                    Err(Failure::runtime("Empty upstream stream"))
-                };
-            }
-            let mut frame: Value = serde_json::from_slice(&data)
-                .map_err(|_| Failure::runtime("Invalid upstream event"))?;
-            data.clear();
-            if frame["usage"].is_object() {
-                *usage = Some(frame["usage"].clone());
-            }
-            if !frame["error"].is_null() || !frame["choices"].is_array() {
-                return Err(Failure::runtime("Upstream stream error"));
-            }
-            let has_choice = frame["choices"].as_array().is_some_and(|c| !c.is_empty());
-            if has_choice && frame["model"].as_str().filter(|v| !v.is_empty()).is_none() {
-                return Err(Failure::runtime("Missing upstream model identity"));
-            }
-            observe_model(&target.model, &frame["model"], actual)?;
-            saw_choice |= has_choice;
-            frame["model"] = json!(target.id);
-            frame["object"] = json!("chat.completion.chunk");
-            write(sink, sse_line(&frame))?;
-        } else if line.first() == Some(&b':') {
-            write(sink, b": keep-alive\n\n".to_vec())?;
-        }
+    if frame["usage"].is_object() { *usage = Some(frame["usage"].clone()); }
+    let Some(choices) = frame["choices"].as_array() else { return Ok(()); };
+    if !choices.is_empty() && frame["model"].as_str().is_none_or(str::is_empty) {
+        return Err(inference::incomplete());
     }
+    observe_model(expected, &frame["model"], actual)?;
+    frame["model"] = json!(id);
+    frame["object"] = json!("chat.completion.chunk");
+    sink.open_sse(200);
+    write(sink, sse_line(&frame))
 }
 
 struct Attempt<'a> {
@@ -206,6 +154,7 @@ impl Attempt<'_> {
         let target = self.target;
         let (model, provider) = (target.model.as_str(), target.provider.as_str());
         let mut expected = model;
+        let seconds = inference::seconds(self.cfg);
         let payload = match target.transport {
             Transport::OpenAi | Transport::OpenRouter | Transport::Custom => {
                 let (base, key) = match target.transport {
@@ -261,16 +210,19 @@ impl Attempt<'_> {
                 };
                 if self.stream {
                     self.body["stream_options"] = json!({"include_usage": true});
-                    let (status, reader) = req.post_stream(&self.body)?;
-                    self.sink.open_sse(status);
-                    relay(reader, target, self.sink, actual, usage)?;
-                    return Ok(None);
+                    match inference::post_sse(&req, &self.body, seconds)? {
+                        Response::Json(value) => value,
+                        Response::Sse(mut stream) => {
+                            while let Some(frame) = stream.next_event()? {
+                        relay_frame(frame, model, &target.id, self.sink, actual, usage)?;
+                            }
+                            return Ok(None);
+                        }
+                    }
+                } else {
+                    self.body.as_object_mut().expect("request object").remove("stream_options");
+                    inference::post_json(&req, &self.body, seconds)?
                 }
-                self.body
-                    .as_object_mut()
-                    .expect("request object")
-                    .remove("stream_options");
-                req.post_json(&self.body)?
             }
             Transport::Codex | Transport::ClaudeCode => {
                 let claude = matches!(target.transport, Transport::ClaudeCode);
@@ -280,20 +232,27 @@ impl Attempt<'_> {
                     "openai-codex"
                 };
                 if let Some(path) = crate::acp::select(self.cfg, key, &self.body)? {
-                    crate::acp::complete(&path, &self.body, model)?
+                    crate::acp::complete_inference(&path, &self.body, model, seconds)?
                 } else if claude {
                     claude_worker::complete_exact(&self.body, model, &turn.sid, self.cfg)?
                 } else {
-                    codex::complete_exact(&self.body, model, &turn.sid)?
+                    codex::complete_inference(&self.body, model, &turn.sid, true, seconds)?
                 }
             }
             Transport::Go => {
                 expected = model.strip_prefix("opencode-go/").unwrap_or(model);
-                go::complete_exact(&self.body, expected)?
+                if self.stream {
+                    let Some(value) = go::stream_inference(&self.body, expected, seconds, |frame| {
+                        relay_frame(frame, expected, &target.id, self.sink, actual, usage)
+                    })? else { return Ok(None); };
+                    value
+                } else {
+                    go::complete_inference(&self.body, expected, seconds)?
+                }
             }
             Transport::AnthropicApi => {
                 expected = model.strip_prefix("anthropic/").unwrap_or(model);
-                apikey::anthropic_complete_exact(&self.body, model)?
+                apikey::anthropic_inference(&self.body, model, true, seconds)?
             }
         };
         let observed = if matches!(target.transport, Transport::ClaudeCode) {
@@ -956,6 +915,7 @@ pub(crate) fn chat(
                 .or_else(|| failure.and_then(|e| e.usage.as_deref())),
             basis,
             failure.map(|e| {
+                if let Some(("timeout", detail)) = &e.safe { return ("timeout", detail.clone()); }
                 let class = if sink.sse_open() {
                     "stream_interrupted"
                 } else {

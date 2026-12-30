@@ -104,18 +104,23 @@ impl Server {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        self.request_inner(method, params, None)
+    }
+
+    fn request_inner(&mut self, method: &str, params: Value, mut clock: Option<&mut crate::inference::Clock>) -> Result<Value, Failure> {
         let rid = util::hex(&util::random_bytes(8));
         self.send(&json!({"id": rid, "method": method, "params": params}))?;
         loop {
-            let recv = match self.events.recv_timeout(Duration::from_secs(30)) {
+            let remaining = clock.as_deref().map(|c| c.deadline().saturating_duration_since(Instant::now())).unwrap_or(Duration::from_secs(30));
+            let recv = match if remaining.is_zero() { Err(RecvTimeoutError::Timeout) } else { self.events.recv_timeout(remaining) } {
                 Ok(v) => v,
                 Err(RecvTimeoutError::Disconnected) if self.pre_ack.iter().any(|event| {
                     (event["method"] == "error" && !transport_error(&event["params"]["error"]))
                         || matches!(event["method"].as_str(), Some("thread/tokenUsage/updated" | "turn/completed"))
                         || event["method"].as_str().is_some_and(|m| m.starts_with("item/"))
-                }) => return Err(Failure::new("ConnectionError", Kind::Connection, "Codex stream interrupted")),
+                }) => return Err(crate::inference::network()),
                 Err(RecvTimeoutError::Disconnected) => return Err(disconnected()),
-                Err(RecvTimeoutError::Timeout) => return Err(Failure::timeout(format!("{} timed out", method))),
+                Err(RecvTimeoutError::Timeout) => return Err(clock.as_deref().map(|c| c.failure()).unwrap_or_else(|| Failure::timeout(format!("{} timed out", method)))),
             };
             if recv.get("id").and_then(Value::as_str) == Some(rid.as_str()) {
                 if let Some(err) = recv.get("error") {
@@ -124,19 +129,22 @@ impl Server {
                 return Ok(recv.get("result").cloned().unwrap_or_else(|| json!({})));
             }
             if method == "turn/start" && recv.get("method").is_some() {
+                if let Some(c) = clock.as_deref_mut() {
+                    if codex_progress(recv["method"].as_str().unwrap_or(""), &recv["params"]) { c.mark(); }
+                }
                 self.pre_ack.push_back(recv);
             }
         }
     }
 
     /// Run the turn until it completes or the model calls a dynamic tool.
-    fn wait_turn(&mut self, sid: &str, turn_id: &str) -> Result<TurnResult, Failure> {
+    fn wait_turn(&mut self, sid: &str, turn_id: &str, mut clock: Option<crate::inference::Clock>) -> Result<TurnResult, Failure> {
         let mut out = TurnResult {
             completed: None,
             tool_calls: Vec::new(),
             answer: Answer::default(),
         };
-        let cfg = crate::router::read_config(None)?;
+        let cfg = if clock.is_none() { crate::router::read_config(None)? } else { Value::Null };
         let seconds = |key: &str, default| cfg[key].as_u64().filter(|n| (1..=300).contains(n)).unwrap_or(default) as f64;
         let first = seconds("codex_first_seconds", 180);
         let idle = seconds("codex_idle_seconds", 90);
@@ -147,9 +155,11 @@ impl Server {
         let mut last_method = String::from("None");
         loop {
             let elapsed = start.elapsed().as_secs_f64();
-            let remaining = TURN_DEADLINE - elapsed;
+            let remaining = if clock.is_some() { f64::INFINITY } else { TURN_DEADLINE - elapsed };
             let wait = if !out.tool_calls.is_empty() {
                 0.5
+            } else if let Some(c) = clock {
+                c.deadline().saturating_duration_since(Instant::now()).as_secs_f64()
             } else if let Some(at) = progress {
                 idle - (elapsed - at)
             } else {
@@ -174,8 +184,13 @@ impl Server {
                         return Err(if retry_safe && progress.is_none() && !has_counts(&self.usage) {
                             disconnected()
                         } else {
-                            Failure::new("ConnectionError", Kind::Connection, "Codex stream interrupted")
+                            crate::inference::network()
                         });
+                    }
+                    if let Some(c) = clock {
+                        let failure = c.failure();
+                        warn!(LOG, "codex wait_turn timeout: {}", failure.safe.as_ref().map(|(_, d)| d.as_str()).unwrap_or("timeout"));
+                        return Err(failure);
                     }
                     let why = if elapsed >= TURN_DEADLINE {
                         format!("turn deadline {:.0}s reached", TURN_DEADLINE)
@@ -222,13 +237,9 @@ impl Server {
                 continue;
             }
             // Metadata is not output and must not extend either timer.
-            let text = match method.as_str() {
-                "item/agentMessage/delta" => params["delta"].as_str(),
-                "item/completed" if params["item"]["type"] == "agentMessage" => params["item"]["text"].as_str(),
-                _ => None,
-            };
-            if text.is_some_and(|s| !s.is_empty()) {
+            if codex_progress(&method, &params) {
                 progress = Some(start.elapsed().as_secs_f64());
+                if let Some(c) = &mut clock { c.mark(); }
             }
             if (method == "error" && !transport_error(&params["error"]))
                 || method == "item/tool/call" || method == "thread/tokenUsage/updated"
@@ -301,6 +312,16 @@ impl Drop for Server {
     }
 }
 
+fn codex_progress(method: &str, params: &Value) -> bool {
+    let text = match method {
+        "item/agentMessage/delta" => params["delta"].as_str(),
+        "item/completed" if params["item"]["type"] == "agentMessage" => params["item"]["text"].as_str(),
+        "item/tool/call" => return true,
+        _ => None,
+    };
+    text.is_some_and(|s| !s.is_empty())
+}
+
 struct TurnResult {
     completed: Option<Value>,
     tool_calls: Vec<Value>,
@@ -368,24 +389,28 @@ fn normalize(sources: &[&Value]) -> Value {
 
 /// Return an OpenAI ChatCompletion dict for the request (buffered, never streamed).
 pub fn complete(body: &Value, model: &str, sid: &str) -> Result<Value, Failure> {
-    complete_inner(body, model, sid, false)
+    complete_inner(body, model, sid, false, None)
 }
 
 pub fn complete_exact(body: &Value, model: &str, sid: &str) -> Result<Value, Failure> {
-    complete_inner(body, model, sid, true)
+    complete_inner(body, model, sid, true, None)
 }
 
-fn complete_inner(body: &Value, model: &str, sid: &str, exact: bool) -> Result<Value, Failure> {
-    match attempt(body, model, sid, exact) {
+pub fn complete_inference(body: &Value, model: &str, sid: &str, exact: bool, seconds: u64) -> Result<Value, Failure> {
+    complete_inner(body, model, sid, exact, Some(seconds))
+}
+
+fn complete_inner(body: &Value, model: &str, sid: &str, exact: bool, seconds: Option<u64>) -> Result<Value, Failure> {
+    match attempt(body, model, sid, exact, seconds) {
         Err(e) if e.type_name == PRE_OUTPUT => {
             warn!(LOG, "Codex disconnected before output; retrying once");
-            attempt(body, model, sid, exact)
+            attempt(body, model, sid, exact, seconds)
         }
         result => result,
     }
 }
 
-fn attempt(body: &Value, model: &str, sid: &str, exact: bool) -> Result<Value, Failure> {
+fn attempt(body: &Value, model: &str, sid: &str, exact: bool, seconds: Option<u64>) -> Result<Value, Failure> {
     ensure_codex_available()?;
     let mut server = Server::start()?;
     server.initialize()?;
@@ -430,7 +455,8 @@ fn attempt(body: &Value, model: &str, sid: &str, exact: bool) -> Result<Value, F
             json!({"threadId": thread_id, "items": history}),
         )?;
     }
-    let turn = server.request(
+    let mut clock = seconds.map(crate::inference::Clock::new);
+    let turn = server.request_inner(
         "turn/start",
         json!({
             "threadId": thread_id,
@@ -440,14 +466,25 @@ fn attempt(body: &Value, model: &str, sid: &str, exact: bool) -> Result<Value, F
             "temperature": util::get(body, "temperature"),
             "topP": util::get(body, "top_p"),
         }),
-    )?;
+        clock.as_mut(),
+    ).map_err(|mut f| {
+        f.actual_model = selected_model.as_str().map(str::to_owned);
+        if let Some(usage) = server.pre_ack.iter().rev().find_map(|v| {
+            (v["method"] == "thread/tokenUsage/updated").then(|| v.pointer("/params/tokenUsage")).flatten()
+        }) {
+            f = f.with_usage(turn_usage(usage, &Value::Null));
+        }
+        if let Some(("timeout", detail)) = &f.safe { warn!(LOG, "codex wait_turn timeout: {}", detail); }
+        f
+    })?;
     let turn_id = turn
         .pointer("/turn/id")
         .and_then(Value::as_str)
         .ok_or_else(|| Failure::new("KeyError", Kind::Other, "'turn'"))?;
     // Use the acknowledged start: turn/started can arrive before the RPC response.
     live_events::codex(sid, "turn_start", json!({}));
-    let reply = finish_turn(&mut server, sid, turn_id, selected_model);
+    let reply = finish_turn(&mut server, sid, turn_id, selected_model.clone(), clock)
+        .map_err(|mut f| { f.actual_model = selected_model.as_str().map(str::to_owned); f });
     live_events::codex(sid, if reply.is_ok() { "done" } else { "error" }, json!({}));
     reply
 }
@@ -457,8 +494,9 @@ fn finish_turn(
     sid: &str,
     turn_id: &str,
     selected_model: Value,
+    clock: Option<crate::inference::Clock>,
 ) -> Result<Value, Failure> {
-    let mut result = server.wait_turn(sid, turn_id)
+    let mut result = server.wait_turn(sid, turn_id, clock)
         .map_err(|e| e.with_usage(turn_usage(&server.usage, &Value::Null)))?;
     let completed = result.completed.as_ref().unwrap_or(&Value::Null);
     if result.completed.is_some() && completed["turn"]["id"] != turn_id {

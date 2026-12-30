@@ -209,8 +209,7 @@ export interface RouterConfig {
   allow_delegation?: boolean
   premium_enabled: boolean
   fallback_free_only?: boolean
-  codex_first_seconds?: number
-  codex_idle_seconds?: number
+  inference_timeout_seconds?: number
   minimum_openrouter_balance_usd: number
   model_selection?: Record<string, SelectionPolicy>
   routes: Record<string, RouteValue>
