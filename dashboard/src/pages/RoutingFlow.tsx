@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState } from 'react'
-import { Background, Controls, Handle, MarkerType, Position, ReactFlow, type Node, type NodeProps } from '@xyflow/react'
+import { Background, Controls, Handle, MarkerType, Position, ReactFlow, type Edge, type Node, type NodeProps } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { ApiError, call } from '@/api/client'
@@ -11,24 +11,8 @@ import { usePolling } from '@/state/usePolling'
 
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 
-type Answer = { choice: string; confidence: number }
-type FlowEvent = {
-  pick?: Answer & { threshold: number; options: string[]; total: number }
-  kind: string; at: number; provider?: string; model?: string; status?: string; route?: string; reason?: string
-}
-type Trace = {
-  id: string; started: number; finished?: number | null; status: string; requested: string
-  harness?: string; machine?: string; agent?: string; source?: string; role?: string
-  route?: string; decisions: string[]; provider?: string; selected?: string; actual?: string
-  attempts: {provider: string; selected?: string; model: string; status: string}[]
-  events?: FlowEvent[]
-  event_evictions?: number
-  input?: {messages: number; tools: number; stream: boolean}
-  threshold?: number
-  classification?: Record<string, Answer>
-  economy?: { id: string | null; floor: number; count: number; quality: number; quota: number }
-  ranking?: {id: string; score: number; quality: number; quota: number}[]
-}
+import { active as running, laneRef, summary, clientName, mergeCycles, returnFrom, branches, type Trace, type FlowEvent } from './routingCycles'
+import { CycleHistory } from './CycleHistory'
 
 type Branch = {
   fallback?: FlowEvent
@@ -165,7 +149,8 @@ type RouteNode = Node<Record<string, never>, 'route'>
 const RouteSteps = createContext(new Map<string, Step>())
 
 function RouteCard({ id, targetPosition, sourcePosition }: NodeProps<RouteNode>) {
-  const data = useContext(RouteSteps).get(id)!
+  const data = useContext(RouteSteps).get(id)
+  if (!data) return null
   return <div role="listitem" aria-current={data.current ? 'step' : undefined} data-path={data.visited ? 'visited' : undefined}
     className={cn('rounded-lg border bg-card text-sm wrap-anywhere', data.current ? 'border-signal ring-2 ring-signal/40' : data.visited && 'border-muted-foreground/60')}>
     <Handle type="target" position={targetPosition!} className="invisible" />
@@ -176,47 +161,109 @@ function RouteCard({ id, targetPosition, sourcePosition }: NodeProps<RouteNode>)
       {data.body}
     </div>
     <Handle type="source" position={sourcePosition!} className="invisible" />
+    <Handle id="back-in" type="target" position={Position.Left} className="invisible" />
+    <Handle id="back-out" type="source" position={Position.Left} className="invisible" />
+    <Handle id="child" type="source" position={Position.Right} className="invisible" />
+    <Handle id="parent" type="target" position={Position.Right} className="invisible" />
+
   </div>
 }
 const nodeTypes = { route: RouteCard }
 
-function Diagram({ steps, live }: { steps: Step[]; live: boolean }) {
+type Inspection = {request: string; step: string; evictions?: number}
+function makeSteps(r:Trace, inspect:(value:Inspection)=>void) {
+  const path = observedPath(r?.events ?? [])
+  const initial = path.branches[0].selections[0]
+  const active = r && !path.terminal && running(r) ? path.stage : -1
+  const duration = r?.finished != null && Number.isFinite(r.finished - r.started) && r.finished >= r.started
+    ? `${Math.round((r.finished - r.started) * 1000)} ms` : undefined
+  const steps=r?[
+    ['Source',[r.machine,r.harness,r.source].filter(Boolean).join(' · ') || 'Unknown client',`Requested: ${r.requested}`],
+    ['Decision',(r.decisions ?? []).join(' → ') || initial?.route || r.route || (r.status==='routing'?'Deciding…':'No decision recorded'),(r.decisions ?? []).length ? initial?.route || r.route : undefined],
+    ['Worker / provider',[r.role,r.agent,initial ? initial.provider : r.provider].filter(Boolean).join(' · ') || 'Not selected',
+      (initial ? initial.model : r.selected) && `Selected: ${initial ? initial.model : r.selected}`],
+    ['Actual model',r.actual || (r.status==='running'?'Waiting for output':'Not reported'),[path.terminal?.status ?? r.status, duration].filter(Boolean).join(' · ')],
+  ]:[]
+  const cards: Step[] = steps.map(([label,value,detail],i) => {
+    const current = active === i && !path.activeBranch
+    const events = (r?.events ?? []).filter(e => e.kind === ['received','decision','selected','terminal'][i])
+    return { id: String(i), title: label!, events, inspect: () => inspect({request:r!.id,step:String(i)}), current, visited: i===2 ? !!initial : path.visited.has(i), body: <>
+        <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+          {label}{current && <span className="font-medium text-signal">Current</span>}
+        </div>
+        <div className="my-1 font-medium">{value}</div>
+        <div className={i===3&&r&&['error','stopped'].includes(r.status)?'text-destructive':'text-muted-foreground'}>{detail}</div>
+        {i === 1 && path.decisions.map((event, index) => {
+          const label = target(event) || event.route
+          const parts = [label && !value?.includes(label) ? label : undefined, event.reason].filter(Boolean)
+          return parts.length > 0 && <p key={index} className="mt-1 text-xs text-muted-foreground">{parts.join(' · ')}</p>
+        })}
+        {i === 2 && initial?.reason && <p className="mt-1 text-xs text-muted-foreground">{initial.reason}</p>}
+      </> }
+  })
+  path.branches.forEach((branch, index) => {
+    if (!branch.fallback && !branch.attempts.length) return
+    const current = active === 2 && path.activeBranch === branch
+    cards.splice(cards.length - 1, 0, { id: `execution-${index}`, current, visited: true,
+      title: index ? `Fallback ${index}` : 'Primary execution',
+      events: [branch.fallback, ...branch.selections, ...branch.attempts.flatMap(a => [a.start,a.result])].filter((e): e is FlowEvent => !!e),
+      inspect: () => inspect({request:r!.id,step:`execution-${index}`,evictions:r!.event_evictions ?? 0}),
+      body: <BranchNode branch={branch} index={index} current={current} /> })
+  })
+  return cards
+}
+function Diagram({rows, all, live, inspect}: {rows:Trace[]; all:Trace[]; live:boolean; inspect:(value:Inspection)=>void}) {
   const mobile = useIsMobile()
-  const columns = mobile ? 1 : 3
-  const nodes: RouteNode[] = steps.map(({ id }, i) => {
-    const row = Math.floor(i / columns)
-    const col = i % columns
-    const reverse = row % 2 === 1
-    return {
-      id, data: {}, type: 'route', style: { width: 260 },
-      position: { x: (reverse ? columns - 1 - col : col) * 316, y: row * 216 },
-      targetPosition: col === 0 ? Position.Top : reverse ? Position.Right : Position.Left,
-      sourcePosition: col === columns - 1 ? Position.Bottom : reverse ? Position.Left : Position.Right,
+  const nodes: RouteNode[]=[]
+  const edges: Edge[]=[]
+  const steps = new Map<string,Step>()
+  let y=0
+  for(const {row,depth} of branches(rows)) {
+    const cards=makeSteps(row,inspect)
+    const key=(id:string)=>`${rows.length===1?"cycle":row.id}:${id}`
+    const executions=cards.slice(3,-1)
+    const count=Math.max(1,executions.length)
+    const previous=returnFrom(row,all)
+    function link(source:string,target:string,observed:boolean,moving:boolean,side?:'return'|'child') {
+      const color=observed?'var(--signal)':'var(--muted-foreground)'
+      edges.push({domAttributes:side==='return'?{'data-testid':'cycle-loop','data-return-source':source,'data-return-target':target,'aria-description':'Observed cycle return'} as Edge['domAttributes']:undefined,id:rows.length===1 ? `${source.slice(6)}-${target.slice(6)}` : `${source}->${target}`,source,target,type:'smoothstep',
+        sourceHandle:side==='return'?'back-out':side==='child'?'child':undefined,
+        targetHandle:side==='return'?'back-in':side==='child'?'parent':undefined,
+        animated:live && observed && moving,
+        style:{stroke:color,strokeWidth:2,strokeDasharray:observed?undefined:'3 5'},
+        markerEnd:{type:MarkerType.ArrowClosed,color}})
     }
-  })
-  const edges = steps.slice(1).map((step, i) => {
-    const visited = steps[i].visited && step.visited
-    const color = visited ? 'var(--signal)' : 'var(--muted-foreground)'
-    return {
-      id: `${steps[i].id}-${step.id}`, source: steps[i].id, target: step.id,
-      animated: live && visited && step.current, style: { stroke: color, strokeWidth: 2, strokeDasharray: visited ? undefined : '3 5' },
-      markerEnd: { type: MarkerType.ArrowClosed, color },
-    }
-  })
+    cards.forEach((card,i)=>{
+      const id=key(card.id)
+      const last=i===cards.length-1
+      const col=i<3?i:last?0:1
+      const line=i<3?0:last?1:i-2
+      const detail=[row.parent_request && `Child of ${row.parent_request.slice(0,8)}`,previous && `${row.cycle_kind} return from ${previous.id.slice(0,8)}`].filter(Boolean).join(' · ')
+      steps.set(id,i===0 && (detail || rows.length>1) ? {...card,body:<><p className="mb-1 text-xs font-medium">{row.id.slice(0,8)} · {detail || row.status}</p>{card.body}</>}:card)
+      nodes.push({id,type:'route',data:{},style:{width:mobile?224:244},
+        position:{x:mobile?0:col*306+Math.min(depth,3)*16,y:y+(mobile?i:line)*202},
+        targetPosition:mobile || i===0 ? Position.Top : i<3 ? Position.Left : Position.Right,
+        sourcePosition:mobile ? Position.Bottom : i<2 ? Position.Right : i===2 ? Position.Bottom : Position.Left})
+      if(!i) return
+      const from=cards[i-1]
+      link(key(from.id),id,from.visited && card.visited,card.current)
+    })
+    if(previous && cards[0].visited) link(`${previous.id}:3`,key('0'),true,cards[0].current,'return')
+    if(row.parent_request && depth) link(`${row.parent_request}:0`,key('0'),true,!!steps.get(`${row.parent_request}:0`)?.visited && cards[0].visited && cards[0].current,'child')
+    y+=(mobile?cards.length:1+count)*202
+  }
   return <div role="list" aria-label="Observed routing path" className="min-w-0 overflow-hidden rounded-lg border bg-background motion-reduce:[&_.animated_path]:animate-none"
-    style={{ height: Math.ceil(nodes.length / columns) * 216 + 56 }}>
-    {/* Keep measurements inside React Flow; live card updates must not replace its layout nodes. */}
-    <RouteSteps.Provider value={new Map(steps.map(step => [step.id, step]))}>
-      <ReactFlow key={`${columns}:${nodes.map(node => node.id).join(',')}`} defaultNodes={nodes} edges={edges} nodeTypes={nodeTypes}
+    style={{height:y+48}}>
+    <RouteSteps.Provider value={steps}>
+      <ReactFlow key={`${mobile}:${nodes.map(node=>node.id).join(',')}`} defaultNodes={nodes} edges={edges} nodeTypes={nodeTypes}
         nodesDraggable={false} nodesConnectable={false} elementsSelectable={false} zoomOnScroll={false} preventScrolling={false}
-        fitView fitViewOptions={{ padding: 0.06, maxZoom: 1 }} minZoom={0.25}>
+        fitView fitViewOptions={{padding:0.12,maxZoom:1}} minZoom={0.2}>
         <Background gap={20} color="var(--border)" />
         <Controls showInteractive={false} orientation="horizontal" />
       </ReactFlow>
     </RouteSteps.Provider>
   </div>
 }
-
 async function loadFlow() {
   try { return await call<Trace[]>('/api/activity/flow') }
   catch (error) {
@@ -236,8 +283,13 @@ function RoutingFlow() {
   const paused = frozen !== null
   const [pin,setPin]=useState('')
   const [inspecting, inspect] = useState<{request: string; step: string; evictions?: number} | null>(null)
+  const [archive,setArchive]=useState<Trace[]>([])
   const session=useSession()
-  const {data,error,loading,refresh}=usePolling(loadFlow,1500,false,session.expire,!paused)
+  const {data,error,loading,refresh}=usePolling(async ()=>{
+    const snapshot=await loadFlow()
+    if(snapshot) setArchive(old=>mergeCycles(old,snapshot.filter(r=>r.session_ref && !running(r))))
+    return snapshot
+  },1500,false,session.expire,!paused)
   const [connected, setConnected] = useState(false)
   const watching = !paused && Array.isArray(data)
   useEffect(() => {
@@ -267,49 +319,57 @@ function RoutingFlow() {
       setConnected(false)
     }
   }, [watching, refresh])
+  const [startupError,setStartupError]=useState(false)
+  const [pages,setPages]=useState(new Map<string,{offset:number;busy?:boolean;done?:boolean;error?:boolean}>())
+  const [focus,setFocus]=useState('')
+  const [history,setHistory]=useState('')
+  const [expanded,setExpanded]=useState(new Map<string,boolean>())
+  const [pinned,setPinned]=useState(new Set<string>())
+  const [client,setClient]=useState('')
+  const [profile,setProfile]=useState('')
+  const [fit,setFit]=useState(0)
+  useEffect(()=>{
+    let cancelled=false
+    call<Trace[]>('/api/activity/flow?history=1&offset=0').then(batch=>{
+      if(!cancelled && Array.isArray(batch)) setArchive(old=>mergeCycles(batch,old))
+    }).catch(()=>{if(!cancelled) setStartupError(true)})
+    return ()=>{cancelled=true}
+  },[])
+  async function older(ref:string){
+    const page=pages.get(ref)
+    if(!ref || page?.busy || page?.done) return
+    const offset=page?.offset ?? 0
+    setPages(old=>new Map(old).set(ref,{offset,busy:true}))
+    try {
+      const batch=await call<Trace[]>('/api/activity/flow?history=1&session_ref='+encodeURIComponent(ref)+'&offset='+offset)
+      const matching=batch.filter(row=>row.session_ref===ref)
+      setArchive(old=>mergeCycles(matching,old))
+      setPages(old=>new Map(old).set(ref,{offset:offset+batch.length,done:batch.length<100}))
+    } catch {
+      setPages(old=>new Map(old).set(ref,{offset,error:true}))
+    }
+  }
   if (!loading && !error && !data) return <p role="alert" className="text-sm text-muted-foreground">Request traces are not available to this account.</p>
-  const rows=frozen ?? (Array.isArray(data)?data:[])
-  const followed = inspecting?.request || pin
-  const r=followed?rows.find(v=>v.id===followed):rows.reduce<Trace | undefined>((latest, row) =>
-    !latest || row.started > latest.started ? row : latest, undefined)
-  const path = observedPath(r?.events ?? [])
-  const initial = path.branches[0].selections[0]
-  const active = r && !path.terminal && ['routing', 'running'].includes(r.status) ? path.stage : -1
-  const duration = r?.finished != null && Number.isFinite(r.finished - r.started) && r.finished >= r.started
-    ? `${Math.round((r.finished - r.started) * 1000)} ms` : undefined
-  const steps=r?[
-    ['Source',[r.machine,r.harness,r.source].filter(Boolean).join(' · ') || 'Unknown client',`Requested: ${r.requested}`],
-    ['Decision',r.decisions.join(' → ') || initial?.route || r.route || (r.status==='routing'?'Deciding…':'No decision recorded'),r.decisions.length ? initial?.route || r.route : undefined],
-    ['Worker / provider',[r.role,r.agent,initial ? initial.provider : r.provider].filter(Boolean).join(' · ') || 'Not selected',
-      (initial ? initial.model : r.selected) && `Selected: ${initial ? initial.model : r.selected}`],
-    ['Actual model',r.actual || (r.status==='running'?'Waiting for output':'Not reported'),[path.terminal?.status ?? r.status, duration].filter(Boolean).join(' · ')],
-  ]:[]
-  const cards: Step[] = steps.map(([label,value,detail],i) => {
-    const current = active === i && !path.activeBranch
-    const events = (r?.events ?? []).filter(e => e.kind === ['received','decision','selected','terminal'][i])
-    return { id: String(i), title: label!, events, inspect: () => inspect({request:r!.id,step:String(i)}), current, visited: path.visited.has(i), body: <>
-        <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-          {label}{current && <span className="font-medium text-signal">Current</span>}
-        </div>
-        <div className="my-1 font-medium">{value}</div>
-        <div className={i===3&&r&&['error','stopped'].includes(r.status)?'text-destructive':'text-muted-foreground'}>{detail}</div>
-        {i === 1 && path.decisions.map((event, index) => {
-          const label = target(event) || event.route
-          const parts = [label && !value?.includes(label) ? label : undefined, event.reason].filter(Boolean)
-          return parts.length > 0 && <p key={index} className="mt-1 text-xs text-muted-foreground">{parts.join(' · ')}</p>
-        })}
-        {i === 2 && initial?.reason && <p className="mt-1 text-xs text-muted-foreground">{initial.reason}</p>}
-      </> }
-  })
-  path.branches.forEach((branch, index) => {
-    if (!branch.fallback && !branch.attempts.length) return
-    const current = active === 2 && path.activeBranch === branch
-    cards.splice(cards.length - 1, 0, { id: `execution-${index}`, current, visited: true,
-      title: index ? `Fallback ${index}` : 'Primary execution',
-      events: [branch.fallback, ...branch.selections, ...branch.attempts.flatMap(a => [a.start,a.result])].filter((e): e is FlowEvent => !!e),
-      inspect: () => inspect({request:r!.id,step:`execution-${index}`,evictions:r!.event_evictions ?? 0}),
-      body: <BranchNode branch={branch} index={index} current={current} /> })
-  })
+  const rows=frozen ?? mergeCycles(archive,Array.isArray(data)?data:[])
+  const r=rows.find(row=>row.id===inspecting?.request)
+  const cards=r?makeSteps(r,inspect):[]
+  const lanes=new Map<string,Trace[]>()
+  const byId=new Map(rows.map(row=>[row.id,row]))
+  const selected=rows.find(row=>row.id===pin)
+  for(const row of rows){
+    if(client && clientName(row)!==client || profile && row.requested!==profile) continue
+    const ref=laneRef(row,byId)
+    if(focus && focus!==ref || pin && (!selected || laneRef(selected,byId)!==ref)) continue
+    const lane=lanes.get(ref) ?? []
+    lane.push(row)
+    lanes.set(ref,lane)
+  }
+  function choose(id:string){
+    setPin(id)
+    const row=byId.get(id)
+    if(row) setExpanded(old=>new Map(old).set(laneRef(row,byId),true))
+  }
+  function reset(){setFocus('');setPin('');setClient('');setProfile('');setHistory('')}
   // Execution indexes can refer to different branches after ring eviction.
   const expired = inspecting?.evictions !== undefined && inspecting.evictions !== (r?.event_evictions ?? 0)
   const step = expired ? undefined : cards.find(c => c.id === inspecting?.step)
@@ -317,9 +377,9 @@ function RoutingFlow() {
     <div className="flex flex-wrap items-center gap-3">
       <h2 className="font-medium">Routing flow</h2>
       <span className="mr-auto text-muted-foreground">{error?'Disconnected':paused?'Paused':loading?'Connecting…':connected?'Live':'Polling · 1.5 s'}</span>
-      <select aria-label="Follow request" className="h-9 min-w-0 max-w-full rounded-md border bg-background px-2 sm:max-w-80" value={pin} onChange={e=>setPin(e.target.value)}>
+      <select aria-label="Follow request" className="h-9 min-w-0 max-w-full rounded-md border bg-background px-2 sm:max-w-80" value={pin} onChange={e=>{reset();choose(e.target.value)}}>
         <option value="">Follow latest</option>
-        {pin&&!r&&<option value={pin}>Request expired</option>}
+        {pin&&!selected&&<option value={pin}>Request expired</option>}
         {rows.map(v=><option key={v.id} value={v.id}>{new Date(v.started*1000).toLocaleTimeString()} · {v.harness||v.source||v.requested} · {v.status} · {v.id.slice(0,8)}</option>)}
       </select>
       <Button variant="outline" size="sm" disabled={loading} onClick={()=>setFrozen(paused?null:rows)}>{paused?'Resume':'Pause'}</Button>
@@ -327,12 +387,79 @@ function RoutingFlow() {
     {inspecting && (r && step ? <Inspector row={r} step={step} close={() => inspect(null)} /> :
       <Button variant="outline" onClick={() => inspect(null)}>Trace expired · Return to diagram</Button>)}
     {error&&<p role="alert">Refresh failed. Showing the last snapshot.</p>}
-    {r?<><Diagram key={r.id} steps={cards} live={!paused && !error} />
-    <div className="flex flex-wrap gap-3 text-xs text-muted-foreground"><span>Request {r.id.slice(0,8)} · {new Date(r.started*1000).toLocaleTimeString()}</span>
+    <div className="flex flex-wrap items-center gap-2">
+      <Button size="sm" variant={focus?'outline':'secondary'} onClick={reset}>Sessions</Button>
+      {focus && <span className="font-medium wrap-anywhere">Focus · {focus}</span>}
+      <select aria-label="Client" className="h-9 min-w-0 max-w-full rounded-md border bg-background px-2" value={client} onChange={e=>{setClient(e.target.value);setPin('');setFocus('')}}>
+        <option value="">All clients</option>{[...new Set(rows.map(clientName))].map(name=><option key={name}>{name}</option>)}
+      </select>
+      <select aria-label="Profile" className="h-9 min-w-0 max-w-full rounded-md border bg-background px-2" value={profile} onChange={e=>{setProfile(e.target.value);setPin('');setFocus('')}}>
+        <option value="">All profiles</option>{[...new Set(rows.map(row=>row.requested))].map(name=><option key={name}>{name}</option>)}
+      </select>
+      <Button size="sm" variant="outline" onClick={()=>setFit(fit+1)}>Fit</Button>
+    </div>
+    {startupError && <p role="status">Recent history unavailable. Live requests are still shown.</p>}
+    {[...lanes].sort(([a,x],[b,z])=>Number(pinned.has(b))-Number(pinned.has(a)) || Number(z.some(running))-Number(x.some(running))).map(([ref,cycles])=>{
+      const active=cycles.filter(running)
+      const current=cycles.find(row=>row.id===pin) ?? (ref ? active[0] : undefined) ?? cycles[0]
+      const open=expanded.get(ref) ?? (!!active.length || lanes.size===1 || !ref || !!focus || pinned.has(ref))
+      const showing=history===ref && !!ref
+      const page=pages.get(ref)
+      const newer=cycles.findIndex(row=>row.id===current.id)
+      const visible=new Set((pin || !ref || !active.length?[current]:active).map(row=>row.id))
+      const lookup=new Map(cycles.map(row=>[row.id,row]))
+      for(const id of visible){
+        const row=lookup.get(id)
+        if(!row) continue
+        const parent=row.parent_request
+        if(parent && lookup.has(parent)) visible.add(parent)
+        const previous=returnFrom(row,cycles)
+        if(previous) visible.add(previous.id)
+      }
+      const paths=cycles.filter(row=>visible.has(row.id)).reverse()
+      return <article key={ref} data-testid="session-lane" className="grid min-w-0 grid-cols-1 gap-3 border-t pt-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="mr-auto min-w-0 wrap-anywhere">
+            <h3 className="font-medium">{clientName(current)} · {current.requested}</h3>
+            <p className="text-xs text-muted-foreground">{ref || 'No session reference'} · {active.length?`${active.length} active`:'Idle'} · {cycles.length} {cycles.length===1?'cycle':'cycles'}</p>
+            <p className="mt-1 text-xs wrap-anywhere">{summary(current)}</p>
+          </div>
+          {ref && <>
+            <Button size="sm" variant="outline" aria-pressed={pinned.has(ref)} onClick={()=>{
+              const next=new Set(pinned)
+              if(next.has(ref)) next.delete(ref); else next.add(ref)
+              setPinned(next)
+            }}>{pinned.has(ref)?'Unpin':'Pin'}</Button>
+            {!focus && <Button size="sm" variant="outline" onClick={()=>{setFocus(ref);setExpanded(old=>new Map(old).set(ref,true))}}>Focus</Button>}
+            <Button size="sm" variant="outline" aria-expanded={showing} onClick={()=>{
+              setHistory(showing?'':ref)
+              if(!showing && !page && !paused) void older(ref)
+            }}>History</Button>
+          </>}
+          <Button size="sm" variant="ghost" aria-expanded={open} onClick={()=>setExpanded(old=>new Map(old).set(ref,!open))}>{open?'Collapse':'Expand'}</Button>
+        </div>
+        {pin && <div className="flex flex-wrap items-center gap-2">
+          <span role="status">{newer>0?`${newer} new ${newer===1?'cycle':'cycles'}`:'Following request'}</span>
+          <Button size="sm" onClick={()=>{setPin('');setHistory('');setFrozen(null)}}>Jump to live</Button>
+        </div>}
+        {showing && <>
+          <CycleHistory rows={cycles} selected={current.id} choose={choose}/>
+          {!page?.done && <Button variant="outline" disabled={page?.busy || paused} onClick={()=>void older(ref)}>{page?.busy?'Loading…':page?.error?'Retry history':'Load older'}</Button>}
+        </>}
+        {open && <>
+          <Diagram key={fit} rows={paths} all={cycles} live={!paused && !error} inspect={inspect}/>
+          <RequestFooter r={current}/>
+        </>}
+      </article>
+    })}
+    {!lanes.size && <p className="text-muted-foreground">{pin?'Request no longer retained. Choose Follow latest.':loading?'Loading requests…':error?'Could not load requests. Retrying automatically.':rows.length?'No matching sessions.':'Waiting for requests. Send a request through Routewise to see its path.'}</p>}
+  </section>
+}
+function RequestFooter({r}:{r:Trace}) {
+  return <div className="flex flex-wrap gap-3 text-xs text-muted-foreground"><span>Request {r.id.slice(0,8)} · {new Date(r.started*1000).toLocaleTimeString()}</span>
       {!r.events?.length&&r.attempts.length>0&&<details key={r.id} className="min-w-0 wrap-anywhere">
         <summary className="cursor-pointer">Attempts ({r.attempts.length})</summary>
         {r.attempts.map((a,i)=><p key={i}>{i+1}. {a.selected && a.selected!==a.model && `${a.selected} → `}{a.provider}/{a.model} · {a.status}</p>)}
       </details>}
-    </div></>:<p className="text-muted-foreground">{pin?'Request no longer retained. Choose Follow latest.':loading?'Loading requests…':error?'Could not load requests. Retrying automatically.':'Waiting for requests. Send a request through Routewise to see its path.'}</p>}
-  </section>
+    </div>
 }

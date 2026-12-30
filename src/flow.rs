@@ -5,7 +5,34 @@ use std::{collections::VecDeque, sync::Mutex};
 const ROW_LIMIT: usize = 64;
 const EVENT_LIMIT: usize = 64;
 static RECENT: Mutex<VecDeque<Value>> = Mutex::new(VecDeque::new());
-pub struct Flow(String);
+use sha2::{Digest, Sha256};
+const CALL_LIMIT: usize = 64;
+const INDEX_LIMIT: usize = 4096;
+type CallHash = [u8; 32];
+// None is a tombstone: reuse by a different request must never pick the latest.
+static CALLS: Mutex<VecDeque<(CallHash, Option<String>)>> = Mutex::new(VecDeque::new());
+type Pending = std::collections::HashMap<(u64, u64), Sha256>;
+pub struct Flow(String, String, Mutex<Pending>);
+
+fn predecessor(session: &str, messages: &[Value]) -> Option<String> {
+    let mut keys = Vec::new();
+    for m in messages.iter().rev().take_while(|m| m["role"] == "tool") {
+        let id = m["tool_call_id"].as_str()?;
+        if id.trim().is_empty() || keys.len() == CALL_LIMIT { return None; }
+        let key: CallHash = Sha256::new().chain_update(session).chain_update(id).finalize().into();
+        if keys.contains(&key) { return None; }
+        keys.push(key);
+    }
+    if keys.is_empty() { return None; }
+    let calls = CALLS.lock().ok()?;
+    let mut previous = None;
+    for key in keys {
+        let request = calls.iter().find(|(k, _)| *k == key)?.1.as_ref()?;
+        if previous.is_some_and(|p| p != request) { return None; }
+        previous = Some(request);
+    }
+    previous.cloned()
+}
 
 // Notify viewers without serializing traces or holding the trace lock during I/O.
 static REVISION: Mutex<u64> = Mutex::new(0);
@@ -26,13 +53,16 @@ pub fn wait_for_change(previous: u64) -> Option<u64> {
 }
 
 fn insert(q: &mut VecDeque<Value>, row: Value) {
-    if q.len() == ROW_LIMIT {
+    q.push_front(row);
+    trim(q);
+}
+fn trim(q: &mut VecDeque<Value>) {
+    while q.len() > ROW_LIMIT {
         let Some(index) = q.iter().rposition(|r| !r["finished"].is_null()) else {
             return;
         };
         q.remove(index);
     }
-    q.push_front(row);
 }
 
 // Only fixed operator-facing descriptions leave the routing subsystem.
@@ -116,25 +146,56 @@ fn model_id(s: &str) -> Option<&str> {
     .then_some(s)
 }
 impl Flow {
+    #[cfg(test)]
     pub fn start(
         client: &Value,
         requested: &str,
         scope: Option<&crate::orchestration_runtime::Scope>,
     ) -> Self {
+        Self::begin(client, requested, scope, util::uuid_hex(), "unknown", None, None)
+    }
+    pub fn chat(client: &Value, requested: &str, scope: Option<&crate::orchestration_runtime::Scope>,
+                principal: &str, explicit: &str, messages: &[Value]) -> Self {
+        let session = if explicit.trim().is_empty() || principal.is_empty() {
+            util::uuid_hex()
+        } else {
+            util::sha256_hex(format!("flow:v1:{}:{principal}:{explicit}",principal.len()).as_bytes())
+        };
+        let kind = match messages.last().and_then(|m| m["role"].as_str()) {
+            Some("user") => "user",
+            Some("tool" | "function") => "tool",
+            _ => "unknown",
+        };
+        let previous = predecessor(&session, messages);
+        Self::begin(client, requested, scope, session, kind, None, previous)
+    }
+    fn dag_session(owner: &str, client: &str, run: &str) -> String {
+        util::sha256_hex(json!(["flow:dag:v1", owner, client, run]).to_string().as_bytes())
+    }
+    pub fn dag(client: &Value, requested: &str, scope: &crate::orchestration_runtime::Scope, run: &str, parent: Option<&str>) -> Self {
+        Self::begin(client, requested, Some(scope), Self::dag_session(&scope.owner, &scope.client, run),
+            if parent.is_some() { "continuation" } else { "unknown" }, parent, None)
+    }
+    pub fn id(&self) -> &str { &self.0 }
+    fn begin(client: &Value, requested: &str, scope: Option<&crate::orchestration_runtime::Scope>,
+             session: String, kind: &str, parent: Option<&str>, previous: Option<String>) -> Self {
         let id = util::uuid_hex();
         let mut row = json!({
-            "id": id, "status": "routing",
+            "id": id, "status": "routing", "phase":"running",
+            "session_ref":session, "cycle_kind":kind,
             "requested": model_id(requested).unwrap_or("(invalid)"),
             "machine": client["machine"], "harness": client["harness"],
             "agent": scope.map(|s| short(&s.id)), "source": scope.map(|s| short(&s.client)),
             "role": scope.map(|s| short(&s.role)), "attempts": [], "decisions": [], "events": [], "event_evictions": 0
         });
+        if let Some(parent) = parent { row["parent_request"] = json!(parent); }
+        if let Some(previous) = previous { row["previous_request"] = json!(previous); }
         row["started"] = json!(event(&mut row, "received", "routing", [""; 3], ""));
         if let Ok(mut q) = RECENT.lock() {
             insert(&mut q, row);
             changed();
         }
-        Self(id)
+        Self(id, session, Mutex::default())
     }
     fn update(&self, f: impl FnOnce(&mut Value)) {
         if let Ok(mut q) = RECENT.lock() {
@@ -206,14 +267,65 @@ impl Flow {
             event(r, "selected", "running", [provider, model, route], reason);
         })
     }
-    pub fn attempt(&self, model: &str) {
+    fn observe_calls(&self, payload: &Value) {
+        let Some(choices) = payload["choices"].as_array() else { return };
+        for (i, choice) in choices.iter().enumerate() {
+            let message = choice.get("delta").unwrap_or(&choice["message"]);
+            let Some(calls) = message["tool_calls"].as_array() else { continue };
+            let Ok(mut pending) = self.2.lock() else { return };
+            for (j, call) in calls.iter().enumerate() {
+                let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) else { continue };
+                let slot = (choice["index"].as_u64().unwrap_or(i as u64), call["index"].as_u64().unwrap_or(j as u64));
+                if pending.len() == CALL_LIMIT && !pending.contains_key(&slot) { continue; }
+                pending.entry(slot).or_insert_with(|| Sha256::new().chain_update(&self.1)).update(id);
+            }
+        }
+    }
+    fn finish_calls(&self, complete: bool) {
+        let Ok(mut pending) = self.2.lock() else { return };
+        if !complete || pending.is_empty() { pending.clear(); return; }
+        let Ok(mut calls) = CALLS.lock() else { return };
+        for (_, hash) in pending.drain() {
+            let key: CallHash = hash.finalize().into();
+            if let Some((_, owner)) = calls.iter_mut().find(|(k, _)| *k == key) {
+                *owner = None;
+            } else {
+                if calls.len() == INDEX_LIMIT { calls.pop_front(); }
+                calls.push_back((key, Some(self.0.clone())));
+            }
+        }
+    }
+    pub fn observe(&self, payload: &Value) {
+        self.observe_calls(payload);
+        let usage = payload.get("_provider_usage").unwrap_or(&payload["usage"]);
+        let tools = matches!(payload["choices"][0]["finish_reason"].as_str(), Some("tool_calls" | "function_call"));
+        if !tools && !usage.is_object() { return; }
         self.update(|r| {
+            for (key, alias) in [("input_tokens","prompt_tokens"),("output_tokens","completion_tokens")] {
+                if let Some(n) = usage[key].as_u64().or_else(|| usage[alias].as_u64()) {
+                    r[key] = json!(n);
+                }
+            }
+            if tools { r["phase"] = json!("waiting_for_tools"); }
+        });
+    }
+    pub fn streaming(&self) {
+        self.update(|r| r["phase"] = json!("streaming"));
+    }
+    pub fn attempt(&self, model: &str) {
+        self.finish_calls(false);
+        self.update(|r| {
+            if r["attempts"].as_array().is_some_and(|a| !a.is_empty()) {
+                r["phase"] = json!("retrying");
+                for key in ["input_tokens", "output_tokens"] { r.as_object_mut().unwrap().remove(key); }
+            }
             execution(r, "attempt", "running", model);
         });
     }
     pub fn fallback(&self, provider: &str, model: &str, route: &str, reason: &str) {
         self.update(|r| {
             r["status"] = json!("routing");
+            r["phase"] = json!("fallback");
             event(r, "fallback", "routing", [provider, model, route], reason);
         });
     }
@@ -221,6 +333,7 @@ impl Flow {
         self.update(|r| r["status"] = json!(status));
     }
     pub fn result(&self, provider: &str, model: &str, status: &str) {
+        self.finish_calls(status == "complete");
         self.update(|r| {
             r["provider"] = json!(short(provider));
             r["status"] = json!(status);
@@ -245,14 +358,22 @@ impl Flow {
 }
 impl Drop for Flow {
     fn drop(&mut self) {
-        self.update(|r| {
+        let row = {
+            let Ok(mut q) = RECENT.lock() else { return };
+            let Some(r) = q.iter_mut().find(|r| r["id"] == self.0) else { return };
             if matches!(r["status"].as_str(), Some("running" | "routing")) {
                 r["status"] = json!("stopped")
             };
             let status = r["status"].as_str().unwrap_or("stopped").to_owned();
             let actual = r["actual"].as_str().unwrap_or_default().to_owned();
+            r["phase"] = json!("closed");
             r["finished"] = json!(execution(r, "terminal", &status, &actual));
-        })
+            let row = r.clone();
+            trim(&mut q);
+            row
+        };
+        changed();
+        crate::flow_history::record(&row);
     }
 }
 pub fn snapshot() -> Value {
@@ -276,6 +397,82 @@ pub fn snapshot() -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn verified_dag_session() {
+        let session = Flow::dag_session("owner", "client", "secret-run");
+        assert_eq!(session, Flow::dag_session("owner", "client", "secret-run"));
+        assert_ne!(session, Flow::dag_session("owner", "client", "other"));
+        assert_ne!(session, Flow::dag_session("owner", "other", "secret-run"));
+        assert_ne!(session, Flow::dag_session("other", "client", "secret-run"));
+        assert!(!session.contains("secret-run"));
+    }
+
+    #[test]
+    fn verified_interleaved_tools() {
+        let start = |who, sid, msgs: &[Value]| Flow::chat(&Value::Null,"auto",None,who,sid,msgs);
+        let a = start("alpha","secret-session",&[]);
+        let b = start("alpha","secret-session",&[]);
+        a.observe(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"secret-a"}]}}]}));
+        a.observe(&json!({"choices":[{"finish_reason":"tool_calls"}]}));
+        a.result("p","m","complete");
+        b.observe(&json!({"choices":[{"message":{"tool_calls":[{"id":"secret-b"}]}}]}));
+        b.result("p","m","complete");
+        let failed = start("alpha","secret-session",&[]);
+        failed.observe(&json!({"choices":[{"delta":{"tool_calls":[{"id":"secret-failed"}]}}]}));
+        failed.attempt("retry");
+        failed.result("p","m","complete");
+        let tool = |id: &str| json!({"role":"tool","tool_call_id":id,"content":"secret-data"});
+        let prev = |who,sid,msgs: &[Value]| {
+            let f = start(who,sid,msgs);
+            let rows = snapshot();
+            assert!(!rows.to_string().contains("secret-"));
+            rows.as_array().unwrap().iter().find(|r| r["id"] == f.id()).unwrap()["previous_request"].clone()
+        };
+        assert!(prev("alpha","secret-session",&[tool("secret-failed")]).is_null());
+        assert!(prev("beta","secret-session",&[tool("secret-a")]).is_null());
+        assert!(prev("alpha","other",&[tool("secret-a")]).is_null());
+        assert!(prev("alpha","secret-session",&[tool("secret-a"),tool("secret-b")]).is_null());
+        assert_eq!(prev("alpha","secret-session",&[tool("secret-a")]),a.id());
+        assert_eq!(prev("alpha","secret-session",&[tool("secret-b")]),b.id());
+        let c = start("alpha","secret-session",&[]);
+        c.observe(&json!({"choices":[{"message":{"tool_calls":[{"id":"secret-b"}]}}]}));
+        c.result("p","m","complete");
+        assert!(prev("alpha","secret-session",&[tool("secret-b")]).is_null());
+    }
+
+    #[test]
+    fn verified_cycle_metadata() {
+        let start = |principal| Flow::chat(&Value::Null,"auto",None,principal,"PRIVATE",&[json!({"role":"tool","content":"PRIVATE"})]);
+        let a = start("one");
+        let b = start("one");
+        let c = start("two");
+        a.fallback("p","m","route","");
+        a.attempt("m");
+        a.observe(&json!({"choices":[{"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":0,"completion_tokens":4}}));
+        let rows = snapshot();
+        let row = |f: &Flow| rows.as_array().unwrap().iter().find(|v| v["id"] == f.0).unwrap();
+        assert_eq!(row(&a)["session_ref"],row(&b)["session_ref"]);
+        assert_ne!(row(&a)["session_ref"],row(&c)["session_ref"]);
+        assert_eq!(row(&a)["phase"],"waiting_for_tools");
+        assert_eq!(row(&a)["cycle_kind"],"tool");
+        assert_eq!(row(&a)["input_tokens"],0);
+        assert_eq!(row(&a)["output_tokens"],4);
+        assert!(!row(&a).to_string().contains("PRIVATE"));
+    }
+    #[test]
+    fn independent_closed_requests() {
+        let a = Flow::start(&Value::Null,"auto",None);
+        let b = Flow::start(&Value::Null,"auto",None);
+        let id = a.0.clone();
+        a.result("p","m","complete");
+        drop(a);
+        let rows = snapshot();
+        let row = |id: &str| rows.as_array().unwrap().iter().find(|v| v["id"] == id).unwrap();
+        assert_ne!(row(&id)["session_ref"], row(&b.0)["session_ref"]);
+        assert_eq!(row(&id)["phase"], "closed");
+        assert_eq!(row(&id)["events"][2]["status"], "complete");
+        assert!(row(&id).get("turn_ref").is_none());
+    }
     #[test]
     fn economy_records_full_pool_choice() {
         let flow = Flow::start(&Value::Null, "auto", None);
@@ -313,9 +510,9 @@ mod tests {
             insert(&mut q, json!({}));
         }
         insert(&mut q, json!({"id":"overflow"}));
-        assert_eq!(q.len(), ROW_LIMIT);
+        assert_eq!(q.len(), ROW_LIMIT + 1);
         assert_eq!(q.back().unwrap()["id"], "active");
-        assert!(q.iter().all(|r| r["id"] != "overflow"));
+        assert_eq!(q.front().unwrap()["id"], "overflow");
     }
 
     #[test]

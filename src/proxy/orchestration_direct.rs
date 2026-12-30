@@ -213,8 +213,10 @@ impl Attempt<'_> {
                     match inference::post_sse(&req, &self.body, seconds)? {
                         Response::Json(value) => value,
                         Response::Sse(mut stream) => {
+                            turn.flow.streaming();
                             while let Some(frame) = stream.next_event()? {
-                        relay_frame(frame, model, &target.id, self.sink, actual, usage)?;
+                                turn.flow.observe(&frame);
+                                relay_frame(frame, model, &target.id, self.sink, actual, usage)?;
                             }
                             return Ok(None);
                         }
@@ -243,6 +245,7 @@ impl Attempt<'_> {
                 expected = model.strip_prefix("opencode-go/").unwrap_or(model);
                 if self.stream {
                     let Some(value) = go::stream_inference(&self.body, expected, seconds, |frame| {
+                        turn.flow.observe(&frame);
                         relay_frame(frame, expected, &target.id, self.sink, actual, usage)
                     })? else { return Ok(None); };
                     value
@@ -260,6 +263,7 @@ impl Attempt<'_> {
         } else {
             &payload["model"]
         };
+        turn.flow.observe(&payload);
         *usage = if matches!(target.transport, Transport::AnthropicApi) {
             payload.get("_provider_usage")
         } else {

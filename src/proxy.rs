@@ -1690,6 +1690,7 @@ impl Exec<'_> {
                     } else {
                         match go::stream_inference(body, &model, seconds, |mut frame| {
                             if let Some(value) = observed_model(s(&frame, "model")) { reported = value.to_owned(); }
+                            self.turn.flow.observe(&frame);
                             if frame["usage"].is_object() { go_usage = Some(frame["usage"].clone()); }
                             if frame["choices"].is_array() {
                                 self.sink.open_sse(200);
@@ -1729,6 +1730,7 @@ impl Exec<'_> {
                     let latency = elapsed_ms(started);
                     let local = provider == claude_worker::PROVIDER
                         && payload.as_object_mut().and_then(|p| p.remove("_local_no_inference")) == Some(json!(true));
+                    if !replayed && !local { self.turn.flow.observe(&payload); }
                     self.turn.flow.result(&provider, &reported,
                         if replayed { "replayed" } else if local { "local" } else { "complete" });
                     let translated = if provider == "anthropic-api" {
@@ -2108,7 +2110,7 @@ impl Exec<'_> {
         let send = admission::begin(&mut operation, self.sink, "openrouter", bound)?;
         *dispatched = true;
         self.turn.flow.attempt(model);
-        let result = openrouter_http(&req, &outbound, upstream::seconds(self.cfg), stream, self.sink, started, usage, reported);
+        let result = openrouter_http(&self.turn.flow, &req, &outbound, upstream::seconds(self.cfg), stream, self.sink, started, usage, reported);
         let retry=!*started && result.as_ref().is_err_and(|e|admission::safe(e));
         send.finish(usage.as_ref(),result.as_ref().err(),retry)?;
         result
@@ -2122,6 +2124,7 @@ fn observed_model(model: &str) -> Option<&str> {
 }
 
 fn openrouter_http(
+    flow: &crate::flow::Flow,
     request: &Request<'_>, outbound: &Value, seconds: u64, stream: bool,
     sink: &Sink, started: &mut bool, usage: &mut Option<Value>, reported: &mut String,
 ) -> Result<Step, Failure> {
@@ -2138,8 +2141,10 @@ fn openrouter_http(
             *reported = observed_model(s(&payload, "model")).unwrap_or_default().to_owned();
             *usage = payload.get("usage").filter(|u| u.is_object()).cloned();
             payload = upstream::chat_json(payload)?;
+            flow.observe(&payload);
             payload["model"] = json!("auto");
             if !stream { return Ok(Step::Done(Some(payload))); }
+            flow.streaming();
             sink.open_sse(200);
             *started = true;
             for chunk in stream_chunks(&payload) { write(sse_line(&chunk))?; }
@@ -2152,13 +2157,14 @@ fn openrouter_http(
             // Do not expose upstream metadata/comment frames as user output or allow
             // them to mark a successful inference. DONE must be validated by the parser.
             while let Some(mut event) = response.next_event()? {
+                flow.observe(&event);
                 let has_choices = event["choices"].is_array();
                 if let Some(u) = event.get("usage").filter(|u| u.is_object()) { *usage = Some(u.clone()); }
                 if response.has_progress() {
                     if let Some(model) = observed_model(s(&event, "model")) { *reported = model.to_owned(); }
                 }
                 if !has_choices { continue; }
-                if !*started { sink.open_sse(response.status()); *started = true; }
+                if !*started { flow.streaming(); sink.open_sse(response.status()); *started = true; }
                 event["model"] = json!("auto");
                 write(sse_line(&event))?;
             }
@@ -2422,7 +2428,11 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: &crate::
             return Ok(());
         }
     };
-    let flow = crate::flow::Flow::start(&client, requested, scope.as_ref());
+    let explicit = match clients::hget(&req.headers, "X-Routewise-Session") {
+        "" => clients::hget(&req.headers, "X-Jev-Session"),
+        value => value,
+    };
+    let flow = crate::flow::Flow::chat(&client, requested, scope.as_ref(), &scoped.principal, explicit, msgs);
     flow.request(messages(&body).len(), body["tools"].as_array().map_or(0, Vec::len), body["stream"] == true);
     // Only unrestricted, ordinary Auto may use the full decision and retry chain.
     // Explicit model lists must constrain every executable target before ranking.

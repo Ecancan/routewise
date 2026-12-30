@@ -445,6 +445,7 @@ fn infer(app: &App, root: &Agent, c: &mut Child, run: &Value) -> Option<String> 
     let requested = n["requested_model"].as_str()?;
     let mut deps = json!({});
     let mut parent = None;
+    let mut parent_request = None;
     let mut depth = 1;
     for id in n["dependencies"].as_array()? {
         let id = id.as_str()?;
@@ -452,6 +453,7 @@ fn infer(app: &App, root: &Agent, c: &mut Child, run: &Value) -> Option<String> 
         let next = p["depth"].as_u64()? + 1;
         if next > depth {
             depth = next;
+            parent_request = p["trace_request"].as_str();
             parent = Some(p["event_id"].as_i64()?)
         }
         deps[id] = p["output"].clone();
@@ -478,11 +480,12 @@ fn infer(app: &App, root: &Agent, c: &mut Child, run: &Value) -> Option<String> 
         exclude: None,
         subscription: run["request"]["subscription_only"] == true,
     };
+    let client = managed.as_ref().map_or(Value::Null, |c| c.identity(""));
     let turn = proxy::Turn {
-        flow: crate::flow::Flow::start(&Value::Null, requested, Some(&scope)),
+        flow: crate::flow::Flow::dag(&client, requested, &scope, &c.key.id, parent_request),
         sid: util::uuid_hex(),
         turn_id: util::uuid_hex(),
-        client: managed.as_ref().map_or(Value::Null, |c| c.identity("")),
+        client,
         eval_ctx: None,
     };
     let output = infer_request(
@@ -648,6 +651,7 @@ async fn drive(app: Arc<App>, key: Key, root: Agent) {
                 let output = infer(&app, &root, &mut c, &run);
                 let outcome = app.dag.update(&c.key, |run| {
                     let n = &mut run["nodes"][&c.node];
+                    n["trace_request"] = json!(c.flow.as_ref().map(crate::flow::Flow::id));
                     n["event_id"] = json!(c.event);
                     n["actual_model"] = json!(c.actual);
                     n["finished_at"] = json!(util::now());

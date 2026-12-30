@@ -6,6 +6,7 @@ const endpoint = '/api/activity/flow'
 test.beforeEach(async ({ page }) => {
   await page.route('**/*', r => new URL(r.request().url()).origin === BASE_URL ? r.continue() : r.abort())
   expect((await page.request.get(endpoint)).status()).toBe(401)
+  expect((await page.request.get(`${endpoint}?history=1`)).status()).toBe(401)
   const session = await page.request.post('/api/session', {
     headers: { Origin: BASE_URL }, data: { email: EMAIL, password: PASSWORD },
   })
@@ -93,6 +94,14 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
     return row!.id
   })
   expect(new Set(ids).size).toBe(2)
+  await expect.poll(async () => {
+    const history = await page.request.get(`${endpoint}?history=1`)
+    expect(history.status()).toBe(200)
+    const body = await history.text()
+    expect(body).not.toMatch(/private-turn|hold-live-routing-fixture/)
+    const archived = JSON.parse(body) as {id:string;finished:number;session_ref:string}[]
+    return ids.every(id => archived.some(row=>row.id===id && !!row.finished && !!row.session_ref))
+  }).toBe(true)
   for (const [i,id] of ids.entries()) {
     await chooser.selectOption(id)
     await expect(chooser.locator('option:checked')).toContainText(clients[i])

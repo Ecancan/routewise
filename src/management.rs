@@ -320,6 +320,16 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
             "/api/activity/flow" => {
                 if session_user(app, req).as_deref() != Some(users::administrator_email().as_str()) {
                     sink.error(403, "Administrator required");
+                } else if req.q1("history").as_deref() == Some("1") {
+                    let session = req.q1("session_ref");
+                    let offset = req.q1("offset").as_deref().unwrap_or("0").parse::<u32>();
+                    match offset {
+                        Err(_) => sink.error(400, "Invalid history offset"),
+                        Ok(n) => match crate::flow_history::history(session.as_deref(), n) {
+                            Ok(rows) => sink.send_json(200, &rows),
+                            Err(_) => sink.error(503, "Routing history unavailable"),
+                        },
+                    }
                 } else if req.q1("watch").as_deref() == Some("1") {
                     sink.open_sse(200);
                     let mut revision = u64::MAX;
