@@ -55,7 +55,7 @@ routewise install --hermes
 ```
 
 For Hermes this:
-- creates the loopback bearer token and writes `ROUTEWISE_API_KEY` into `$HERMES_HOME/.env` (without printing it);
+- initializes the private server file without changing `.env`; set `ROUTEWISE_API_KEY` to a managed key separately;
 - installs the `routewise` provider plugin;
 - registers the **`hermes-auto` alias**, with provider `routewise` and model `auto`.
 
@@ -100,7 +100,7 @@ A healthy HTTP endpoint, a `200 /v1/models`, or passing unit tests alone does **
 
 ## 6. Isolated smoke test
 
-Use a fresh temporary directory, not the user's live configuration. Give the test server its own port and `ROUTEWISE_VAR_DIR`; isolate `HERMES_HOME` unless a deliberately approved live-upstream test is needed. Initialize its local token with `HERMES_HOME=<test-home> bin/routewise setup-token` before starting the test server. A noninteractive authenticated Chat Completions test should use the test token without echoing it. Check HTTP status, returned content, and logs without logging authorization headers.
+Use a fresh temporary directory, not the user's live configuration. Give the test server its own port and `ROUTEWISE_VAR_DIR`; isolate `HERMES_HOME` unless a deliberately approved live-upstream test is needed. Initialize its local token with `HERMES_HOME=<test-home> bin/routewise setup-token` before starting the test server. A noninteractive authenticated Chat Completions test should use an active Client or Shared key issued by the test dashboard, never the installation file. Check HTTP status, returned content, and logs without logging authorization headers.
 
 Before finishing an installation, report which of these were actually exercised:
 - clean checkout and `scripts/install.sh` build;

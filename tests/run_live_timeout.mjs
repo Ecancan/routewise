@@ -1,3 +1,4 @@
+import { dashboardEnv, dashboardSession, managedKey } from './dashboard_fixture.mjs'
 // cargo build --locked && node --test tests/run_live_timeout.mjs (Node 22.13+)
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
@@ -91,14 +92,13 @@ async function exercise(t, scenario, stream = false) {
     writeFileSync(file('var/routes.json'), JSON.stringify(cfg))
     writeFileSync(file('var/capability_matrix.json'), JSON.stringify({ models: [{ ...route, quality: { general: 1 } }] }))
     // Replace, don't inherit, the environment. No real CLI, accounts, or API keys.
-    const env = {
+    const env = { ...dashboardEnv,
       HOME: home, XDG_CONFIG_HOME: file('xdg'), HERMES_HOME: file('hermes'), TMPDIR: home,
       PATH: file('bin'), ROUTEWISE_ROOT: root, ROUTEWISE_VAR_DIR: file('var'), CASE: scenario,
     }
     const setup = spawnSync(binary, ['setup-token'], { env })
     assert.ifError(setup.error)
     assert.equal(setup.status, 0, String(setup.stderr))
-    const token = readFileSync(file('hermes/routewise-token'), 'utf8').trim()
     const port = await localPort()
     const url = `http://127.0.0.1:${port}`
     server = spawn(binary, ['serve', '--port', String(port)], { env, stdio: ['ignore', 'ignore', 'pipe'] })
@@ -115,6 +115,7 @@ async function exercise(t, scenario, stream = false) {
     }
     assert.ok(ready, `fixture server did not become ready: ${stderr}`)
 
+    const token = await managedKey(url, await dashboardSession(url))
     const started = performance.now()
     const response = await fetch(url + '/v1/chat/completions', {
       method: 'POST', signal: AbortSignal.timeout(timeoutMs + 8000),

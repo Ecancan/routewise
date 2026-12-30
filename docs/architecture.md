@@ -9,8 +9,8 @@ flowchart LR
         O["OpenCode<br/>routewise/auto"]
     end
 
-    H -->|"OpenAI Chat Completions + local bearer token"| P
-    O -->|"OpenAI Chat Completions + local bearer token"| P
+    H -->|"OpenAI Chat Completions + managed API key"| P
+    O -->|"OpenAI Chat Completions + managed API key"| P
 
     subgraph Router["Routewise · 127.0.0.1:8766"]
         P["HTTP proxy<br/>authenticate request"]
@@ -86,5 +86,5 @@ Detail and the full `/api/*` contract: [docs/README-dashboard.md](README-dashboa
 - `data/routes.example.json` is the tracked default policy.
 - `var/routes.json` is machine policy and is ignored by Git. If absent, the shipped example is read.
 - `var/capability_matrix.json` is generated locally. The default pool requires it for model ranking; do not treat a checked-in example as machine-specific benchmark evidence.
-- The proxy token lives in `$HERMES_HOME/routewise-token`. Upstream OAuth and API credentials remain in their provider-managed stores.
+- Keep `routewise-token` private on the server. Only active Client or Shared keys issued in API Keys authenticate clients. Upstream OAuth and API credentials remain in their provider-managed stores.
 - Routing recommendations about delegation (`direct`, `single`, `parallel`) do not themselves spawn agents. The client harness controls delegation.

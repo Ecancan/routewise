@@ -1,3 +1,4 @@
+import { managedKey } from './dashboard_fixture.mjs'
 // cargo build --locked && node --test tests/orchestration_control.mjs
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
@@ -91,19 +92,8 @@ test('signed-in Orchestration browser flow persists edits and purges private con
   await button('Save workflow').click()
   await expect(button('Start run')).toBeVisible()
   await page.goto(origin + '/dashboard#/api-keys')
-  await page.getByText('Legacy client registrations', { exact: true }).click()
-  await page.getByLabel('Client ID').fill('fixture-runner')
-  await page.getByRole('combobox', { name: 'Client integration' }).selectOption('opencode')
-  await page.getByLabel('Client enabled').check()
-  await page.getByLabel('helper', { exact: true }).check()
-  await page.getByLabel('job', { exact: true }).check()
-  await save('Save client')
-  await page.reload()
-  await page.getByText('Legacy client registrations', { exact: true }).click()
-  await button('fixture-runner').click()
-  await expect(page.getByRole('combobox', { name: 'Client integration' })).toHaveValue('opencode')
-  await page.getByText('Client setup instructions').filter({ visible: true }).click()
-  await expect(page.getByText('node integrations/orchestration/client.mjs sync opencode', { exact: true }).filter({ visible: true })).toBeVisible()
+  await expect(button('Create API Key')).toBeEnabled()
+  await expect(page.getByText('Legacy client registrations', { exact: true })).toHaveCount(0)
   await page.goto(origin + '/dashboard#/orchestration')
   await button('Workflows').click()
   await button('job').click()
@@ -198,6 +188,16 @@ async function fixture(t, configure) {
   return { origin, req, login, change, bearer, path, env, dir, restart: async signal => { await stop(signal); await start() } }
 }
 
+test('installed master grants no loopback client, progress or management access', async t => {
+  const { req, bearer: headers } = await fixture(t)
+  for (const path of ['/v1/models', '/v1/worker/live?session=fixture&after=0', '/api/usage', '/api/limits', '/api/limits?refresh=1', '/api/integrations/status', '/api/me', '/api/clients', '/api/swarm/runs/demo']) {
+    await req(path, 401, { headers })
+  }
+  for (const path of ['/v1/chat/completions', '/api/settings', '/api/clients']) {
+    await req(path, 401, { method: 'POST', headers, body: {} })
+  }
+})
+
 async function progressFixture(t) {
   const f = await fixture(t, (cfg, env, dir) => {
     const cli = join(dir, 'claude-fixture')
@@ -230,6 +230,10 @@ printf '%s\n' '{"type":"result","result":"FINAL-OK","is_error":false}'
     writeFileSync(join(dir, 'capability_matrix.json'), JSON.stringify({ models: cfg.routes.subscription }))
     env.ROUTEWISE_LIVE_STREAM = '1'
   })
+  const session = await f.login(email)
+  await f.change(session)
+  const key = await managedKey(f.origin, session, { scope: 'client', id: 'progress', kind: 'hermes' })
+  f.bearer = { authorization: 'Bearer ' + key }
   const release = () => writeFileSync(join(f.dir, 'release'), '')
   const clientEnv = { ...f.env, ROUTEWISE_BASE_URL: f.origin, ROUTEWISE_API_KEY: f.bearer.authorization.slice(7) }
   const complete = (stream, headers = {}, body = {}) => fetch(f.origin + '/v1/chat/completions', {
@@ -409,7 +413,7 @@ test('canonical Orchestration and legacy routes share access policy and persiste
 })
 
 test('session boundary, origin, legacy denial, and revocation', async t => {
-  const { req, login, change, bearer } = await fixture(t)
+  const { origin, req, login, change, bearer } = await fixture(t)
   for (const path of ['/api/swarm', '/api/swarm/agents', '/api/config?x=1', '/api/worker/live?session=fixture', '/api/activity?limit=1', '/api/evolution']) {
     await req(path, 401)
     await req(path, 401, { headers: bearer })
@@ -420,13 +424,19 @@ test('session boundary, origin, legacy denial, and revocation', async t => {
   const session = await login(email)
   await req('/api/swarm', 403, { headers: session })
   await change(session)
+  const key = await managedKey(origin, session, { scope: 'client', id: 'status', kind: 'hermes' })
+  const managed = { authorization: 'Bearer ' + key }
+  await req('/api/usage', 200, { headers: managed })
+  await req('/api/limits', 200, { headers: managed })
+  await req('/api/limits?refresh=1', 401, { headers: managed })
+  await req('/api/integrations/status', 401, { headers: managed })
   await req('/v1/chat/completions', 401, { method: 'POST', body: {}, headers: session })
-  await req('/v1/chat/completions', 400, { method: 'POST', body: {}, headers: bearer })
+  await req('/v1/chat/completions', 400, { method: 'POST', body: {}, headers: managed })
   await req('/api/swarm', 200, { headers: session })
   await req('/api/worker/live?session=fixture', 200, { headers: session })
   await req('/v1/worker/live?session=fixture&after=0', 401, { headers: session })
   await req('/v1/worker/live?session=fixture&after=0', 401)
-  await req('/v1/worker/live?session=fixture&after=0', 404, { headers: bearer })
+  await req('/v1/worker/live?session=fixture&after=0', 404, { headers: managed })
   await req('/api/swarm', 403, { headers: { ...session, origin: 'https://foreign.example.test' } })
   await req('/api/swarm/scheduler', 403, { method: 'PUT', body: {}, headers: { ...session, origin: 'null' } })
   await req('/api/swarm/agents/test', 403, { method: 'DELETE', headers: session, sameOrigin: false })
@@ -579,14 +589,15 @@ async function dagUpstream(t) {
 
 async function dag(t) {
   const { calls, configure } = await dagUpstream(t)
-  const {req,login,change,bearer,restart} = await fixture(t, configure)
+  const {origin,req,login,change,bearer,restart} = await fixture(t, configure)
   let headers = await login(email); await change(headers)
   const put = async (p,body,status=200) => (await req('/api/swarm/'+p,status,{headers,body,method:'PUT'})).data
   const get = async (p='runs/demo') => (await req('/api/swarm/'+p,200,{headers})).data
   for (const id of ['a','b']) await put('agents/'+id,{role:'worker',model:'openai-api/'+id,rule:'private-'+id},201)
   await put('orchestrations/job',{nodes:{left:'a',right:'b',join:'b'},edges:[['left','join'],['right','join']]},201)
   const start = {orchestration:'job',input:'task',parallelism:2}
-  return {put,get,req,bearer,start,calls,reboot:async signal=>{await restart(signal);headers=await login(email,changed)}}
+  const discovery = { authorization: 'Bearer ' + await managedKey(origin, headers) }
+  return {put,get,req,bearer,discovery,start,calls,reboot:async signal=>{await restart(signal);headers=await login(email,changed)}}
 }
 async function until(predicate) {
   for (let i=0;i<200;i++) {
@@ -649,14 +660,14 @@ test('live flow keeps concurrent DAG attempts separate without leaking input', a
 })
 
 test('custom profiles require a pool, support discovery and protect assigned agents', async t => {
-  const {put,req,bearer,calls,start,get} = await dag(t)
+  const {put,req,bearer,discovery,calls,start,get} = await dag(t)
   const model = 'auto-team'
   const profile = { enabled:true, strategy:'auto-fast', active_pool:'mix', pools:{mix:{name:'Mix',models:['openai-api/b']}} }
   for (const bad of [{strategy:model},{active_pool:undefined},{strategy:undefined}]) {
     await put('profiles',{[model]:{...profile,...bad}},400)
   }
   await put('profiles',{[model]:profile})
-  assert.ok((await req('/v1/models',200,{headers:bearer})).data.data.some(m=>m.id===model))
+  assert.ok((await req('/v1/models',200,{headers:discovery})).data.data.some(m=>m.id===model))
   await put('agents/team',{role:'worker',model,rule:'Test team'},201)
   await put('profiles',{},400)
   await put('orchestrations/job',{nodes:{only:'team'},edges:[]})

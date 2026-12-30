@@ -330,7 +330,8 @@ pub(super) fn listing(
         v
     };
     let mut data = Vec::new();
-    if scoped.is_none() && accepts("routewise", true, true) {
+    let inherited = scoped.map_or(true, |c| c.unrestricted_models());
+    if inherited && accepts("routewise", true, true) {
         data.push(entry("auto", "routewise", true, true, None));
     }
     let profiles: BTreeMap<_, _> = cfg["orchestration"]["profiles"]
@@ -344,7 +345,7 @@ pub(super) fn listing(
         .filter_map(|(id, _)| enabled_profile(cfg, id).map(|profile| (id, profile)))
         .collect();
     let show_direct = direct_enabled(cfg) && provider.as_deref() != Some("routewise");
-    let scoped_auto = scoped.is_some_and(|c| c.allows("auto"))
+    let scoped_auto = !inherited && scoped.is_some_and(|c| c.allows("auto"))
         && provider.as_deref().map_or(true, |p| p == "routewise");
     if show_direct || !profiles.is_empty() || scoped_auto {
         let targets = targets(cfg, key, None);

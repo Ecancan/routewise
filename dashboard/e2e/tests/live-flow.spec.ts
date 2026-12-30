@@ -1,6 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { readdirSync, readFileSync } from 'node:fs'
-import { ARTIFACTS_DIR, BASE_URL, EMAIL, MOCK_URL, PASSWORD, PORT } from '../fixtures/paths'
+import { ARTIFACTS_DIR, BASE_URL, EMAIL, MOCK_URL, PASSWORD } from '../fixtures/paths'
 
 const endpoint = '/api/activity/flow'
 
@@ -15,17 +14,27 @@ test.beforeEach(async ({ page }) => {
 })
 
 test('reverse-order loopback completions fit the viewport, stay pinned and omit private data', async ({ page }, info) => {
-  const homes = readdirSync('../target').filter(name => name.startsWith(`dashboard-e2e-${PORT}-`))
-  expect(homes).toHaveLength(1)
-  const token = readFileSync(`../target/${homes[0]}/routewise-token`, 'utf8').trim()
-  const headers = { Authorization: `Bearer ${token}` }
-  expect((await fetch(BASE_URL + endpoint, { headers })).status).toBe(401)
   const models = ['e2e-dag', 'e2e-alternate']
-  // The router retains at most 32 characters of the client name.
-  const clients = models.map((_, i) => `flow-${info.project.name}-${info.repeatEachIndex.toString(36)}-${i}-wwwwwww`)
+  const clients = ['hermes', 'opencode']
+  const machines = models.map((_, i) => `flow-${info.project.name}-${info.repeatEachIndex.toString(36)}-${i}-wwwwwww`)
+  const keys = await Promise.all(clients.map(async (kind, i) => {
+    const issued = await page.request.post('/api/clients', { headers: { Origin: BASE_URL },
+      data: { action: 'create', scope: 'client', kind, id: machines[i], label: machines[i], models: null } })
+    expect(issued.status()).toBe(200)
+    const { token } = await issued.json()
+    const headers = { Authorization: 'Bearer ' + token }
+    expect((await fetch(BASE_URL + endpoint, { headers })).status).toBe(401)
+    return { headers, token }
+  }))
+  const runningOption = async (i: number) => {
+    const rows = await (await page.request.get(endpoint)).json() as {machine:string; id:string}[]
+    const row = rows.find(r => r.machine === machines[i])
+    expect(row).toBeDefined()
+    return page.getByLabel('Follow request').locator(`option[value="${row!.id}"]`).filter({ hasText: clients[i] })
+  }
   const start = (model: string, i: number) => fetch(`${BASE_URL}/v1/chat/completions`, {
-      method: 'POST', headers: { ...headers, 'Content-Type': 'application/json',
-        'X-Routewise-Client': clients[i], 'X-Routewise-Turn': `private-turn-${i}` },
+      method: 'POST', headers: { ...keys[i].headers, 'Content-Type': 'application/json',
+        'X-Routewise-Client': 'spoofed', 'X-Routewise-Turn': `private-turn-${i}` },
       body: JSON.stringify({ model: `openai-api/${model}`, messages: [{role:'user',content:'hold-live-routing-fixture'}] }),
     }).catch(() => null)
   await page.goto('/dashboard#/live-routing')
@@ -36,14 +45,16 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
   const first = start(models[0], 0)
   const release = (model: string) => fetch(`${MOCK_URL}/release/${model}`, { method: 'POST' })
   try {
+    await expect(diagram).toContainText(machines[0])
     await expect(diagram).toContainText(clients[0])
     await expect(current).toContainText('Primary execution')
     await expect(current).toContainText('running')
     await expect(diagram).toContainText('Requested model matched an eligible direct route')
-    const firstOption = chooser.locator('option').filter({ hasText: clients[0] })
+    const firstOption = await runningOption(0)
     await chooser.selectOption(await firstOption.getAttribute('value') ?? '')
     const second = start(models[1], 1)
-    const secondOption = chooser.locator('option').filter({ hasText: clients[1] })
+    await expect.poll(async () => (await (await page.request.get(endpoint)).json()).some((r: {machine:string}) => r.machine === machines[1])).toBe(true)
+    const secondOption = await runningOption(1)
     await expect(secondOption).toContainText('running')
     await expect.poll(async () => (await release(models[1])).status).toBe(204)
     expect((await second)?.status).toBe(200)
@@ -70,11 +81,11 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
   const snapshot = await page.request.get(endpoint)
   expect(snapshot.status()).toBe(200)
   const text = await snapshot.text()
-  expect(text.includes(token)).toBe(false)
+  for (const { token } of keys) expect(text.includes(token)).toBe(false)
   expect(text).not.toMatch(/private-turn|hold-live-routing-fixture|loopback DAG result|"session"|"address"/)
-  const rows = JSON.parse(text) as {id:string; harness:string}[]
+  const rows = JSON.parse(text) as {id:string; harness:string; machine:string}[]
   const ids = models.map((model,i) => {
-    const row = rows.find(r => r.harness === clients[i])
+    const row = rows.find(r => r.machine === machines[i] && r.harness === clients[i])
     expect(row).toMatchObject({ requested:`openai-api/${model}`, route:'direct', provider:'openai-api',
       selected:model, actual:model, status:'complete', attempts:[{provider:'openai-api',model,status:'complete'}],
       events: [ { kind: 'received' }, { kind: 'selected', reason: expect.any(String) },

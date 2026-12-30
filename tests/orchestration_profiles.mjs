@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { dashboardEnv, dashboardSession, waitForRoutewise } from './dashboard_fixture.mjs'
+import { managedKey, dashboardEnv, dashboardSession, waitForRoutewise } from './dashboard_fixture.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const bin = process.env.ROUTEWISE_BIN || join(root, 'target/debug/routewise')
@@ -65,7 +65,6 @@ async function fixture(t) {
     ROUTEWISE_OPENAI_API_KEY: 'fixture', ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${upstream.address().port}/v1` }
   const setup = spawnSync(bin, ['setup-token'], { env })
   assert.equal(setup.status, 0, String(setup.error || setup.stderr))
-  const bearer = { authorization: 'Bearer ' + readFileSync(join(dir, 'routewise-token'), 'utf8').trim() }
   const probe = createServer()
   probe.listen(0, '127.0.0.1'); await once(probe, 'listening')
   const port = probe.address().port
@@ -84,6 +83,7 @@ async function fixture(t) {
   t.after(async () => { await stop(); rmSync(dir, { recursive: true, force: true }) })
   await boot()
   let session = await dashboardSession(origin)
+  const bearer = { authorization: 'Bearer ' + await managedKey(origin, session) }
   async function request(path, status, { method = 'GET', body, headers = session, stream = false } = {}) {
     const res = await fetch(origin + path, { method, headers: { ...headers, origin, 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(7500) })

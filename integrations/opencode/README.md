@@ -1,5 +1,7 @@
 # OpenCode 1.19.6 with Routewise
 
+Use an active Client or Shared key from **API Keys**, with explicit model access. Never use the server `routewise-token` file, even on loopback.
+
 For a local Routewise server, merge `provider.routewise` from [provider.json](provider.json) into `~/.config/opencode/opencode.jsonc`. Preserve other providers and any existing remote HTTPS endpoint or credential reference. The example reads `ROUTEWISE_API_KEY` from the client environment; set it to the Routewise bearer token, not an upstream provider key.
 
 Check that `opencode models routewise` lists `routewise/auto`. If not, fix provider registration first: OpenCode can report `ProviderModelNotFoundError` as a generic server error before contacting Routewise.

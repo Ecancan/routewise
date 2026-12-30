@@ -153,16 +153,8 @@ pub fn session_user(app: &App, req: &Req) -> Option<String> {
     }
 }
 
-pub fn bearer(app: &App, req: &Req) -> bool {
-    !app.local_token.is_empty()
-        && util::ct_eq(
-            req.header("Authorization").as_bytes(),
-            format!("Bearer {}", app.local_token).as_bytes(),
-        )
-}
-
 pub fn authorized(app: &App, req: &Req) -> bool {
-    bearer(app, req) || session_user(app, req).is_some_and(|email| {
+    session_user(app, req).is_some_and(|email| {
         matches!(req.route(), "/api/me" | "/api/account/password") || ready_account(&email)
     })
 }
@@ -301,7 +293,16 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
         return true;
     }
     let path = req.route();
+    // Public dashboard reads stay anonymous. An explicit credential must be valid;
+    // client status gets aggregate usage and redacted limits, never a forced refresh.
+    if path == "/api/usage" && crate::client_tokens::authenticate(req).is_some() {
+        return false;
+    }
     if PUBLIC_READS.contains(&path) && !(path == "/api/limits" && req.q1("refresh").is_some()) {
+        if req.headers.contains_key("authorization") && crate::client_tokens::authenticate(req).is_none() {
+            sink.error(401, "Invalid client key");
+            return true;
+        }
         return false;
     }
     let allowed = if session_only(path) {

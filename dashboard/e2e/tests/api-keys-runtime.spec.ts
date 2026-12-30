@@ -1,9 +1,17 @@
 import { expect, test } from '@playwright/test'
-import { BASE_URL, EMAIL, PASSWORD } from '../fixtures/paths'
+import { readdirSync, readFileSync } from 'node:fs'
+import { BASE_URL, EMAIL, PASSWORD, PORT } from '../fixtures/paths'
 
-test('API Keys keeps legacy client registration and enforces managed key lifecycle', async ({ page, request }, testInfo) => {
+test('API Keys omits legacy client registration and enforces managed key lifecycle', async ({ page, request }, testInfo) => {
+  const homes = readdirSync('../target').filter(name => name.startsWith(`dashboard-e2e-${PORT}-`))
+  expect(homes).toHaveLength(1)
+  const master = readFileSync(`../target/${homes[0]}/routewise-token`, 'utf8').trim()
+  const headers = { Authorization: 'Bearer ' + master }
+  for (const path of ['/v1/models', '/v1/worker/live', '/api/usage', '/api/limits', '/api/clients', '/api/integrations/status']) {
+    expect((await request.get(path, { headers })).status()).toBe(401)
+  }
+  expect((await request.post('/v1/chat/completions', { headers, data: {} })).status()).toBe(401)
   const origin = { Origin: BASE_URL }
-  const legacy = `legacy-${testInfo.project.name}`
   const id = `key-${testInfo.project.name}`
   const model = 'openai-api/e2e-dag'
   expect((await page.request.post('/api/session', { headers: origin, data: { email: EMAIL, password: PASSWORD } })).status()).toBe(200)
@@ -11,16 +19,8 @@ test('API Keys keeps legacy client registration and enforces managed key lifecyc
   await expect(page).toHaveURL(/#\/api-keys$/)
   const managed = page.getByRole('button', { name: 'Create API Key' })
   await expect(managed).toBeEnabled()
-  await page.getByText('Legacy client registrations', { exact: true }).click({ timeout: 5000 })
-  await page.getByRole('button', { name: 'New client' }).click()
-  await page.getByLabel('Client ID').fill(legacy)
-  await page.getByLabel('Client integration').selectOption('hermes')
-  await page.getByLabel('Client enabled').check()
-  const saved = page.waitForResponse(r => r.url().endsWith(`/api/orchestration/clients/${legacy}`) && r.request().method() === 'PUT')
-  await page.getByRole('button', { name: 'Save client' }).click()
-  expect((await saved).ok()).toBe(true)
-  const policy = await page.request.get('/api/orchestration')
-  expect((await policy.json()).clients[legacy]).toMatchObject({ enabled: true, integration: 'hermes' })
+  await expect(page.getByText('Legacy client registrations', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('Registered clients', { exact: true })).toHaveCount(0)
 
   await managed.click()
   let dialog = page.getByRole('dialog')

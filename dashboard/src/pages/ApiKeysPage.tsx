@@ -14,9 +14,6 @@ import { Label } from '@/components/ui/label'
 import { notifySaved, notifySaveError } from '@/lib/save-feedback'
 import { ClientSetup } from './ClientSetup'
 import { CLIENT_TARGETS, selectClass, type ClientKind } from './client-targets'
-import { ClientEditor } from './orchestration/Editors'
-import { useWorkspace } from './orchestration/useWorkspace'
-
 type Access = string[] | null
 type Scope = 'shared' | 'client'
 type Permissions = { models: Access; agents: string[]; workflows: string[] }
@@ -46,7 +43,6 @@ export function ApiKeysPage() {
   const [overlay, setOverlay] = useState<Overlay>()
   const [previewError, setPreviewError] = useState('')
   const [copyStatus, setCopyStatus] = useState('')
-  const [legacyOpened, setLegacyOpened] = useState(false)
   const inFlight = useRef(false)
   const lifetime = useRef<AbortController | null>(null)
 
@@ -155,11 +151,6 @@ export function ApiKeysPage() {
         </div>)}
       </CardContent>
     </Card>
-    <details className="min-w-0 rounded-lg border p-4" onToggle={event => { if (event.currentTarget.open) setLegacyOpened(true) }}>
-      <summary className="cursor-pointer text-sm font-medium">Legacy client registrations</summary>
-      <p className="mt-2 text-sm text-muted-foreground">Manage existing client IDs, grants, and setup hints here. These registrations do not issue API keys.</p>
-      {legacyOpened && <LegacyRegistrations />}
-    </details>
     {data && (overlay?.type === 'edit' || overlay?.type === 'create') && <KeyEditor client={overlay.type === 'edit' ? overlay.client : undefined} kind={kind} available={data} busy={busy} close={() => setOverlay(undefined)} save={change => void submit(change)} />}
     {(overlay?.type === 'rotate' || overlay?.type === 'revoke') && <AlertDialog open onOpenChange={open => { if (!open && !busy) setOverlay(undefined) }}>
       <AlertDialogContent>
@@ -191,14 +182,6 @@ export function ApiKeysPage() {
         </DialogFooter>
       </DialogContent>
     </Dialog>}
-  </div>
-}
-
-function LegacyRegistrations() {
-  const { orchestration, error, busy, run, load, save, remove } = useWorkspace('legacy clients')
-  return <div className="mt-3 min-w-0">
-    {error && <Alert variant="destructive"><AlertDescription>{error}<Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void run(load)}>Retry loading registrations</Button></AlertDescription></Alert>}
-    {orchestration ? <ClientEditor orchestration={orchestration} busy={busy} save={save} remove={remove} /> : !error && <p role="status" className="text-sm text-muted-foreground">Loading registrations…</p>}
   </div>
 }
 

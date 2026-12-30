@@ -1,12 +1,12 @@
 import { Activity, useId, useState } from 'react'
 import { ApiError } from '@/api/client'
 import { profiles, recordPath, roles, orchestrationApi } from '@/api/orchestration'
-import type { Agent, Budget, Client, Graph, Provider, Role, Run, Scheduler, Start, Orchestration } from '@/api/orchestration'
+import type { Agent, Budget, Graph, Provider, Role, Run, Scheduler, Start, Orchestration } from '@/api/orchestration'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import type { Act } from './useWorkspace'
-import { help, panel as box, Remove, SectionTitle, selectClass, summary, wrap } from './Presentation'
+import { help, panel as box, Remove, SectionTitle, selectClass, summary } from './Presentation'
 
 type Editor = { busy: boolean; save: (path: string, body: unknown, after?: () => void) => Promise<void>; remove: (path: string, after?: () => void) => Promise<void> }
 const idPattern = '[A-Za-z0-9_\\-]{1,64}'
@@ -26,10 +26,6 @@ function useRecordDrafts() {
     pick(id)
   }
   return { current, visited, newVersion, pick, finish }
-}
-
-function Choices({ ids, chosen, onChange }: { ids: string[]; chosen: string[]; onChange: (next: string[]) => void }) {
-  return ids.length ? <div className="flex flex-wrap gap-x-4 gap-y-1">{ids.map(id => <label key={id} className="flex min-h-8 min-w-0 items-center gap-2 text-sm"><input className={check} type="checkbox" checked={chosen.includes(id)} onChange={e => onChange(e.target.checked ? [...chosen, id] : chosen.filter(i => i !== id))} /><span className={wrap}>{id}</span></label>)}</div> : <p className={help}>No records to grant. Create one in the corresponding section first.</p>
 }
 
 function Picker({ ids, current, label, select, busy }: { ids: string[]; current: string; label: string; select: (v: string) => void; busy: boolean }) {
@@ -70,39 +66,6 @@ function AgentForm({ current, agent, select, models, orchestration, save, remove
       </details>}
     </fieldset>
   </form>
-}
-
-export function ClientEditor(props: Editor & { orchestration: Orchestration }) {
-  const { current, visited, newVersion, pick, finish } = useRecordDrafts()
-  const ids = Object.keys(props.orchestration.clients)
-  return <section className={box}><SectionTitle title="Registered clients">{ids.length ? 'Select a client to manage its grants.' : 'No registered clients yet. Use New client to add one.'} Credentials are provisioned separately; grants do not authorize panel runs.</SectionTitle>
-    <Picker ids={ids} current={current} label="client" select={pick} busy={props.busy} />
-    {visited.map(id => <Activity key={id || `:${newVersion}`} mode={current === id ? 'visible' : 'hidden'}><ClientForm {...props} current={id} client={props.orchestration.clients[id]} select={finish} /></Activity>)}
-  </section>
-}
-
-function ClientForm({ current, client, orchestration, select, save, remove, busy }: Editor & { current: string; client?: Client; orchestration: Orchestration; select: (id: string) => void }) {
-  const [id, setId] = useState(current)
-  const [enabled, setEnabled] = useState(client?.enabled ?? false)
-  const [agents, setAgents] = useState(client?.agents ?? [])
-  const [graphs, setGraphs] = useState(client?.workflows ?? [])
-  const [integration, setIntegration] = useState<NonNullable<Client['integration']> | ''>(client?.integration ?? '')
-  const sync = integration === 'hermes' || integration === 'opencode'
-  return <form onSubmit={e => { e.preventDefault(); void save(recordPath('clients', current || id), { enabled, agents, workflows: graphs, ...(integration && { integration }) }, () => select(id)) }}><fieldset className="space-y-3" disabled={busy}>
-    <label className="block text-sm">Client ID<Input required pattern={idPattern} value={id} readOnly={!!current} onChange={e => setId(e.target.value)} /></label>
-    <label className="block text-sm">Client integration<select className={selectClass} value={integration} onChange={e => setIntegration(e.target.value as typeof integration)}>
-      <option value="">Generic Chat Completions</option><option value="hermes">Hermes</option><option value="opencode">OpenCode</option><option value="codex">Codex (MCP)</option><option value="claude">Claude Code (MCP)</option>
-    </select></label>
-    <details className="space-y-1 border-t pt-2 text-sm"><summary className={summary}>Client setup instructions</summary>
-      <p>{sync ? 'Generate a fresh config fragment from the bearer catalog. Review it before merging into a client config.' : integration ? 'Use the repository stdio MCP example. Routewise is an explicit tool call, not the native model provider.' : 'Fetch the current bearer catalog, then send the exact model ID or auto.'}</p>
-      <code className="break-all">node integrations/orchestration/client.mjs {sync ? `sync ${integration}` : integration ? 'mcp' : 'models'}</code>
-      <p className={help}>Setup hint only. No credentials are stored, no sync runs from the browser, and this selection does not alter grants or routing.</p>
-    </details>
-    <label className="block text-sm"><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /> Client enabled</label>
-    <fieldset><legend>Agent grants</legend><Choices ids={Object.keys(orchestration.agents)} chosen={agents} onChange={setAgents} /></fieldset>
-    <fieldset><legend>Workflow grants</legend><Choices ids={Object.keys(orchestration.workflows)} chosen={graphs} onChange={setGraphs} /></fieldset>
-    <div className="flex flex-wrap gap-2"><Button disabled={!current && Object.hasOwn(orchestration.clients, id)}>Save client</Button>{current && <Remove label="Delete client" action={() => void remove(recordPath('clients', current), () => select(''))} />}</div>
-  </fieldset></form>
 }
 
 export function GraphEditor(props: Editor & { orchestration: Orchestration; act: Act; onRun: (id: string) => void }) {

@@ -76,12 +76,10 @@ OPENROUTER_API_KEY=sk-or-... scripts/serve.sh   # http://127.0.0.1:8766/health
 
 > Install from Git. The unrelated `routewise` package on PyPI is **not** this project. Already running a 0.3 (Python) install? See [Upgrading](#upgrading).
 
-Test it:
+Sign in at `/dashboard#/api-keys`, issue a Client or Shared key with model access, and load it privately as `ROUTEWISE_API_KEY`. Never use the server installation file, even on loopback.
 
 ```bash
-TOKEN=$(cat ~/.config/routewise/routewise-token)
-curl -s http://127.0.0.1:8766/v1/chat/completions \
-  -H "Authorization: Bearer $TOKEN" \
+printf 'Authorization: Bearer %s\n' "${ROUTEWISE_API_KEY:?}" | curl -s -H @- http://127.0.0.1:8766/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"auto","messages":[{"role":"user","content":"Say OK"}]}'
 ```
@@ -166,7 +164,7 @@ Edit `var/routes.json`. The settings that matter for a server install:
 - `fallback_free_only: true` means "when every subscription fails, use only verified zero-price OpenRouter models, never a paid one".
 - `allowed_hosts` is filled in at [Step 9](#step-9--publish-privately-with-tailscale).
 
-Create the bearer token that clients will use (stored with mode `0600`, value never printed):
+Initialize the private server file (mode `0600`). Keep it on upgrades. It is not a client key and grants no HTTP access:
 
 ```bash
 bin/routewise setup-token
@@ -316,7 +314,7 @@ sudo systemctl restart routewise
 
 ### Step 10 — Connect Hermes Agent and OpenCode
 
-Copy the token to each client privately (for example `scp`), save it as a file with mode `0600` and **no trailing newline**, and point the client at the router. The model is always `auto`.
+Sign in to **API Keys** (`/dashboard#/api-keys`) as administrator. Issue a Client key per installation (or an intentional Shared key), set model permissions and save the one-time value privately. For `auto`, grant the alias and allowed concrete targets, or explicitly inherit router access. Keep file-based keys at mode `0600` without a trailing newline. Never distribute `routewise-token`.
 
 **Hermes Agent** — create a model-provider plugin:
 
@@ -390,9 +388,8 @@ Run `opencode models | grep routewise` and select `routewise/auto`.
 A healthy `/health` proves nothing about inference. Verify each route with a real request:
 
 ```bash
-TOKEN=$(cat ~/.config/routewise/remote-token)
-URL=https://<router-host>.<tailnet>.ts.net/v1/chat/completions
-curl -s "$URL" -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+URL='https://<router-host>.<tailnet>.ts.net/v1/chat/completions'
+printf 'Authorization: Bearer %s\n' "$(cat ~/.config/routewise/remote-token)" | curl -s "$URL" -H @- -H 'content-type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"Write a Python one-liner that reverses a string s."}]}'
 ```
 
@@ -471,7 +468,7 @@ routewise doctor           # which upstreams are usable here (CLI or API key); n
 routewise install          # optional: register the provider with Hermes and/or OpenCode
 routewise dashboard-user   # list dashboard accounts or set a password
 routewise build-matrix     # rebuild the capability matrix
-routewise setup-token      # create or reuse the loopback bearer token
+routewise setup-token      # initialize the private server file (not a client key)
 routewise import-outcomes  # offline, opt-in import of Hermes sessions into evolution outcomes
 routewise version
 ```
@@ -558,7 +555,7 @@ Old names keep working — `JEV_ROUTER_*`/`JEV_AUTO_API_KEY` environment variabl
 ## FAQ
 
 **Is this an OpenAI-compatible proxy?**
-Yes. Routewise serves `/v1/chat/completions` (streaming and tool calls) and authenticated `/v1/models`. Send the Routewise client bearer; anonymous model discovery returns `401`. The unfiltered list always includes legacy `auto` and may include enabled `auto-*` profiles and eligible direct `provider/model` IDs, subject to the effective capability matrix, readiness and catalog policy. The `?provider=openrouter` filter excludes `auto` and all profiles. Visibility is not a lasting entitlement. `auto` uses legacy automatic routing; an exact advertised direct ID selects that provider/model for one attempt and does not fall back. See [model discovery and direct chat](docs/orchestration-catalog.md).
+Yes. Routewise serves `/v1/chat/completions` (streaming and tool calls) and authenticated `/v1/models`. Send the Routewise client bearer; anonymous model discovery returns `401`. With inherited access the unfiltered list includes legacy `auto` and may include enabled `auto-*` profiles and eligible direct `provider/model` IDs, subject to the effective capability matrix, readiness and catalog policy. The `?provider=openrouter` filter excludes `auto` and all profiles. Visibility is not a lasting entitlement. `auto` uses legacy automatic routing; an exact advertised direct ID selects that provider/model for one attempt and does not fall back. See [model discovery and direct chat](docs/orchestration-catalog.md).
 
 **Can I use my Claude subscription as a normal model through the router?**
 No. Routewise does not reuse Claude subscription credentials as an API. It runs the official Claude Code CLI as a worker that completes tasks with its own tools and returns a report.

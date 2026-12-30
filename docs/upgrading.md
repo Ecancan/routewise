@@ -1,5 +1,7 @@
 # Upgrading Routewise
 
+**Client migration required:** Keep the private server token file, but replace old bearers on each client (including local and SSH-launched ACP adapters) with active Client or Shared keys from **API Keys**. Explicitly grant models, agents and workflows as needed. Neither the installation file nor environment bindings authorize requests. `setup-token` no longer populates `.env`.
+
 Every install is a Git checkout started through `scripts/serve.sh`. Upgrades keep the service
 definition, `var/`, the bearer token, usage history, dashboard accounts and vendor logins.
 See the migration notes below for any on-disk format changes.

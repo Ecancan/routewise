@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { dashboardEnv, dashboardSession, waitForRoutewise } from './dashboard_fixture.mjs'
+import { managedKey, dashboardEnv, dashboardSession, waitForRoutewise } from './dashboard_fixture.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const BIN = process.env.ROUTEWISE_BIN || join(ROOT, 'target/release/routewise')
@@ -130,14 +130,17 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
   const full = { ...base, ...dashboardEnv, ...env }
   const tok = spawnSync(BIN, ['setup-token'], { env: full })
   assert.equal(tok.status, 0, String(tok.stderr))
-  const token = readFileSync(join(xdg, 'routewise', 'routewise-token'), 'utf8').trim()
   const port = 20000 + Math.floor(Math.random() * 20000)
   const child = spawn(BIN, ['serve', '--port', String(port)], { env: full, stdio: ['ignore', 'ignore', 'pipe'] })
   let logs = ''
   child.stderr.on('data', chunk => { logs = (logs + chunk).slice(-8192) })
   const stop = () => { child.kill(); rmSync(dir, { recursive: true, force: true }) }
+  let session, token
   try {
-    await waitForRoutewise(child, `http://127.0.0.1:${port}`)
+    const origin = `http://127.0.0.1:${port}`
+    await waitForRoutewise(child, origin)
+    session = await dashboardSession(origin)
+    token = await managedKey(origin, session)
   } catch (error) {
     stop()
     throw error
@@ -152,16 +155,14 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
     headers: auth ? { authorization: `Bearer ${token}` } : {},
   })
 
-  let session
   const activity = async () => {
     const origin = `http://127.0.0.1:${port}`
-    session ??= dashboardSession(origin)
-    const response = await fetch(origin + '/api/activity', { headers: await session })
+    const response = await fetch(origin + '/api/activity', { headers: session })
     assert.equal(response.status, 200)
     return response.json()
   }
   const client = (args, body) => runClient(`http://127.0.0.1:${port}`, token, args, body)
-  return { ask, models, client, stop, logs: () => logs, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8'), workerPreflights: () => readFileSync(preflights, 'utf8') }
+  return { ask, models, client, session, token, stop, logs: () => logs, origin: `http://127.0.0.1:${port}`, env: full, activity, workerRuns: () => readFileSync(runs, 'utf8'), workerPreflights: () => readFileSync(preflights, 'utf8') }
 }
 
 test('ACP dashboard persists policy and gates bridge traffic', async t => {
@@ -171,10 +172,10 @@ test('ACP dashboard persists policy and gates bridge traffic', async t => {
     ROUTEWISE_OPENAI_BASE_URL:`http://127.0.0.1:${mock.port}/v1`}})
   t.after(rw.stop)
   const url = rw.origin+'/api/acp'
-  const token = readFileSync(join(rw.env.XDG_CONFIG_HOME,'routewise','routewise-token'),'utf8').trim()
+  const token = rw.token
   const auth = {authorization:`Bearer ${token}`}
   assert.equal((await fetch(url,{headers:auth})).status,401)
-  const headers = {...await dashboardSession(rw.origin),origin:rw.origin,'content-type':'application/json'}
+  const headers = {...rw.session,origin:rw.origin,'content-type':'application/json'}
   const save = policy => fetch(url,{method:'POST',headers,body:JSON.stringify(policy)})
   const ask = () => fetch(rw.origin+'/v1/chat/completions',{method:'POST', headers:{...auth,'content-type':'application/json','x-routewise-bridge':'acp'},body:JSON.stringify({model:'auto',messages:[{role:'user',content:'hi'}]})})
   assert.equal((await ask()).status,403)
@@ -226,8 +227,8 @@ test('runtime profiles, scoped grants and actual reviewer linkage', async t => {
   const mock = await startMock()
   t.after(() => mock.server.close())
   const owner = dashboardEnv.ROUTEWISE_DASHBOARD_EMAIL
-  const secret = crypto.randomUUID()
-  const digest = createHash('sha256').update(secret).digest('hex')
+  const legacy = crypto.randomUUID()
+  const digest = createHash('sha256').update(legacy).digest('hex')
   const agent = role => ({ owner, role, model: 'auto-quality', rules: [{ version: 1, content: `private-${role}` }] })
   const rw = await boot({route:{provider:'openai-api',model:'a'}, env:{ROUTEWISE_OPENAI_API_KEY:'fixture',
     ROUTEWISE_OPENAI_BASE_URL:`http://127.0.0.1:${mock.port}/v1`, ROUTEWISE_SWARM_BINDINGS:JSON.stringify({[digest]:{owner,client:'local'}})},
@@ -245,6 +246,10 @@ test('runtime profiles, scoped grants and actual reviewer linkage', async t => {
   }
   assert.deepEqual(mock.seen.map(x=>x.body.model),['a','b'])
   assert.equal((await rw.ask({model:'auto-quality',metadata:{agent_id:'lead'}})).status,403)
+  const old = { authorization: 'Bearer ' + legacy }
+  assert.equal((await fetch(rw.origin + '/v1/chat/completions', { method: 'POST', headers: old, body: '{}' })).status, 401)
+  assert.equal((await fetch(rw.origin + '/v1/worker/live', { headers: old })).status, 401)
+  const secret = await managedKey(rw.origin, rw.session, { agents: ['lead', 'check'] })
   const headers={authorization:`Bearer ${secret}`,'content-type':'application/json'}
   const call = metadata => fetch(rw.origin+'/v1/chat/completions',{method:'POST',headers,body:JSON.stringify({model:'auto-quality',messages:[{role:'user',content:'hello'}],metadata})})
   const { stdout, stderr } = await runClient(rw.origin, secret, ['chat', '--show-swarm-id'], {
@@ -263,7 +268,7 @@ test('runtime profiles, scoped grants and actual reviewer linkage', async t => {
   assert.deepEqual(mock.seen.slice(2).map(x=>[x.body.model,x.body.messages[0].content]),[['b','private-orchestrator'],['a','private-reviewer']])
   const url=rw.origin+'/api/swarm/monitor'
   assert.equal((await fetch(url,{headers})).status,401)
-  const session = await dashboardSession(rw.origin)
+  const session = rw.session
   const monitor=await (await fetch(url,{headers:session})).json()
   assert.equal(monitor.scheduler.active,0)
   assert.equal(monitor.runs.length,2)
@@ -278,8 +283,8 @@ test('switching active profile pools changes the actual JSON and SSE upstream', 
   t.after(() => mock.server.close())
   const model = 'auto-fast'
   const owner = dashboardEnv.ROUTEWISE_DASHBOARD_EMAIL
-  const grant = crypto.randomUUID()
-  const digest = createHash('sha256').update(grant).digest('hex')
+  const legacy = crypto.randomUUID()
+  const digest = createHash('sha256').update(legacy).digest('hex')
   const pools = {
     first: { name: 'Private primary pool', models: ['openai-api/a'] },
     second: { name: 'Private alternate pool', models: ['openai-api/b'] },
@@ -301,7 +306,11 @@ test('switching active profile pools changes the actual JSON and SSE upstream', 
     })) }))
   } })
   t.after(rw.stop)
-  const session = await dashboardSession(rw.origin)
+  const session = rw.session
+  const old = { authorization: 'Bearer ' + legacy }
+  assert.equal((await fetch(rw.origin + '/v1/chat/completions', { method: 'POST', headers: old, body: '{}' })).status, 401)
+  assert.equal((await fetch(rw.origin + '/v1/worker/live', { headers: old })).status, 401)
+  const grant = await managedKey(rw.origin, rw.session, { agents: ['helper'] })
   const select = async active_pool => {
     const saved = await fetch(rw.origin + '/api/swarm/profiles', { method: 'PUT',
       headers: { ...session, origin: rw.origin, 'content-type': 'application/json' },
