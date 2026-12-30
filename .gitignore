@@ -34,3 +34,4 @@ artifacts/
 *.orig
 *.swp
 pr-body.md
+.openidea
