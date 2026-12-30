@@ -277,12 +277,12 @@ impl Scheduler {
 
     // Unconfigured standalone Auto has one root, not a team sharing the
     // request budget. Keep byte reservations intact, including across retries.
-    pub(crate) fn new_standalone_auto(&self) -> Result<Agent, Error> {
+    pub(crate) fn new_standalone_auto(&self, limit: Option<u64>) -> Result<Agent, Error> {
         let cfg = &self.0.config;
-        if cfg != &SchedulerConfig::default() {
+        if limit.is_none() && cfg != &SchedulerConfig::default() {
             return self.new_orchestration();
         }
-        self.new_scope(Some(Budget { tokens: cfg.orchestration.tokens, ..cfg.agent.clone() }))
+        self.new_scope(Some(Budget { tokens: limit.unwrap_or(cfg.orchestration.tokens), ..cfg.agent.clone() }))
     }
 
     fn new_scope(&self, root_budget: Option<Budget>) -> Result<Agent, Error> {

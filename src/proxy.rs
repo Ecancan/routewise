@@ -2273,8 +2273,12 @@ fn auto_root(
     scheduler: &crate::orchestration_scheduler::Scheduler,
     cfg: &Value,
 ) -> Result<crate::orchestration_scheduler::Agent, Failure> {
-    if cfg["orchestration"].get("scheduler").is_none() {
-        scheduler.new_standalone_auto()
+    let policy = &cfg["orchestration"]["scheduler"];
+    let limit = policy["auto_max_tokens"].as_u64();
+    // The dashboard serializes an empty provider list even without overrides.
+    let defaults = policy.is_null() || policy == &json!({}) || policy == &json!({"providers": {}});
+    if limit.is_some() || defaults {
+        scheduler.new_standalone_auto(limit)
     } else {
         scheduler.new_orchestration()
     }.map_err(|_| admission::denied())

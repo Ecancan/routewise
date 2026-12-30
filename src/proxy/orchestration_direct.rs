@@ -498,6 +498,10 @@ pub(crate) fn chat(
     let started = Instant::now();
     let root = match scope {
         Some(r) => r.agent.clone(),
+        // Managed Auto uses profile ranking, but is still standalone outside a workflow.
+        None if requested == "auto" && managed.is_some() => {
+            super::auto_root(&app.runtime.scheduler, cfg)?
+        }
         None => app
             .runtime
             .scheduler
