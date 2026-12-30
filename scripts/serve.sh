@@ -8,6 +8,7 @@ ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BIN="$ROOT/bin/routewise"
 # Supervisors start with a minimal PATH; rustup installs cargo under ~/.cargo/bin.
 PATH="${CARGO_HOME:-${HOME:-}/.cargo}/bin:$PATH"
+[ ! -d "$ROOT/bin/acp/bin" ] || PATH="$ROOT/bin/acp/bin:$PATH"
 export PATH
 # Pre-0.4 form `serve.sh -- --port N` still works.
 if [ "${1:-}" = "--" ]; then shift; fi
