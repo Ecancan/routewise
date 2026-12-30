@@ -314,6 +314,18 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
             "/api/activity/flow" => {
                 if session_user(app, req).as_deref() != Some(users::administrator_email().as_str()) {
                     sink.error(403, "Administrator required");
+                } else if req.q1("watch").as_deref() == Some("1") {
+                    sink.open_sse(200);
+                    let mut revision = u64::MAX;
+                    while !sink.disconnected() {
+                        let Some(next) = crate::flow::wait_for_change(revision) else { break };
+                        if session_user(app, req).as_deref() != Some(users::administrator_email().as_str()) {
+                            break;
+                        }
+                        let frame = if next == revision { ": keepalive\n\n" } else { "data: changed\n\n" };
+                        if sink.write(frame.as_bytes().to_vec()).is_err() { break; }
+                        revision = next;
+                    }
                 } else { sink.send_json(200, &crate::flow::snapshot()); }
             }
             "/api/config" => sink.send_json(200, &legacy_config(app.cfg())),
