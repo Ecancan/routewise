@@ -6,7 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Dialog, DialogTrigger, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { usePolling } from '@/state/usePolling'
 import { useSession } from '@/state/session-context'
-import { selectClass, help } from './Presentation'
+import { selectClass, help } from '../orchestration/Presentation'
 import { fullModelId, maxModels, maxPools, poolIssue } from './profile-validation'
 
 type Props = { id?: string; orchestration: Orchestration; options: Options; busy: boolean; unsaved: boolean; save: (path: string, body: unknown, after?: () => void) => Promise<void> }
@@ -20,12 +20,10 @@ const capability = (value?: boolean) => value === undefined ? '—' : value ? 'Y
 
 export function ProfileDialog(props: Props) {
   const [open,setOpen] = useState(false)
-  const {id,orchestration,busy,unsaved}=props
-  const p=id && orchestration.profiles[id] || undefined
-  const pool=p?.active_pool && p.pools?.[p.active_pool]
+  const {id,busy,unsaved}=props
   return <Dialog open={open} onOpenChange={setOpen}>
     <DialogTrigger asChild><Button type="button" size="sm" variant={id?'outline':'default'} disabled={busy||unsaved} aria-label={id?`Models for ${id}`:'New profile'} className="max-w-full">
-      {id?<span className="truncate">{pool?`${pool.name} · ${pool.models.length}`:'Dynamic default'} · Models</span>:'New profile'}
+      {id?'Inspect models':'New profile'}
     </Button></DialogTrigger>
     {open && <Picker {...props} close={()=>setOpen(false)} />}
   </Dialog>
@@ -64,7 +62,7 @@ function Picker({id,orchestration,options,busy,save,close}:Props & {close:()=>vo
   const providers=[...new Set(all.map(m=>m.split('/')[0]))].sort()
   const chosen=new Set(members)
   const savedMembers=new Set(savedPool?.models)
-  const catalogIssue=(m: string) => !catalog.has(m) ? 'Not in current catalog' : orchestration.catalog.enabled===false || orchestration.catalog.deny?.includes(m) || (orchestration.catalog.allow&&!orchestration.catalog.allow.includes(m)) ? 'Blocked by catalog' : metrics.get(m)?.available===false ? 'Unavailable in matrix' : ''
+  const catalogIssue=(m: string) => !catalog.has(m) ? 'Not in model inventory' : orchestration.catalog.deny?.includes(m) || (orchestration.catalog.allow&&!orchestration.catalog.allow.includes(m)) ? 'Blocked by visibility lists' : metrics.get(m)?.available===false ? 'Unavailable in matrix' : ''
   const preview=(m: string) => (!savedPool || savedMembers.has(m)) && !catalogIssue(m)
   const rows=all.filter(m=>(!provider||m.startsWith(`${provider}/`))&&(!only||chosen.has(m))&&(!candidatesOnly||preview(m))&&m.toLowerCase().includes(query.trim().toLowerCase()))
   const dynamic=!key
@@ -93,7 +91,7 @@ function Picker({id,orchestration,options,busy,save,close}:Props & {close:()=>vo
   return <DialogContent showCloseButton={false} className="max-h-[92dvh] min-w-0 grid-cols-[minmax(0,1fr)] overflow-y-auto p-4 sm:max-w-4xl sm:p-6" onEscapeKeyDown={e=>{e.preventDefault();requestClose()}} onInteractOutside={e=>{e.preventDefault();requestClose()}}>
     <div className="space-y-1"><DialogTitle className="wrap-anywhere">{id?`${id} models`:'New profile'}</DialogTitle>
       <DialogDescription className="wrap-anywhere">{id?`Saved pool: ${savedPool?`${savedPool.name} (${savedPool.models.length} models)`:'Dynamic default'} · ${original?.enabled?'enabled':'disabled'}. `:''}Ranking: {ranking[!custom && id ? id : strategy]}. Access and capabilities are checked per request.</DialogDescription></div>
-    {orchestration.catalog.enabled===false&&<p className="text-sm">Direct catalog is off. You can inspect models, but no model can serve this profile.</p>}
+    {orchestration.catalog.enabled===false&&<p className="text-sm">Direct requests are off. Named Auto profiles still evaluate their pools and request eligibility.</p>}
     <fieldset disabled={!admin||busy} className="grid min-w-0 items-end gap-3 text-sm sm:grid-cols-3">
       {!id&&<label className="grid gap-1">Profile ID<Input value={alias} placeholder="auto-team" onChange={e=>setAlias(e.target.value)} /></label>}
       {custom&&<label className="grid gap-1">Ranking strategy<select className={selectClass} value={strategy} onChange={e=>setStrategy(profiles.find(p=>p===e.target.value)??'auto-quality')}>{profiles.map(p=><option key={p}>{p}</option>)}</select></label>}
@@ -131,7 +129,7 @@ function Picker({id,orchestration,options,busy,save,close}:Props & {close:()=>vo
       {!rows.length&&<p className="p-3">No matching models</p>}
       {limit<rows.length&&<Button variant="ghost" onClick={()=>setLimit(limit+50)}>Show more</Button>}
     </div>
-    <p className={help}>{matrix.loading?'Loading matrix…':matrix.error?'Matrix unavailable. Model selection still works.':'Quality percentiles · ≈ estimated · — not reported.'} {id?'Saved candidates reflect the saved pool and known catalog restrictions, not runtime eligibility.':'Pool membership does not grant provider access.'}</p>
+    <p className={help}>{matrix.loading?'Loading matrix…':matrix.error?'Matrix unavailable. Model selection still works.':'Quality percentiles · ≈ estimated · — not reported.'} {id?'Saved candidates reflect the saved pool and known policy restrictions, not client discovery or runtime eligibility.':'Pool membership does not grant provider access.'}</p>
     {admin&&dirty&&issue&&<p role="status" className="text-sm text-destructive">{issue}</p>}
     {discard&&<div role="group" aria-label="Unsaved profile changes" className="flex flex-wrap items-center gap-2 rounded-md border p-3 text-sm">
       <p className="grow">Discard unsaved profile changes?</p>

@@ -1221,7 +1221,7 @@ if [ "$2" = 'Reply OK' ]; then
         probe-malformed) printf 'invalid JSON\n'; exit 0 ;;
         probe-timeout) exec /bin/sleep 2 ;;
         probe-pipes) /bin/sleep 2 & ;;
-        shared) /bin/sleep 0.7 ;;
+        shared) /bin/sleep 1.1 ;;
     esac
     printf '%s\n' '{"type":"result","is_error":false,"result":"OK"}'
 else
@@ -1230,7 +1230,7 @@ else
     [ "$(/bin/cat)" = 'USER: Finish the task' ] || exit 2
     case "$mode" in
         job-malformed) printf 'invalid JSON\n'; exit 0 ;;
-        shared) /bin/sleep 0.7 ;;
+        shared) /bin/sleep 1.9 ;;
     esac
     printf '%s\n' '{"type":"result","is_error":false,"result":"done"}'
 fi
@@ -1261,7 +1261,9 @@ fi
                 ("zero", 0.0, ""),
                 ("probe-timeout", 0.5, "probe\n"),
                 ("probe-pipes", 0.5, "probe\n"),
-                ("shared", 1.0, "probe\njob\n"),
+                // The 1.1 s probe leaves 1.1 s for process overhead and job startup.
+                // The 1.9 s job still times out only when it shares the deadline.
+                ("shared", 2.2, "probe\njob\n"),
             ] {
                 let (result, calls, elapsed) = preflight_fixture(exact, mode, timeout);
                 let outcome = result.as_ref().err().map(|e| (e.status, e.kind));

@@ -14,16 +14,19 @@ async function login(page: Page) {
   const session = page.waitForResponse((r) => r.url() === `${BASE_URL}/api/session` && r.request().method() === 'POST')
   await page.getByRole('button', { name: 'Sign in' }).click()
   expect((await session).status()).toBe(200)
+  const lists = page.getByText('Visibility lists', { exact: true })
+  await expect(lists).toBeVisible()
+  if (!(await denied(page).isVisible())) await lists.click()
   await expect(denied(page)).toBeVisible()
 }
 
 test.beforeEach(async ({ page }) => {
   await page.route('**/*', (r) => new URL(r.request().url()).origin === BASE_URL ? r.continue() : r.abort())
-  await page.goto('/dashboard#/orchestration')
+  await page.goto('/dashboard#/models')
   await login(page)
 })
 
-test('Orchestration rejects once, keeps the draft, then confirms one write even when refresh fails', async ({ page }, info) => {
+test('Models rejects once, keeps the draft, then confirms one write even when refresh fails', async ({ page }, info) => {
   const draft = `fixture/${info.project.name}`
   const shots = path.join(ARTIFACTS_DIR, 'screenshots')
   const shot = (name: string) => page.screenshot({ path: path.join(shots, `${info.project.name}-${name}.png`), animations: 'disabled' })
@@ -44,10 +47,10 @@ test('Orchestration rejects once, keeps the draft, then confirms one write even 
   failRead = true
   await save(page).click()
   await expect(notices(page).getByText('Saved', { exact: true })).toHaveCount(1)
-  await expect(page.getByRole('alert')).toContainText('Could not refresh Orchestration')
+  await expect(page.getByRole('alert')).toContainText('Could not refresh Models')
   await expect(save(page)).toHaveCount(0)
   await shot('orchestration-save-refresh-error')
-  const reload = page.getByRole('button', { name: 'Reload Orchestration' })
+  const reload = page.getByRole('button', { name: 'Reload Models' })
   failRead = false
   await reload.press('Enter')
   await expect(denied(page)).toHaveValue(draft)
@@ -66,13 +69,13 @@ test('one Error toast remains visible across expired-session login handoff', asy
   const rejected = page.waitForResponse((r) => r.url() === `${BASE_URL}/api/orchestration/catalog` && r.request().method() === 'PUT')
   await save(page).click()
   expect((await rejected).status()).toBe(401)
-  await expect(page.getByText('Sign in to continue to Orchestration')).toBeVisible()
+  await expect(page.getByText('Sign in to continue to Models')).toBeVisible()
   await expect(notices(page)).toHaveCount(1)
   await expect(notices(page)).toHaveAttribute('aria-live', 'polite')
   await expect(notices(page).getByText('Error', { exact: true })).toHaveCount(1)
   await page.screenshot({ path: path.join(ARTIFACTS_DIR, 'screenshots', `${info.project.name}-login-toast.png`), animations: 'disabled' })
   await login(page)
-  await expect(page).toHaveURL(/#\/orchestration$/)
+  await expect(page).toHaveURL(/#\/models$/)
   await expect(notices(page)).toHaveCount(1)
   await expect(denied(page)).not.toHaveValue('fixture/expired-session')
 })

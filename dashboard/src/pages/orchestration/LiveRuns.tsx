@@ -6,7 +6,7 @@ import type { Agent, Event, Monitor, Run, RunNode, RunSummary } from '@/api/orch
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useSession } from '@/state/session-context'
-import type { Act } from '../OrchestrationPage'
+import type { Act } from './useWorkspace'
 import { help, ModelPair, panel, SectionTitle, selectClass, summary, wrap } from './Presentation'
 
 const money = (v?: number | null) => v == null ? 'Unreported' : `$${v.toFixed(6)}`

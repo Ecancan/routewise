@@ -1,4 +1,4 @@
-//! One effective catalog for discovery and direct authorization. Policy/credentials
+//! One eligible model set for profiles, discovery and direct authorization. Policy/credentials
 //! never come from request metadata, and the public projection is an allowlist.
 use super::{pool, providers, s, Failure, Request};
 use crate::{
@@ -215,9 +215,17 @@ fn ready(transport: Transport, cfg: &Value, openrouter_key: &str) -> bool {
     }
 }
 
-pub(super) fn targets(cfg: &Value, key: &str, only: Option<&str>) -> BTreeMap<String, Target> {
+fn direct_enabled(cfg: &Value) -> bool {
+    cfg["orchestration"]["catalog"]
+        .get("enabled")
+        .map_or(true, |enabled| enabled == true)
+}
+
+/// `direct_id` restricts an explicit direct request, not the targets of an Auto profile.
+pub(super) fn targets(cfg: &Value, key: &str, direct_id: Option<&str>) -> BTreeMap<String, Target> {
     let policy = &cfg["orchestration"]["catalog"];
-    if policy.get("enabled").is_some_and(|v| v != true)
+    if (direct_id.is_some() && !direct_enabled(cfg))
+        || policy.get("enabled").is_some_and(|v| !v.is_boolean())
         || (!policy.is_null() && !policy.is_object())
     {
         return BTreeMap::new();
@@ -230,7 +238,7 @@ pub(super) fn targets(cfg: &Value, key: &str, only: Option<&str>) -> BTreeMap<St
         let provider = s(&row, "provider");
         let model = s(&row, "model");
         let id = format!("{provider}/{model}");
-        if only.is_some_and(|only| only != id) || split_id(&id) != Some((provider, model)) {
+        if direct_id.is_some_and(|only| only != id) || split_id(&id) != Some((provider, model)) {
             continue;
         }
         // Ambiguous identities fail closed rather than picking a duplicate's caps.
@@ -330,7 +338,7 @@ pub(super) fn listing(
         .filter(|_| provider.as_deref().map_or(true, |p| p == "routewise"))
         .filter_map(|(id, _)| enabled_profile(cfg, id).map(|profile| (id, profile)))
         .collect();
-    let show_direct = provider.as_deref() != Some("routewise");
+    let show_direct = direct_enabled(cfg) && provider.as_deref() != Some("routewise");
     if show_direct || !profiles.is_empty() {
         let targets = targets(cfg, key, None);
         let relevant = |m: &Target| {

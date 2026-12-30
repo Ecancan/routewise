@@ -2177,9 +2177,9 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                     return Ok(());
                 }
                 let key = app.key();
+                // Profiles still use the matrix when direct IDs are hidden.
                 if !key.is_empty() && std::env::var_os("ROUTEWISE_MATRIX").is_none()
-                    && matrix_path(&cfg) == paths::matrix_json()
-                    && cfg["orchestration"]["catalog"]["enabled"] != false {
+                    && matrix_path(&cfg) == paths::matrix_json() {
                     matrix::maybe_refresh(&cfg, &key);
                 }
                 match orchestration_catalog::listing(&cfg, &key, req) {

@@ -31,7 +31,9 @@ test('signed-in Orchestration browser flow persists edits and purges private con
   const signIn = async () => {
     await page.getByLabel('E-mail').fill(email)
     await page.getByLabel('Password', { exact: true }).fill(changed)
+    const session = page.waitForResponse(r => r.url() === origin + '/api/session' && r.request().method() === 'POST')
     await page.getByRole('button', { name: 'Sign in' }).click()
+    assert.equal((await session).status(), 200)
     await expect(page.getByRole('heading', { name: 'Orchestration', exact: true })).toBeVisible({ timeout: 10000 })
   }
   await page.goto(origin + '/dashboard#/orchestration')
@@ -42,7 +44,8 @@ test('signed-in Orchestration browser flow persists edits and purges private con
   await req('/api/orchestration/agents/helper', 401, { method: 'PUT', headers: bearer, body: {} })
   await signIn()
   const button = name => page.getByRole('button', { name, exact: true })
-  await page.getByLabel('Enable direct catalog').check()
+  await page.getByRole('link', { name: 'Manage profiles and pools in Models' }).click()
+  await page.getByLabel('Enable direct catalog').uncheck()
   async function save(label) {
     const written = page.waitForResponse(r => r.url().includes('/api/orchestration/') && r.request().method() === 'PUT')
     await button(label).click()
@@ -50,8 +53,10 @@ test('signed-in Orchestration browser flow persists edits and purges private con
     await expect(page.getByRole('region', { name: /Notifications/ }).getByText('Saved', { exact: true }).last()).toBeVisible()
   }
   await save('Save catalog')
+  await expect(page.getByText('Saved catalog: off')).toBeVisible()
   await page.getByLabel('Enable auto-fast', { exact: true }).check()
   await save('Save profiles')
+  await page.goto(origin + '/dashboard#/orchestration')
   await page.getByRole('button', { name: 'Agents', exact: true }).click()
   await page.getByLabel('Agent ID').fill('helper')
   await page.getByLabel('Assigned model').fill('auto-fast')
@@ -69,8 +74,7 @@ test('signed-in Orchestration browser flow persists edits and purges private con
   await page.getByRole('button', { name: 'Save agent' }).click()
   await page.getByText(/^Rule history/).click()
   await expect(page.getByText('Version 2 · Current', { exact: true })).toBeVisible()
-  await button('Models').click()
-  await expect(page.getByText('helper (worker)', { exact: true })).toBeVisible()
+  await expect(page.getByRole('combobox', { name: 'Assigned model' })).toHaveValue('auto-fast')
   await button('Scheduler').click()
   await page.getByLabel('Maximum queue length').fill('9')
   await save('Save scheduler')

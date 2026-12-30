@@ -26,7 +26,7 @@ function runClient(origin, key, args, body, entry = 'integrations/orchestration/
   })
 }
 
-function startMock({ failModel, failSeed, accountModels } = {}) {
+function startMock({ failModel, failSeed, accountModels, catalogModels } = {}) {
   const seen = []
   const server = http.createServer((req, res) => {
     let raw = ''
@@ -42,6 +42,10 @@ function startMock({ failModel, failSeed, accountModels } = {}) {
       }
       if (req.url === '/v1/models/user' && accountModels) {
         res.end(JSON.stringify({ data: accountModels() }))
+      } else if (req.url === '/v1/models' && catalogModels) {
+        res.end(JSON.stringify({ data: catalogModels() }))
+      } else if (req.url.startsWith('/v1/benchmarks?') && catalogModels) {
+        res.end(JSON.stringify({ data: [] }))
       } else if (req.url === '/v1/chat/completions') {
         if (body.stream) {
           res.setHeader('content-type', 'text/event-stream')
@@ -473,6 +477,51 @@ test('priced legacy Auto and direct admit the same model under a small budget', 
     assert.equal(data.model, model)
     assert.deepEqual(mock.seen.slice(before).map(r => r.body.model), ['a'])
   }
+})
+
+test('profile discovery refreshes the stale default matrix with Direct Catalog OFF', async t => {
+  const model = 'fixture/refresh:free'
+  const id = `openrouter/${model}`
+  const row = { id: model, architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+    supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0', request: '0' } }
+  let entitled = [row]
+  const mock = await startMock({ catalogModels: () => [row], accountModels: () => entitled })
+  t.after(() => mock.server.close())
+  const rw = await boot({ route: { provider: 'openai-codex', model: 'unused' },
+    env: { ROUTEWISE_OPENROUTER_API_KEY: 'fixture-only', ROUTEWISE_OPENROUTER_BASE_URL: `http://127.0.0.1:${mock.port}/v1` },
+    configure(cfg, vars) {
+      cfg.matrix_refresh = { max_age_seconds: 3600 }
+      cfg.fallback_free_only = true
+      cfg.orchestration = { catalog: { enabled: false, allow: [id] }, profiles: {
+        'auto-fast': { enabled: true, active_pool: 'free', pools: { free: { name: 'Free', models: [id] } } },
+      } }
+      writeFileSync(join(vars, 'capability_matrix.json'), JSON.stringify({ models: [] }))
+    },
+  })
+  t.after(rw.stop)
+  const status = async () => (await fetch(rw.origin + '/health', { signal: AbortSignal.timeout(5000) })).json()
+  assert.equal((await status()).matrix_stale, true)
+  assert.equal((await rw.models('', false)).status, 401)
+  assert.equal(mock.seen.length, 0)
+  assert.equal((await rw.models('?provider=routewise')).status, 200)
+  const deadline = Date.now() + 5000
+  let state
+  do {
+    state = await status()
+    if (!state.matrix_stale) break
+    await sleep(25)
+  } while (Date.now() < deadline)
+  assert.equal(state.matrix_stale, false, 'profile discovery must refresh the stale matrix')
+  assert.ok(state.matrix_last_build_at > 0)
+  assert.deepEqual((await (await rw.models()).json()).data.map(m => m.id), ['auto', 'auto-fast'])
+  assert.equal((await rw.ask({ model: 'auto-fast' })).status, 200)
+  for (const account of [[], [{ ...row, pricing: { ...row.pricing, completion: '0.001' } }]]) {
+    entitled = account
+    assert.deepEqual((await (await rw.models('?refresh=1')).json()).data.map(m => m.id), ['auto'])
+    assert.equal((await rw.ask({ model: 'auto-fast' })).status, 404)
+  }
+  assert.deepEqual(mock.seen.filter(r => r.url === '/v1/chat/completions').map(r => r.body.model), [model])
+  assert.equal(mock.seen.filter(r => r.url === '/v1/models').length, 1)
 })
 
 test('OpenRouter direct honors live entitlement and free-only pricing', async (t) => {

@@ -1,3 +1,5 @@
+import { useState } from 'react'
+import { Button } from '@/components/ui/button'
 import type { ReactNode } from 'react'
 
 export const panel = 'min-w-0 space-y-4 rounded-lg border bg-card p-4 sm:p-5'
@@ -15,4 +17,8 @@ export function ModelPair({ assigned, actual }: { assigned?: string; actual?: st
     <div className={wrap}><dt className="text-xs text-subtle">Assigned model</dt><dd className="font-mono">{assigned || 'Not recorded'}</dd></div>
     <div className={wrap}><dt className="text-xs text-subtle">Actual model</dt><dd className="font-mono">{actual || 'Not recorded'}</dd></div>
   </dl>
+}
+export function Remove({ label, action }: { label: string; action: () => void }) {
+  const [confirm, setConfirm] = useState(false)
+  return confirm ? <span className="inline-flex flex-wrap gap-2"><Button type="button" variant="destructive" onClick={() => { setConfirm(false); action() }}>Confirm {label.toLowerCase()}</Button><Button type="button" variant="outline" onClick={() => setConfirm(false)}>Keep</Button></span> : <Button type="button" variant="outline" onClick={() => setConfirm(true)}>{label}</Button>
 }

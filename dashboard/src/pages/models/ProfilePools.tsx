@@ -1,10 +1,10 @@
 import { useId, useState } from 'react'
 import type { ReactNode } from 'react'
-import { profiles } from '@/api/orchestration'
+import { ArrowRight } from 'lucide-react'
 import type { Options, Profile, ProfilePool, Profiles } from '@/api/orchestration'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { help, panel, SectionTitle, selectClass, wrap } from './Presentation'
+import { help, panel, selectClass, wrap } from '../orchestration/Presentation'
 import { fullModelId, maxModels, maxPools, nameValid, poolIssue } from './profile-validation'
 
 const defaultLabel = 'Dynamic default'
@@ -12,6 +12,11 @@ const pageSize = 12
 const count = (n: number) => `${n} ${n === 1 ? 'model' : 'models'}`
 
 interface Props {
+  id: string
+  aliases: string[]
+  selectProfile: (id: string) => void
+  picker: ReactNode
+  newProfile: ReactNode
   saved: Profiles
   draft: Profiles
   setDraft: (next?: Profiles) => void
@@ -21,10 +26,7 @@ interface Props {
   save: (path: string, body: unknown, after?: () => void) => Promise<void>
 }
 
-export function ProfilePools({ saved, draft, setDraft, options, busy, save, resetControl }: Props) {
-  const [selectedId, setId] = useState(profiles[0])
-  const aliases = [...new Set([...profiles, ...Object.keys(draft)])]
-  const id = aliases.includes(selectedId) ? selectedId : profiles[0]
+export function ProfilePools({ saved, draft, setDraft, options, busy, save, resetControl, id, aliases, selectProfile, picker, newProfile }: Props) {
   const [selection, setSelection] = useState<Record<string, string>>({})
   const [query, setQuery] = useState('')
   const [limit, setLimit] = useState(pageSize)
@@ -97,12 +99,18 @@ export function ProfilePools({ saved, draft, setDraft, options, busy, save, rese
     if (!admin || busy || !dirty || invalidProfile) return
     void save('profiles', draft, () => { setDraft(); setDiscard(false) })
   }}>
-    <SectionTitle title="Auto profiles">Control which routing aliases clients can request and which models each profile can consider. Legacy Auto, direct requests, and agent assignments are separate.</SectionTitle>
+    <header className="flex flex-wrap items-start justify-between gap-3">
+      <div className="space-y-1"><h2 className="text-lg font-medium">Auto profiles</h2><p className={help}>Choose a routing profile, then manage which models it can consider. Enabled profiles still need an eligible model.</p></div>
+      {newProfile}
+    </header>
     <fieldset disabled={busy} className="min-w-0 space-y-4">
-      <div className="grid items-start gap-3 sm:grid-cols-2">
-        <label className="grid min-w-0 gap-1 text-sm">Profile to edit<select className={selectClass} value={id} onChange={e => { setId(e.target.value); clearSearch() }}>{aliases.map(key => <option key={key}>{key}</option>)}</select></label>
-        <div className="min-w-0 space-y-1 text-sm"><p className="text-subtle">Saved active pool</p><p aria-label="Saved active pool" role="status" className="font-medium wrap-anywhere">{savedPool ? `${savedPool.name} · ${count(savedPool.models.length)}` : defaultLabel}</p><p className={help}>{saved[id]?.enabled ? 'Profile enabled' : 'Profile disabled'}</p></div>
+      <div className="grid min-w-0 items-center gap-3 rounded-md border bg-muted/35 p-4 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto]">
+        <label className="grid min-w-0 gap-1 text-sm">{admin ? 'Profile to edit' : 'Profile to inspect'}<select className={`${selectClass} font-mono`} value={id} onChange={e => { selectProfile(e.target.value); clearSearch() }}>{aliases.map(key => <option key={key}>{key}</option>)}</select></label>
+        <ArrowRight aria-hidden="true" className="size-4 text-signal max-sm:rotate-90" strokeWidth={1.5} />
+        <div className="min-w-0 space-y-1 text-sm"><p className="text-muted-foreground">Saved active pool</p><p aria-label="Saved active pool" role="status" className="font-medium wrap-anywhere">{savedPool ? `${savedPool.name} · ${count(savedPool.models.length)}` : defaultLabel}</p><p className={help}>{saved[id]?.enabled ? 'Enabled in saved policy' : 'Disabled in saved policy'}</p></div>
+        <div className="min-w-0">{picker}</div>
       </div>
+      {dirty && <p className={help}>Save or discard the profile draft before opening the model inspector.</p>}
       {admin && <label className="flex min-h-10 w-fit items-center gap-2 text-sm"><input type="checkbox" className="size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring" checked={profile.enabled} onChange={e => update({ ...profile, enabled: e.target.checked })} /> Enable {id}</label>}
       <div className="grid items-start gap-3 border-t pt-4 sm:grid-cols-2">
         <label className="grid min-w-0 gap-1 text-sm">Pool to {admin ? 'edit' : 'inspect'}<select id={editorId} className={selectClass} value={edited ? selected : ''} onChange={e => inspect(e.target.value)}>
@@ -120,7 +128,7 @@ export function ProfilePools({ saved, draft, setDraft, options, busy, save, rese
         <Button type="button" variant="outline" disabled={poolIds.length >= maxPools || !catalog.length || catalog.length > maxModels} onClick={() => create(true)}>Customize default</Button>
         {profile.active_pool && !profile.strategy && <Button type="button" variant="outline" onClick={() => activate('')}>Use dynamic default</Button>}
       </div>}
-      {admin && <p className={help}>{poolIds.length >= maxPools ? 'This profile has reached its 32-pool limit.' : !catalog.length ? 'The catalog is empty; there are no models to copy.' : catalog.length > maxModels ? 'The catalog is too large to copy. Create a pool and select up to 2,048 models.' : 'Customize default copies the current catalog into a new draft. It does not change the active pool.'}</p>}
+      {admin && <p className={help}>{poolIds.length >= maxPools ? 'This profile has reached its 32-pool limit.' : !catalog.length ? 'The model inventory is empty; there are no models to copy.' : catalog.length > maxModels ? 'The model inventory is too large to copy. Create a pool and select up to 2,048 models.' : 'Customize default copies the current model inventory into a new draft. It does not change the active pool.'}</p>}
       {edited && <div className="min-w-0 space-y-4 border-t pt-4">
         {admin ? <label className="grid max-w-sm gap-1 text-sm">Pool name<Input id={nameId} value={edited.name} aria-invalid={!nameValid(edited.name)} aria-describedby={poolIssue(edited) ? issueId : undefined} onChange={e => updatePool({ ...edited, name: e.target.value })} /></label> : <h3 className="text-sm font-medium wrap-anywhere">{edited.name}</h3>}
         {admin && poolIssue(edited) && <p id={issueId} className="text-sm text-destructive">{poolIssue(edited)}</p>}
@@ -128,7 +136,7 @@ export function ProfilePools({ saved, draft, setDraft, options, busy, save, rese
           <div className="min-w-0 space-y-2">
             <h3 id={titleId} className="text-sm font-medium">{admin ? 'Draft pool models' : 'Pool models'} · <span className="tabular-nums">{count(edited.models.length)}</span></h3>
             {edited.models.length ? <ul aria-label="Selected pool models" aria-describedby={titleId} className="max-h-80 divide-y overflow-y-auto border-y">{edited.models.map(model => <li key={model} className="flex min-w-0 items-center justify-between gap-2 py-2 text-sm">
-              <span className={wrap}><code>{model}</code>{!catalogIds.has(model) && <span className="block text-xs text-subtle">Not in current catalog</span>}</span>
+              <span className={wrap}><code>{model}</code>{!catalogIds.has(model) && <span className="block text-xs text-subtle">Not in model inventory</span>}</span>
               {admin && <Button type="button" variant="ghost" size="sm" className="h-10 shrink-0 sm:h-8" aria-label={`Remove ${model}`} onClick={() => updatePool({ ...edited, models: edited.models.filter(m => m !== model) })}>Remove</Button>}
             </li>)}</ul> : <p className={help}>No models in this pool</p>}
           </div>
