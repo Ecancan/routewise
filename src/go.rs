@@ -18,6 +18,10 @@ fn go_err(message: impl Into<String>, status: Option<u16>) -> Failure {
 }
 
 fn request(url: &str, key: &str, body: Option<&Value>) -> Result<Value, Failure> {
+    #[cfg(test)]
+    if let Some(result) = fixture::respond(url, key) {
+        return result;
+    }
     if url != USAGE_URL && url != COMPLETIONS_URL {
         return Err(go_err("Unapproved Go endpoint", None));
     }
@@ -74,12 +78,17 @@ pub fn usage_windows(payload: &Value) -> Vec<Value> {
 
 /// Read-only Go allowance windows for pool balancing; fail-open (None).
 pub fn fetch_usage_windows() -> Option<Value> {
-    let key = read_go_key().unwrap_or_default();
-    let key = key.trim();
-    if key.is_empty() {
-        return None;
-    }
-    let payload = request(USAGE_URL, key, None).ok()?;
+    // Model permissions and usage permissions are independent.
+    let payload = match read_go_key() {
+        Some((key, _)) => match request(USAGE_URL, &key, None) {
+            Ok(payload) => payload,
+            Err(e) if matches!(e.status, Some(401 | 403)) => {
+                request(USAGE_URL, &console_token()?, None).ok()?
+            }
+            Err(_) => return None,
+        },
+        None => request(USAGE_URL, &console_token()?, None).ok()?,
+    };
     Some(json!({"windows": usage_windows(&payload)}))
 }
 
@@ -106,9 +115,8 @@ pub fn complete(body: &Value, model: &str) -> Result<Value, Failure> {
 }
 
 pub fn complete_exact(body: &Value, model: &str) -> Result<Value, Failure> {
-    let (_, key) = go_credentials().into_iter().next()
-        .ok_or_else(|| go_err("No provider-scoped OpenCode Go credential", None))?;
-    complete_with(body, model, &key)
+    // The model and Go subscription transport stay fixed across an auth retry.
+    complete(body, model)
 }
 
 fn complete_with(body: &Value, model: &str, key: &str) -> Result<Value, Failure> {
@@ -159,8 +167,50 @@ fn complete_with(body: &Value, model: &str, key: &str) -> Result<Value, Failure>
     Ok(result)
 }
 
+fn key_path() -> PathBuf {
+    paths::config_dir().join("opencode-go-key.json")
+}
+
+pub fn verify_key(key: &str) -> Result<(), Failure> {
+    let response = request(USAGE_URL, key, None)
+        .map_err(|_| Failure::value("Could not verify OpenCode Go usage access"))?;
+    if usage_windows(&response).is_empty() {
+        return Err(Failure::value("No Go usage data for this key"));
+    }
+    Ok(())
+}
+
+pub fn store_key(key: Option<&str>, usage_only: bool) -> std::io::Result<()> {
+    // A null marker disables external keys without changing other applications.
+    util::atomic_json(
+        &key_path(),
+        &json!({"api_key": key, "usage_only": usage_only, "revision": util::hex(&util::random_bytes(16))}),
+    )?;
+    if let Ok(mut bad) = bad().lock() {
+        bad.remove("api_key");
+    }
+    Ok(())
+}
+
 /// Read only explicitly Go-scoped API credentials (never Google/Zen).
-pub fn read_go_key() -> Option<String> {
+pub fn read_go_key() -> Option<(String, bool)> {
+    key_snapshot().0
+}
+
+pub fn key_snapshot() -> (Option<(String, bool)>, String) {
+    let store = key_path();
+    if !store.try_exists().unwrap_or(true) {
+        let key = external_key().map(|key| (key, false));
+        let revision = if key.is_some() { "external" } else { "absent" };
+        return (key, revision.to_owned());
+    }
+    let record = util::read_json(&store).unwrap_or_default();
+    let key = record["api_key"].as_str().filter(|s| !s.is_empty())
+        .map(|s| (s.to_owned(), record["usage_only"].as_bool().unwrap_or(true)));
+    (key, record["revision"].as_str().unwrap_or("legacy").to_owned())
+}
+
+fn external_key() -> Option<String> {
     let key = std::env::var("OPENCODE_GO_API_KEY").unwrap_or_default();
     if !key.trim().is_empty() {
         return Some(key.trim().to_string());
@@ -241,7 +291,7 @@ pub fn console_token() -> Option<String> {
 /// Ordered (label, secret) list: Go API key, then Console sign-in; recently refused ones last.
 pub fn go_credentials() -> Vec<(String, String)> {
     let mut found = Vec::new();
-    if let Some(key) = read_go_key() {
+    if let Some((key, false)) = read_go_key() {
         found.push(("api_key".to_string(), key));
     }
     if let Some(token) = console_token() {
@@ -258,5 +308,119 @@ pub fn go_credentials() -> Vec<(String, String)> {
         found
     } else {
         fresh
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn go_auth_order() {
+    use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
+    if let Ok(case) = env::var("RW_TEST_GO_CASE") {
+        if case == "restricted" {
+            store_key(Some("key"), true).unwrap();
+            assert!(fetch_usage_windows().is_some());
+            assert_eq!(fixture::usage_calls(), ["key"]);
+            assert!(complete_exact(&json!({"messages": []}), "fixture").is_ok());
+            assert_eq!(fixture::calls(), ["console"]);
+            store_key(Some("key"), false).unwrap();
+            assert_eq!(go_credentials()[0].0, "api_key");
+            store_key(None, true).unwrap();
+            assert!(read_go_key().is_none());
+            assert!(fetch_usage_windows().is_some());
+            assert_eq!(fixture::usage_calls().last().unwrap(), "console");
+            return;
+        }
+        let result = complete_exact(&json!({"messages": []}), "fixture");
+        let keys = fixture::calls();
+        match case.as_str() {
+            "both" => {
+                assert!(result.is_ok());
+                assert_eq!(keys, ["key", "console"]);
+            }
+            "console" => {
+                assert!(result.is_ok());
+                assert_eq!(keys, ["console"]);
+            }
+            "key" => {
+                assert!(result.is_ok());
+                assert_eq!(keys, ["key"]);
+            }
+            "quota" => {
+                assert_eq!(result.unwrap_err().status, Some(429));
+                assert_eq!(keys, ["key"]);
+            }
+            "denied" => {
+                assert_eq!(result.unwrap_err().status, Some(403));
+                assert_eq!(keys, ["key"]);
+            }
+            _ => unreachable!(),
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("console");
+    fs::write(
+        &cli,
+        r#"#!/bin/sh
+printf '%s\n' '{"access_token":"console"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    for case in ["both", "console", "key", "quota", "denied", "restricted"] {
+        assert!(
+            Command::new(env::current_exe().unwrap())
+                .args(["--exact", "go::go_auth_order"])
+                .env("RW_TEST_GO_CASE", case)
+                .env("HOME", dir.path())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env(
+                    "ROUTEWISE_GO_CONSOLE",
+                    if case == "denied" { "0" } else { "1" }
+                )
+                .env("OPENCODE_CONSOLE_CLI", &cli)
+                .env(
+                    "OPENCODE_GO_API_KEY",
+                    if case == "console" { "" } else { "key" }
+                )
+                .status()
+                .unwrap()
+                .success(),
+            "{case}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fixture {
+    use super::*;
+    static USAGE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    pub fn usage_calls() -> Vec<String> {
+        USAGE.lock().unwrap().clone()
+    }
+    static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    pub fn calls() -> Vec<String> {
+        CALLS.lock().unwrap().clone()
+    }
+    pub fn respond(url: &str, key: &str) -> Option<Result<Value, Failure>> {
+        let case = std::env::var("RW_TEST_GO_CASE").ok()?;
+        if url == USAGE_URL {
+            USAGE.lock().unwrap().push(key.to_string());
+            let meter = json!({"status":"ok", "percent":0});
+            return Some(Ok(
+                json!({"usage":{"rolling":meter,"weekly":meter,"monthly":meter}}),
+            ));
+        }
+        CALLS.lock().unwrap().push(key.to_string());
+        if key == "key" && case != "key" {
+            return Some(Err(go_err(
+                "fixture",
+                Some(if case == "quota" { 429 } else { 403 }),
+            )));
+        }
+        Some(Ok(
+            json!({"choices":[{"message":{"content":"OK"}}],"usage":{"opencode":{"billing_source":"go"}}}),
+        ))
     }
 }

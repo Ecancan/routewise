@@ -290,6 +290,10 @@ export interface IntegrationState {
   verified_at?: number | null
   device_login?: boolean
   credentials?: string[]
+  manage_key?: boolean
+  key_present?: boolean
+  usage_only?: boolean
+  key_revision?: string
   note: string
 }
 
