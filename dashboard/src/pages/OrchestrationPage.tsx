@@ -2,11 +2,11 @@ import { Activity, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { PageHeader } from '@/components/app/PageHeader'
 import { useSession } from '@/state/session-context'
-import { AgentEditor, ClientEditor, GraphEditor, SchedulerEditor } from './orchestration/Editors'
+import { AgentEditor, GraphEditor, SchedulerEditor } from './orchestration/Editors'
 import { useWorkspace } from './orchestration/useWorkspace'
 import { LiveRuns } from './orchestration/LiveRuns'
 
-const views = ['Agents', 'Clients', 'Workflows', 'Live runs', 'Scheduler'] as const
+const views = ['Agents', 'Workflows', 'Live runs', 'Scheduler'] as const
 
 
 export function OrchestrationPage() {
@@ -32,7 +32,6 @@ function Workspace() {
     {!orchestration || !options ? (error || busy ? <Button disabled={busy} onClick={() => void run(load)}>Reload Orchestration</Button> : <div className="space-y-3 rounded-lg border bg-card p-4 sm:p-5"><p role="status" className="text-sm text-muted-foreground">Loading Orchestration…</p><div aria-hidden="true" className="h-9 max-w-md rounded-md bg-muted" /></div>) : <>
       {/* Keep editor drafts in memory while another section is visible. Live polling still unmounts. */}
       <Activity mode={view === 'Agents' ? 'visible' : 'hidden'}><AgentEditor {...editor} orchestration={orchestration} models={options.models} /></Activity>
-      <Activity mode={view === 'Clients' ? 'visible' : 'hidden'}><ClientEditor {...editor} orchestration={orchestration} /></Activity>
       <Activity mode={view === 'Workflows' ? 'visible' : 'hidden'}><GraphEditor {...editor} orchestration={orchestration} act={act} onRun={id => { setSelectedRun(id); setView('Live runs') }} /></Activity>
 
       {view === 'Live runs' && <LiveRuns agents={orchestration.agents} selected={selectedRun} select={setSelectedRun} act={act} busy={busy} />}

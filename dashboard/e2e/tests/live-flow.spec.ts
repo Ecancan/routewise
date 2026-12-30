@@ -22,7 +22,7 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
   expect((await fetch(BASE_URL + endpoint, { headers })).status).toBe(401)
   const models = ['e2e-dag', 'e2e-alternate']
   // The router retains at most 32 characters of the client name.
-  const clients = models.map((_, i) => `flow-${info.project.name}-${i}-wwwwwwwwww`)
+  const clients = models.map((_, i) => `flow-${info.project.name}-${info.repeatEachIndex.toString(36)}-${i}-wwwwwww`)
   const start = (model: string, i: number) => fetch(`${BASE_URL}/v1/chat/completions`, {
       method: 'POST', headers: { ...headers, 'Content-Type': 'application/json',
         'X-Routewise-Client': clients[i], 'X-Routewise-Turn': `private-turn-${i}` },

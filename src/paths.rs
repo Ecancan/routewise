@@ -151,6 +151,10 @@ pub fn orchestration_runs_file() -> PathBuf {
     state_dir().join("routewise-dag.sqlite3")
 }
 
+pub fn client_tokens_file() -> PathBuf {
+    state_dir().join("routewise-clients.json")
+}
+
 pub fn ledger_file() -> PathBuf {
     let s = state_dir();
     prefer(

@@ -37,6 +37,7 @@ pub struct App {
     pub sessions: Mutex<HashMap<String, (String, f64)>>,
     /// Serialize login against password resets and account removal.
     pub account_lock: Mutex<()>,
+    pub client_tokens_write: Mutex<()>,
     pub throttle: LoginThrottle,
     pub verified_keys: Mutex<HashMap<String, f64>>,
 }
@@ -333,6 +334,9 @@ async fn handle(
 }
 
 fn dispatch(app: &App, req: &Req, sink: &Sink) {
+    if req.route() == "/api/clients" {
+        return crate::client_tokens::handle(app, req, sink);
+    }
     if let Some(tail) = crate::orchestration_control::route_tail(req.route()) {
         return crate::orchestration_control::handle(app, req, sink, tail);
     }
@@ -490,8 +494,14 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
         sink.error(403, "same-origin loopback required");
         return Ok(());
     }
+    let master = req.headers.get_all("authorization").iter().count() == 1 && management::bearer(app, req);
+    let scoped_client = if req.path == "/v1/chat/completions" && !master {
+        crate::client_tokens::authenticate(req)
+    } else {
+        None
+    };
     let authenticated = if req.route().starts_with("/v1/") {
-        req.headers.get_all("authorization").iter().count()==1 && (management::bearer(app, req) || (req.route()=="/v1/chat/completions" && app.runtime.binding(req).is_some()))
+        master || scoped_client.is_some() || (req.route()=="/v1/chat/completions" && app.runtime.binding(req).is_some())
     } else if management::session_only(req.route()) {
         management::session_user(app, req).is_some_and(|u| management::ready_account(&u))
     } else {
@@ -544,7 +554,10 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
             sink.error(400, reason);
             return Ok(());
         }
-        return crate::client_progress::run(app, req, sink, || proxy::chat(app, req, body, sink));
+        if let Some(client) = scoped_client.as_ref() {
+            return proxy::chat(app, req, body, sink, Some(client));
+        }
+        return crate::client_progress::run(app, req, sink, || proxy::chat(app, req, body, sink, None));
     }
     sink.error(404, "not found");
     Ok(())
@@ -603,6 +616,7 @@ pub fn build_app(port: u16) -> Result<App, String> {
         lock: Mutex::new(()),
         sessions: Mutex::new(HashMap::new()),
         account_lock: Mutex::new(()),
+        client_tokens_write: Mutex::new(()),
         throttle: LoginThrottle::default(),
         verified_keys: Mutex::new(HashMap::new()),
     })

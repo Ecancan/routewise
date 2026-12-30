@@ -17,6 +17,7 @@ mod catalog;
 mod claude_usage;
 mod claude_worker;
 mod clients;
+mod client_tokens;
 mod client_progress;
 mod credentials;
 mod custom;

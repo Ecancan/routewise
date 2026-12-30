@@ -1,4 +1,4 @@
-import { useCallback, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useSyncExternalStore } from 'react'
 
 export const ROUTES = {
   overview: { label: 'Overview', access: 'public' },
@@ -13,6 +13,7 @@ export const ROUTES = {
   matrix: { label: 'Capability matrix', access: 'account' },
   worker: { label: 'Claude Code worker', access: 'account' },
   integrations: { label: 'Integrations', access: 'account' },
+  'api-keys': { label: 'API Keys', access: 'account' },
   custom: { label: 'Custom APIs', access: 'account' },
   access: { label: 'Access', access: 'account' },
   system: { label: 'System', access: 'account' },
@@ -28,17 +29,26 @@ export function requiresAccount(page: PageId) {
 function read(): PageId {
   const raw = window.location.hash.replace(/^#\/?/, '').split('?')[0]
   if (raw === 'swarm') return 'orchestration'
+  if (raw === 'clients') return 'api-keys'
   return Object.hasOwn(ROUTES, raw) ? (raw as PageId) : 'overview'
 }
 
 function subscribe(callback: () => void) {
-  window.addEventListener('hashchange', callback)
-  return () => window.removeEventListener('hashchange', callback)
+  const onChange = () => { redirectClients(); callback() }
+  window.addEventListener('hashchange', onChange)
+  return () => window.removeEventListener('hashchange', onChange)
+}
+
+function redirectClients() {
+  if (/^#\/?clients(?:\?.*)?$/.test(window.location.hash)) {
+    window.history.replaceState(window.history.state, '', '#/api-keys')
+  }
 }
 
 /** Hash routing keeps every view under the single /dashboard document the proxy serves. */
 export function useRoute(): [PageId, (page: PageId, replace?: boolean) => void] {
   const page = useSyncExternalStore(subscribe, read, () => 'overview' as PageId)
+  useEffect(redirectClients, [])
   const go = useCallback((next: PageId, replace = false) => {
     if (read() === next) return
     if (replace) {

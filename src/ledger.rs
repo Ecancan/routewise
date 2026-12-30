@@ -110,7 +110,7 @@ pub fn connect() -> DbResult<Connection> {
     migrate_orchestration(&db)?;
     db.execute_batch(SCHEMA)?;
     let existing = columns(&db)?;
-    for name in ["reason", "model_reason", "route", "turn_id"]
+    for name in ["reason", "model_reason", "route", "turn_id", "managed_key"]
         .iter()
         .chain(CLIENT_COLUMNS.iter())
     {
@@ -140,7 +140,16 @@ pub fn connect() -> DbResult<Connection> {
             add_column(&db, name, decl)?;
         }
     }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS idx_events_managed ON events(managed_key) WHERE managed_key <> ''")?;
     Ok(db)
+}
+
+pub fn managed_key_usage() -> DbResult<std::collections::HashMap<String,(i64,Option<i64>,Option<i64>)>> {
+    let db = connect()?;
+    let mut stmt = db.prepare("SELECT managed_key, count(*), CASE WHEN count(total_tokens)=count(*) THEN sum(total_tokens) END, max(ts)
+        FROM events WHERE managed_key <> '' AND kind='inference' GROUP BY managed_key")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?,r.get(2)?,r.get(3)?))))?;
+    rows.collect()
 }
 
 /// One ledger row. `usage` is the upstream usage object (or null).
@@ -315,6 +324,7 @@ pub fn record_linked(ev: &Event<'_>,link:Option<&crate::orchestration_runtime::S
             .unwrap_or(SqlValue::Null),
     );
     values.push(SqlValue::Text(cut(ev.error_detail, 2000)));
+    values.push(SqlValue::Text(client["managed_key"].as_str().unwrap_or_default().to_owned()));
     let mut conn = connect()?;
     let db = conn.transaction()?;
     db.execute(
@@ -326,9 +336,9 @@ pub fn record_linked(ev: &Event<'_>,link:Option<&crate::orchestration_runtime::S
                              last_step_cache_write_tokens, last_step_total_tokens,
                              cost_usd, cost_basis, turn_id,
                              client_machine, client_os, client_harness, client_version, client_address,
-                             error_class, latency_ms, error_detail)
+                             error_class, latency_ms, error_detail, managed_key)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params_from_iter(values.iter()),
     )?;
     let id=db.last_insert_rowid();

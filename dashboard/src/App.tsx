@@ -74,6 +74,7 @@ import { SystemPage } from '@/pages/SystemPage'
 import { AccountPage } from '@/pages/AccountPage'
 import { ModelsPage } from '@/pages/ModelsPage'
 import { OrchestrationPage } from '@/pages/OrchestrationPage'
+import { ApiKeysPage } from '@/pages/ApiKeysPage'
 
 interface NavItem {
   id: PageId
@@ -101,6 +102,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
       { id: 'matrix', icon: Grid3x3 },
       { id: 'worker', icon: Server },
       { id: 'integrations', icon: PlugZap },
+      { id: 'api-keys', icon: KeyRound },
       { id: 'custom', icon: Blocks },
     ],
   },
@@ -281,6 +283,8 @@ function Page({ id, stats }: { id: PageId; stats: ReturnType<typeof usePolling<S
       return <WorkerPage />
     case 'integrations':
       return <IntegrationsPage />
+    case 'api-keys':
+      return <ApiKeysPage />
     case 'custom':
       return <CustomApisPage />
     case 'access':
