@@ -7,6 +7,24 @@ const EVENT_LIMIT: usize = 64;
 static RECENT: Mutex<VecDeque<Value>> = Mutex::new(VecDeque::new());
 pub struct Flow(String);
 
+// Notify viewers without serializing traces or holding the trace lock during I/O.
+static REVISION: Mutex<u64> = Mutex::new(0);
+static CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn changed() {
+    if let Ok(mut revision) = REVISION.lock() {
+        *revision = revision.wrapping_add(1);
+        CHANGED.notify_all();
+    }
+}
+
+pub fn wait_for_change(previous: u64) -> Option<u64> {
+    let (revision, _) = CHANGED.wait_timeout_while(
+        REVISION.lock().ok()?, std::time::Duration::from_secs(5), |n| *n == previous,
+    ).ok()?;
+    Some(*revision)
+}
+
 fn insert(q: &mut VecDeque<Value>, row: Value) {
     if q.len() == ROW_LIMIT {
         let Some(index) = q.iter().rposition(|r| !r["finished"].is_null()) else {
@@ -107,13 +125,15 @@ impl Flow {
         row["started"] = json!(event(&mut row, "received", "routing", [""; 3], ""));
         if let Ok(mut q) = RECENT.lock() {
             insert(&mut q, row);
+            changed();
         }
         Self(id)
     }
     fn update(&self, f: impl FnOnce(&mut Value)) {
         if let Ok(mut q) = RECENT.lock() {
             if let Some(row) = q.iter_mut().find(|v| v["id"] == self.0) {
-                f(row)
+                f(row);
+                changed();
             }
         }
     }
