@@ -32,7 +32,13 @@ echo worker >> "$HOME/effects"
 [ "$CUT" = silent ] && exit 42
 echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]}}'
 case "$CUT" in
-  success) echo '{"type":"result","result":"done","is_error":false}'; exit 0 ;;
+  success)
+    if [ "$REPORT_MODEL" = yes ]; then
+      echo '{"type":"result","result":"done","is_error":false,"modelUsage":{"claude-observed":{}}}'
+    else
+      echo '{"type":"result","result":"done","is_error":false}'
+    fi
+    exit 0 ;;
   # Exercise RunError::Timeout after EOF; open pipes can block run_live's reader joins.
   timeout) exec /bin/sleep 60 >/dev/null 2>&1 ;;
   quota) echo '{"type":"result","result":"usage limit","is_error":true}' ;;
@@ -96,7 +102,7 @@ async function exercise(t, mode, stream, cut) {
   writeFileSync(file('var/routes.json'), JSON.stringify(cfg))
   writeFileSync(file('var/capability_matrix.json'), JSON.stringify({ models }))
   const env = { ...dashboardEnv, PATH: file('bin'), HOME: home, XDG_CONFIG_HOME: file('xdg'), TMPDIR: home,
-    CUT: cut, ROUTEWISE_ROOT: root, ROUTEWISE_VAR_DIR: file('var'), ROUTEWISE_OPENAI_API_KEY: 'fixture-only',
+    CUT: cut, REPORT_MODEL: stream ? 'yes' : 'no', ROUTEWISE_ROOT: root, ROUTEWISE_VAR_DIR: file('var'), ROUTEWISE_OPENAI_API_KEY: 'fixture-only',
     ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${upstream}/v1` }
   assert.equal(spawnSync(bin, ['setup-token'], { env }).status, 0)
   const token = readFileSync(file('xdg/routewise/routewise-token'), 'utf8').trim()
@@ -114,10 +120,41 @@ async function exercise(t, mode, stream, cut) {
         messages: [{ role: 'user', content: 'Increment once' }] }),
     })
     const raw = await response.text()
-    const activity = await fetch(url + '/api/activity', { headers: await dashboardSession(url) })
+    const session = await dashboardSession(url)
+    const activity = await fetch(url + '/api/activity', { headers: session })
     assert.equal(activity.status, 200)
     const { events } = await activity.json()
     const attempts = events.filter(e => e.kind === 'inference')
+    const snapshot = await fetch(url + '/api/activity/flow', { headers: session })
+    assert.equal(snapshot.status, 200)
+    const [trace] = await snapshot.json()
+    assert.equal(trace.requested, 'auto')
+    assert.equal(trace.events[0].kind, 'received')
+    assert.equal(trace.events[0].at, trace.started)
+    assert.ok(trace.events.some(e => e.kind === 'decision' && e.reason))
+    assert.equal(trace.events.at(-1).kind, 'terminal')
+    assert.equal(trace.events.at(-1).at, trace.finished)
+    assert.equal(trace.events.at(-1).status, ['spawn','success'].includes(cut) ? 'complete' : 'error')
+    assert.ok(trace.events.every((e,i) => Number.isFinite(e.at) && (!i || e.at >= trace.events[i-1].at)))
+    assert.doesNotMatch(JSON.stringify(trace.events), /Increment once|fixture-only/)
+    const fallback = trace.events.findIndex(e => e.kind === 'fallback')
+    if (cut === 'spawn') {
+      assert.ok(fallback > 0)
+      assert.deepEqual([trace.events[fallback-1].kind, trace.events[fallback-1].status], ['attempt','error'])
+      assert.match(trace.events[fallback].reason, /next eligible subscription/)
+      assert.equal(trace.events[fallback+1].kind, 'selected')
+      assert.equal(trace.events[fallback+2].status, 'running')
+    } else {
+      assert.equal(fallback,-1)
+    }
+    assert.deepEqual(trace.attempts.map(a => [a.provider, a.status]),
+      [...attempts].reverse().map(a => [a.provider, a.status]))
+    if (cut === 'success') {
+      assert.equal(trace.selected, 'claude-test')
+      assert.equal(trace.actual, stream ? 'claude-observed' : null)
+    }
+    if (cut === 'spawn') assert.equal(trace.actual, 'gpt-test')
+    assert.doesNotMatch(raw, /"_(execution|configured)_model"/)
     assert.equal(readFileSync(file('probes'), 'utf8'), cut === 'spawn' ? '' : 'probe\n')
     assert.equal(readFileSync(file('starts'), 'utf8'), cut === 'spawn' ? '' : 'start\n')
     assert.equal(readFileSync(file('effects'), 'utf8'), cut === 'spawn' ? '' : 'worker\n')

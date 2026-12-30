@@ -25,6 +25,14 @@ function openSwarm() {
 
 afterEach(() => vi.unstubAllGlobals())
 
+test('opens the saved orchestration editor from Workflows', async () => {
+  const { choose } = openSwarm()
+  await choose('Workflows')
+  expect(screen.getByRole('button', { name: 'Workflows', pressed: true })).toBeVisible()
+  expect(screen.getByText('Orchestration definitions')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Orchestrations' })).not.toBeInTheDocument()
+})
+
 test('keeps the catalog draft when switching sections without saving', async () => {
   const { user, choose, fetch } = openSwarm()
   await user.click(await screen.findByText('Visibility lists'))

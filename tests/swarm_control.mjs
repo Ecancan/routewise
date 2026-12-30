@@ -18,7 +18,7 @@ const changed = 'fixture-password-replacement'
 
 import { createServer as upstream } from 'node:http'
 
-test('signed-in Swarm browser flow persists edits and purges private content', { skip: !process.env.ROUTEWISE_BROWSER }, async t => {
+test('signed-in Orchestration browser flow persists edits and purges private content', { skip: !process.env.ROUTEWISE_BROWSER }, async t => {
   const { chromium, expect } = await import('../dashboard/node_modules/@playwright/test/index.mjs')
   const { calls, configure } = await dagUpstream(t)
   const { origin, login, change, req, bearer, restart } = await fixture(t, configure)
@@ -32,7 +32,7 @@ test('signed-in Swarm browser flow persists edits and purges private content', {
     await page.getByLabel('E-mail').fill(email)
     await page.getByLabel('Password', { exact: true }).fill(changed)
     await page.getByRole('button', { name: 'Sign in' }).click()
-    await expect(page.getByRole('heading', { name: 'Swarm', exact: true })).toBeVisible({ timeout: 10000 })
+    await expect(page.getByRole('heading', { name: 'Orchestration', exact: true })).toBeVisible({ timeout: 10000 })
   }
   await page.goto(origin + '/dashboard#/swarm')
   await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible()
@@ -74,7 +74,7 @@ test('signed-in Swarm browser flow persists edits and purges private content', {
   await button('Scheduler').click()
   await page.getByLabel('Maximum queue length').fill('9')
   await save('Save scheduler')
-  await button('Orchestrations').click()
+  await button('Workflows').click()
   await page.getByLabel('Orchestration ID').fill('job')
   await button('Add node').click()
   await button('Add node').click()
@@ -94,7 +94,7 @@ test('signed-in Swarm browser flow persists edits and purges private content', {
   await expect(page.getByRole('combobox', { name: 'Client integration' })).toHaveValue('opencode')
   await page.getByText('Client setup instructions').filter({ visible: true }).click()
   await expect(page.getByText('node integrations/swarm/client.mjs sync opencode', { exact: true }).filter({ visible: true })).toBeVisible()
-  await button('Orchestrations').click()
+  await button('Workflows').click()
   await button('job').click()
   await expect(page.getByRole('combobox', { name: 'Dependent', exact: true })).toHaveValue('node-2')
   await page.getByLabel('Run input').fill('fixture test input')
@@ -454,6 +454,7 @@ test('only the administrator can persist named profile pools', async t => {
   const foreign = await login(other)
   await change(foreign)
   await put(foreign, 403)
+  await req('/api/activity/flow', 403, { headers: foreign })
   for (const invalid of [
     { active_pool: 'absent' }, { active_pool: null }, { active_pool: 'default' },
     { active_pool: undefined, pools: { default: profiles['auto-fast'].pools.focus } },
@@ -518,6 +519,78 @@ async function until(predicate) {
   }
   assert.fail('DAG transition timed out')
 }
+test('live flow keeps concurrent DAG attempts separate without leaking input', async t => {
+  const {put,req,bearer,start,calls,get} = await dag(t)
+  const path='/api/activity/flow'
+  await req(path,401)
+  await req(path,401,{headers:bearer})
+  await put('orchestrations/job',{nodes:{left:'a',right:'b'},edges:[]})
+  await put('runs/demo',{...start,input:'private-request'},201)
+  await until(()=>calls.length===2)
+  const flow=()=>get('../activity/flow')
+  const rows=await flow()
+  assert.equal(rows.length,2)
+  assert.equal(new Set(rows.map(r=>r.id)).size,2)
+  assert.deepEqual(rows.map(r=>r.selected).sort(),['a','b'])
+  for (const r of rows) {
+    assert.equal(r.status,'running')
+    assert.equal(r.provider,'openai-api')
+    assert.equal(r.actual,null)
+    assert.deepEqual(r.events.map(e=>[e.kind,e.status]), [
+      ['received', 'routing'], ['selected', 'running'], ['attempt', 'running'],
+    ])
+    assert.equal(r.events.at(-1).model,r.selected)
+    assert.match(r.events[1].reason, /eligible direct route/)
+    assert.equal(r.events[0].at,r.started)
+    assert.equal(r.finished,undefined)
+  }
+  assert.doesNotMatch(JSON.stringify(rows), /private-/)
+  const first=rows[1], second=rows[0]
+  const finish=r=>calls.find(c=>c.body.model===r.selected).finish('private-response')
+  finish(second)
+  await until(async()=>(await flow()).find(r=>r.id===second.id)?.finished)
+  const middle=await flow()
+  assert.equal(middle[0].id,first.id,'active request precedes completed history')
+  assert.equal(middle.find(r=>r.id===first.id).status,'running')
+  assert.equal(middle.find(r=>r.id===second.id).actual,second.selected)
+  finish(first)
+  await until(async()=>(await get()).status==='complete')
+  await until(async()=>(await flow()).every(r=>r.finished))
+  const finished=await flow()
+  for (const r of rows) {
+    const end=finished.find(v=>v.id===r.id)
+    assert.equal(end.status,'complete')
+    assert.equal(end.actual,r.selected)
+    assert.deepEqual(end.events.map(e=>[e.kind,e.status]), [
+      ['received','routing'], ['selected','running'], ['attempt','running'],
+      ['attempt','complete'], ['terminal','complete'],
+    ])
+    assert.equal(end.events.at(-1).at,end.finished)
+    assert.ok(end.events.every((e,i) => Number.isFinite(e.at) && (!i || e.at >= end.events[i-1].at)))
+    assert.ok(end.events.at(-1).at > r.events.at(-1).at,'terminal stamped after the gated attempt')
+  }
+  assert.doesNotMatch(JSON.stringify(finished), /private-/)
+})
+
+test('custom profiles require a pool, support discovery and protect assigned agents', async t => {
+  const {put,req,bearer,calls,start,get} = await dag(t)
+  const model = 'auto-team'
+  const profile = { enabled:true, strategy:'auto-fast', active_pool:'mix', pools:{mix:{name:'Mix',models:['openai-api/b']}} }
+  for (const bad of [{strategy:model},{active_pool:undefined},{strategy:undefined}]) {
+    await put('profiles',{[model]:{...profile,...bad}},400)
+  }
+  await put('profiles',{[model]:profile})
+  assert.ok((await req('/v1/models',200,{headers:bearer})).data.data.some(m=>m.id===model))
+  await put('agents/team',{role:'worker',model,rule:'Test team'},201)
+  await put('profiles',{},400)
+  await put('orchestrations/job',{nodes:{only:'team'},edges:[]})
+  await put('runs/demo',start,201)
+  await until(()=>calls.length===1)
+  assert.equal(calls[0].body.model,'b')
+  calls[0].finish('done')
+  await until(async()=>(await get()).status==='complete')
+})
+
 test('DAG profile failures never fall back outside the active pool', async t => {
   const { put, get, start, calls } = await dag(t)
   const model = 'auto-fast'
@@ -592,6 +665,9 @@ test('DAG controls serialize with claim, cancel and restart without replay', asy
   assert.equal(calls[1].body.model,'a')
   await put('runs/demo/cancel',{})
   calls[1].finish('too late')
+  await until(async()=> (await get('../activity/flow')).find(r=>r.agent==='third')?.finished)
+  const stopped = (await get('../activity/flow')).find(r=>r.agent==='third')
+  assert.deepEqual([stopped.events.at(-1).kind,stopped.events.at(-1).status],['terminal','stopped'])
   await put('runs/demo/cancel',{})
   await put('runs/interrupted',body,201)
   await until(()=>calls.length===3)

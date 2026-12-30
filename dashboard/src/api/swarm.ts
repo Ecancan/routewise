@@ -1,11 +1,14 @@
 import { call } from './client'
+import type { MatrixModel } from './types'
 
 export const profiles = ['auto-fast', 'auto-quality', 'auto-economy', 'auto-coding', 'auto-reasoning', 'auto-worker', 'auto-orchestrator']
 export const roles = ['orchestrator', 'worker', 'reviewer'] as const
 export type Role = typeof roles[number]
 export type Catalog = { enabled?: boolean; allow?: string[]; deny?: string[] }
 export type ProfilePool = { name: string; models: string[] }
-export type Profile = { enabled: boolean; pools?: Record<string, ProfilePool>; active_pool?: string }
+export type Profile = { enabled: boolean; strategy?: typeof profiles[number]; pools?: Record<string, ProfilePool>; active_pool?: string }
+
+export type SwarmMatrixRow = MatrixModel & { tools?: boolean; vision?: boolean }
 export type Profiles = Record<string, Profile>
 export type Agent = { role: Role; model: string; rules: { version: number; content: string }[] }
 export type Graph = { nodes: Record<string, string>; edges: [string, string][] }

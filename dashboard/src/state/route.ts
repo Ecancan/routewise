@@ -3,10 +3,11 @@ import { useCallback, useSyncExternalStore } from 'react'
 export const ROUTES = {
   overview: { label: 'Overview', access: 'public' },
   activity: { label: 'Activity', access: 'public' },
+  'live-routing': { label: 'Live Routing', access: 'account' },
   limits: { label: 'Limits', access: 'public' },
   evolution: { label: 'Model evolution', access: 'account' },
   routing: { label: 'Routes and decisions', access: 'account' },
-  swarm: { label: 'Swarm', access: 'account' },
+  swarm: { label: 'Orchestration', access: 'account' },
   pool: { label: 'Subscription pool', access: 'account' },
   matrix: { label: 'Capability matrix', access: 'account' },
   worker: { label: 'Claude Code worker', access: 'account' },

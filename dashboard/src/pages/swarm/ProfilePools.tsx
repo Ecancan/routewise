@@ -5,21 +5,11 @@ import type { Options, Profile, ProfilePool, Profiles } from '@/api/swarm'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { help, panel, SectionTitle, selectClass, wrap } from './Presentation'
+import { fullModelId, maxModels, maxPools, nameValid, poolIssue } from './profile-validation'
 
 const defaultLabel = 'Dynamic default'
-const maxPools = 32
-const maxModels = 2048
 const pageSize = 12
 const count = (n: number) => `${n} ${n === 1 ? 'model' : 'models'}`
-const fullModelId = (id: string) => id.length <= 256 && /^[A-Za-z0-9_-]{1,64}(?:\/[A-Za-z0-9_.:@+-]+)+$/u.test(id) && !id.split('/').some(part => part === '.' || part === '..')
-const nameValid = (name: string) => /[^\p{White_Space}]/u.test(name) && new TextEncoder().encode(name).length <= 120 && !/\p{Cc}/u.test(name)
-
-function poolIssue(pool: ProfilePool) {
-  if (!nameValid(pool.name)) return 'Enter a name of up to 120 UTF-8 bytes, without control characters.'
-  if (!pool.models.length) return 'Add at least one model from the catalog.'
-  if (pool.models.length > maxModels || new Set(pool.models).size !== pool.models.length || !pool.models.every(fullModelId)) return 'Use up to 2,048 distinct full model IDs.'
-  return ''
-}
 
 interface Props {
   saved: Profiles
@@ -32,7 +22,9 @@ interface Props {
 }
 
 export function ProfilePools({ saved, draft, setDraft, options, busy, save, resetControl }: Props) {
-  const [id, setId] = useState(profiles[0])
+  const [selectedId, setId] = useState(profiles[0])
+  const aliases = [...new Set([...profiles, ...Object.keys(draft)])]
+  const id = aliases.includes(selectedId) ? selectedId : profiles[0]
   const [selection, setSelection] = useState<Record<string, string>>({})
   const [query, setQuery] = useState('')
   const [limit, setLimit] = useState(pageSize)
@@ -51,7 +43,7 @@ export function ProfilePools({ saved, draft, setDraft, options, busy, save, rese
     const ambiguous = name === defaultLabel || poolNames.indexOf(name) !== poolNames.lastIndexOf(name)
     return <option key={key} value={key}>{name}{ambiguous ? ` (${key})` : ''}</option>
   })
-  const selected = selection[id] ?? profile.active_pool ?? ''
+  const selected = selection[id] && Object.hasOwn(pools, selection[id]) ? selection[id] : selection[id] === '' && !profile.strategy ? '' : profile.active_pool ?? ''
   const edited = Object.hasOwn(pools, selected) ? pools[selected] : undefined
   const active = saved[id]?.active_pool
   const savedPool = active ? saved[id]?.pools?.[active] : undefined
@@ -60,7 +52,7 @@ export function ProfilePools({ saved, draft, setDraft, options, busy, save, rese
   const members = new Set(edited?.models)
   const catalogIds = new Set(catalog)
   const dirty = JSON.stringify(saved) !== JSON.stringify(draft)
-  const invalidProfile = profiles.find(key => Object.values(draft[key]?.pools ?? {}).some(poolIssue))
+  const invalidProfile = Object.keys(draft).find(key => Object.values(draft[key]?.pools ?? {}).some(poolIssue))
   const admin = options.administrator
 
   function update(next: Profile) {
@@ -108,17 +100,17 @@ export function ProfilePools({ saved, draft, setDraft, options, busy, save, rese
     <SectionTitle title="Auto profiles">Control which routing aliases clients can request and which models each profile can consider. Legacy Auto, direct requests, and agent assignments are separate.</SectionTitle>
     <fieldset disabled={busy} className="min-w-0 space-y-4">
       <div className="grid items-start gap-3 sm:grid-cols-2">
-        <label className="grid min-w-0 gap-1 text-sm">Profile to edit<select className={selectClass} value={id} onChange={e => { setId(e.target.value); clearSearch() }}>{profiles.map(key => <option key={key}>{key}</option>)}</select></label>
+        <label className="grid min-w-0 gap-1 text-sm">Profile to edit<select className={selectClass} value={id} onChange={e => { setId(e.target.value); clearSearch() }}>{aliases.map(key => <option key={key}>{key}</option>)}</select></label>
         <div className="min-w-0 space-y-1 text-sm"><p className="text-subtle">Saved active pool</p><p aria-label="Saved active pool" role="status" className="font-medium wrap-anywhere">{savedPool ? `${savedPool.name} · ${count(savedPool.models.length)}` : defaultLabel}</p><p className={help}>{saved[id]?.enabled ? 'Profile enabled' : 'Profile disabled'}</p></div>
       </div>
       {admin && <label className="flex min-h-10 w-fit items-center gap-2 text-sm"><input type="checkbox" className="size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring" checked={profile.enabled} onChange={e => update({ ...profile, enabled: e.target.checked })} /> Enable {id}</label>}
       <div className="grid items-start gap-3 border-t pt-4 sm:grid-cols-2">
         <label className="grid min-w-0 gap-1 text-sm">Pool to {admin ? 'edit' : 'inspect'}<select id={editorId} className={selectClass} value={edited ? selected : ''} onChange={e => inspect(e.target.value)}>
-          <option value="">{defaultLabel}</option>
+          {!profile.strategy && <option value="">{defaultLabel}</option>}
           {poolOptions}
         </select></label>
         {admin && <label className="grid min-w-0 gap-1 text-sm">Draft active pool<select className={selectClass} value={profile.active_pool ?? ''} onChange={e => activate(e.target.value)}>
-          <option value="">{defaultLabel}</option>
+          {!profile.strategy && <option value="">{defaultLabel}</option>}
           {poolOptions}
         </select></label>}
       </div>
@@ -126,7 +118,7 @@ export function ProfilePools({ saved, draft, setDraft, options, busy, save, rese
       {admin && <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" disabled={poolIds.length >= maxPools} onClick={() => create(false)}>New pool</Button>
         <Button type="button" variant="outline" disabled={poolIds.length >= maxPools || !catalog.length || catalog.length > maxModels} onClick={() => create(true)}>Customize default</Button>
-        {profile.active_pool && <Button type="button" variant="outline" onClick={() => activate('')}>Use dynamic default</Button>}
+        {profile.active_pool && !profile.strategy && <Button type="button" variant="outline" onClick={() => activate('')}>Use dynamic default</Button>}
       </div>}
       {admin && <p className={help}>{poolIds.length >= maxPools ? 'This profile has reached its 32-pool limit.' : !catalog.length ? 'The catalog is empty; there are no models to copy.' : catalog.length > maxModels ? 'The catalog is too large to copy. Create a pool and select up to 2,048 models.' : 'Customize default copies the current catalog into a new draft. It does not change the active pool.'}</p>}
       {edited && <div className="min-w-0 space-y-4 border-t pt-4">
@@ -148,7 +140,7 @@ export function ProfilePools({ saved, draft, setDraft, options, busy, save, rese
             {matching.length > limit && <Button type="button" size="sm" variant="outline" onClick={() => setLimit(limit + pageSize)}>Show more models</Button>}
           </div>}
         </div>
-        {admin && (confirmDelete ? <div className="space-y-2"><p className={help}>{profile.active_pool === selected ? 'Deleting this pool returns the profile to the dynamic default when you save.' : 'This pool is removed when you save.'}</p><div className="flex flex-wrap gap-2"><Button type="button" variant="destructive" onClick={deletePool}>Confirm delete pool</Button><Button type="button" variant="outline" onClick={() => setConfirmDelete(false)}>Keep pool</Button></div></div> : <Button type="button" variant="outline" onClick={() => setConfirmDelete(true)}>Delete pool</Button>)}
+        {admin && !(profile.strategy && profile.active_pool === selected) && (confirmDelete ? <div className="space-y-2"><p className={help}>{profile.active_pool === selected ? 'Deleting this pool returns the profile to the dynamic default when you save.' : 'This pool is removed when you save.'}</p><div className="flex flex-wrap gap-2"><Button type="button" variant="destructive" onClick={deletePool}>Confirm delete pool</Button><Button type="button" variant="outline" onClick={() => setConfirmDelete(false)}>Keep pool</Button></div></div> : <Button type="button" variant="outline" onClick={() => setConfirmDelete(true)}>Delete pool</Button>)}
       </div>}
       {admin && <div className="space-y-2 border-t pt-4">
         <p role="status" className={help}>{dirty ? 'Unsaved changes across Auto profiles' : 'No unsaved changes'}</p>

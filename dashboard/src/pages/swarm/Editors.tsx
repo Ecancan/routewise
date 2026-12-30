@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import type { Act } from '../SwarmPage'
 import { help, panel as box, SectionTitle, selectClass, summary, wrap } from './Presentation'
+import { ProfileDialog } from './ProfileDialog'
 import { ProfilePools } from './ProfilePools'
 
 type Editor = { busy: boolean; save: (path: string, body: unknown, after?: () => void) => Promise<void>; remove: (path: string, after?: () => void) => Promise<void> }
@@ -53,8 +54,11 @@ export function ModelEditor(props: Editor & { swarm: Swarm; options: Options }) 
   const [profileDraft, setProfileDraft] = useState<Profiles>()
   const auto = profileDraft ?? swarm.profiles
   const [query, setQuery] = useState('')
+  const aliases = [...new Set([...profiles, ...Object.keys(auto)])]
+  const unsaved = JSON.stringify(auto) !== JSON.stringify(swarm.profiles)
+  const dialogProps = { swarm, options, save, busy, unsaved }
   const modelIds = [...new Set([...options.models, ...split(allow), ...split(deny), ...Object.values(swarm.agents).map(a => a.model)])].sort()
-  const matching = [...new Set(['auto', ...profiles, ...modelIds])].filter(id => id.toLowerCase().includes(query.trim().toLowerCase()))
+  const matching = [...new Set(['auto', ...aliases, ...modelIds])].filter(id => id.toLowerCase().includes(query.trim().toLowerCase()))
   return <div className="space-y-4">
     {!options.administrator && <p className="text-sm text-muted-foreground">Instance policy is read-only for this account.</p>}
     <form className={box} onSubmit={e => { e.preventDefault(); void save('catalog', { enabled, ...(restricted ? { allow: split(allow) } : {}), deny: split(deny) }) }}>
@@ -77,14 +81,16 @@ export function ModelEditor(props: Editor & { swarm: Swarm; options: Options }) 
     </form>
     <ProfilePools saved={swarm.profiles} draft={auto} setDraft={setProfileDraft} options={options} busy={busy} save={save}
       resetControl={Object.keys(swarm.profiles).length > 0 && <Remove label="Reset all profiles and pools" action={() => void remove('profiles', () => setProfileDraft(undefined))} />} />
-    <section className={box}><SectionTitle title="Model assignments">Compare draft visibility with saved agent assignments. To change an assignment, open Agents.</SectionTitle>
+    <section className={box}><div className="flex flex-wrap items-start justify-between gap-3"><SectionTitle title="Model assignments">Open a profile to see its saved pool. Agent assignments are separate.</SectionTitle>
+        {options.administrator && <ProfileDialog {...dialogProps} />}</div>
+      {unsaved && <p className={help}>Save or discard your Auto profile edits before opening the model picker.</p>}
       <label className="grid max-w-sm gap-1 text-sm">Filter models<Input type="search" value={query} onChange={e => setQuery(e.target.value)} /></label>
       {matching.length === 0 ? <p role="status" className={help}>No matching model IDs. Clear the filter to see all assignments.</p> : <div>
         <div aria-hidden="true" className="hidden gap-4 pb-2 text-sm font-medium text-subtle sm:grid sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)]"><span>Model ID</span><span>Draft visibility</span><span>Assigned agents</span></div>
         <ul className="divide-y border-t text-sm" aria-label="Model assignments">{matching.map(id => {
         const assigned = Object.entries(swarm.agents).filter(([, a]) => a.model === id)
-        const policy = id === 'auto' ? 'Legacy Auto' : profiles.includes(id) ? auto[id]?.enabled ? 'Enabled in draft' : 'Disabled in draft' : id.includes('/') ? (!enabled || split(deny).includes(id) || (restricted && !split(allow).includes(id))) ? 'Hidden by draft' : 'Allowed by draft' : 'Unknown model type'
-        return <li key={id} className="grid min-w-0 gap-1 py-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)] sm:gap-4"><span className="font-mono wrap-anywhere">{id}</span><span className="text-subtle">{policy}</span><span className={wrap}>{assigned.map(([name, a]) => `${name} (${a.role})`).join(', ') || 'No assigned agents'}</span></li>
+        const policy = id === 'auto' ? 'Legacy Auto' : aliases.includes(id) ? auto[id]?.enabled ? 'Enabled in draft' : 'Disabled in draft' : id.includes('/') ? (!enabled || split(deny).includes(id) || (restricted && !split(allow).includes(id))) ? 'Hidden by draft' : 'Allowed by draft' : 'Unknown model type'
+        return <li key={id} className="grid min-w-0 gap-1 py-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)] sm:gap-4"><div className="grid min-w-0 justify-items-start gap-2"><span className="font-mono wrap-anywhere">{id}</span>{aliases.includes(id) && <ProfileDialog {...dialogProps} id={id} />}</div><span className="text-subtle">{policy}</span><span className={wrap}>{assigned.map(([name, a]) => `${name} (${a.role})`).join(', ') || 'No assigned agents'}</span></li>
       })}</ul></div>}
     </section>
   </div>
@@ -114,7 +120,7 @@ function AgentForm({ current, agent, select, models, swarm, save, remove, busy }
         <label className="grid min-w-0 gap-1 text-sm">Assigned model<Input required list={modelList} value={model} onChange={e => setModel(e.target.value)} autoComplete="off" /></label>
       </div>
       <p className={help}>The role guides Auto routing. The assigned model is the request; check what actually ran in Live runs.</p>
-      <datalist id={modelList}>{[...new Set(['auto', ...profiles, ...models, ...(swarm.catalog.allow ?? [])])].map(m => <option key={m} value={m} />)}</datalist>
+      <datalist id={modelList}>{[...new Set(['auto', ...profiles, ...Object.keys(swarm.profiles), ...models, ...(swarm.catalog.allow ?? [])])].map(m => <option key={m} value={m} />)}</datalist>
       <label className="grid gap-1 text-sm">Rule text<Textarea rows={6} required value={rule} onChange={e => setRule(e.target.value)} /></label>
       <p className={help}>Providers receive these instructions. Do not include secrets. Saving changed text creates a new version without changing rules pinned to existing runs.</p>
       <div className="flex flex-wrap gap-2"><Button disabled={!rule.trim() || (!current && Object.hasOwn(swarm.agents, id))}>Save agent</Button>{current && <Remove label="Delete agent" action={() => void remove(recordPath('agents', current), () => select(''))} />}</div>

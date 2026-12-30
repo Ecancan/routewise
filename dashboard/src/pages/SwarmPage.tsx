@@ -9,14 +9,14 @@ import { useSession } from '@/state/session-context'
 import { AgentEditor, ClientEditor, GraphEditor, ModelEditor, SchedulerEditor } from './swarm/Editors'
 import { LiveRuns } from './swarm/LiveRuns'
 
-const views = ['Models', 'Agents', 'Clients', 'Orchestrations', 'Live runs', 'Scheduler'] as const
+const views = ['Models', 'Agents', 'Clients', 'Workflows', 'Live runs', 'Scheduler'] as const
 
 type Operation = (signal: AbortSignal) => Promise<void>
 export type Act = (operation: Operation, success?: string) => Promise<void>
 
 export function SwarmPage() {
   const { user } = useSession()
-  if (!user || user.must_change_password) return <PageHeader title="Swarm" description="Change your initial password to access Swarm." />
+  if (!user || user.must_change_password) return <PageHeader title="Orchestration" description="Change your initial password to access Orchestration." />
   return <Workspace key={user.email} />
 }
 
@@ -42,7 +42,7 @@ function Workspace() {
       ready.current = false
       setSwarm(undefined); setOptions(undefined)
       if (err instanceof ApiError && err.status === 401) throw err
-      throw new Error(`Could not refresh Swarm: ${err instanceof Error ? err.message : 'Request failed'}`, { cause: err })
+      throw new Error(`Could not refresh Orchestration: ${err instanceof Error ? err.message : 'Request failed'}`, { cause: err })
     }
   }
   useEffect(() => {
@@ -97,18 +97,18 @@ function Workspace() {
   const editor = { save, remove, busy }
 
   return <div className="min-w-0 space-y-4">
-    <PageHeader title="Swarm" description="Choose which models clients can request, assign agents to tasks, and see what actually ran." />
-    {swarm && options && <nav aria-label="Swarm sections" className="flex flex-wrap gap-1 border-b pb-2">
+    <PageHeader title="Orchestration" description="Choose which models clients can request, assign agents to tasks, and see what actually ran." />
+    {swarm && options && <nav aria-label="Orchestration sections" className="flex flex-wrap gap-1 border-b pb-2">
       {views.map(name => <Button key={name} size="sm" className="h-10 sm:h-8" variant={view === name ? 'secondary' : 'ghost'} aria-pressed={view === name} disabled={busy} onClick={() => { setView(name); setError(''); setStatus('') }}>{name}</Button>)}
     </nav>}
     {error && <p role="alert" className="rounded-md border p-3 text-sm text-destructive">{error}</p>}
     {status && <p role="status" className="text-sm text-muted-foreground">{status}</p>}
-    {!swarm || !options ? (error || busy ? <Button disabled={busy} onClick={() => void run(load)}>Reload Swarm</Button> : <div className="space-y-3 rounded-lg border bg-card p-4 sm:p-5"><p role="status" className="text-sm text-muted-foreground">Loading Swarm…</p><div aria-hidden="true" className="h-9 max-w-md rounded-md bg-muted" /></div>) : <>
+    {!swarm || !options ? (error || busy ? <Button disabled={busy} onClick={() => void run(load)}>Reload Orchestration</Button> : <div className="space-y-3 rounded-lg border bg-card p-4 sm:p-5"><p role="status" className="text-sm text-muted-foreground">Loading Orchestration…</p><div aria-hidden="true" className="h-9 max-w-md rounded-md bg-muted" /></div>) : <>
       {/* Keep editor drafts in memory while another section is visible. Live polling still unmounts. */}
       <Activity mode={view === 'Models' ? 'visible' : 'hidden'}><ModelEditor {...editor} swarm={swarm} options={options} /></Activity>
       <Activity mode={view === 'Agents' ? 'visible' : 'hidden'}><AgentEditor {...editor} swarm={swarm} models={options.models} /></Activity>
       <Activity mode={view === 'Clients' ? 'visible' : 'hidden'}><ClientEditor {...editor} swarm={swarm} /></Activity>
-      <Activity mode={view === 'Orchestrations' ? 'visible' : 'hidden'}><GraphEditor {...editor} swarm={swarm} act={act} onRun={id => { setSelectedRun(id); setView('Live runs') }} /></Activity>
+      <Activity mode={view === 'Workflows' ? 'visible' : 'hidden'}><GraphEditor {...editor} swarm={swarm} act={act} onRun={id => { setSelectedRun(id); setView('Live runs') }} /></Activity>
 
       {view === 'Live runs' && <LiveRuns agents={swarm.agents} selected={selectedRun} select={setSelectedRun} act={act} busy={busy} />}
       <Activity mode={view === 'Scheduler' ? 'visible' : 'hidden'}><SchedulerEditor {...editor} value={swarm.scheduler} administrator={options.administrator} /></Activity>

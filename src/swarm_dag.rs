@@ -323,6 +323,7 @@ struct Key {
 pub struct Child {
     key: Key,
     node: String,
+    flow: Option<crate::flow::Flow>,
     pub excluded: Vec<String>,
     pub actual: String,
     pub event: Option<i64>,
@@ -344,6 +345,7 @@ fn infer(app: &App, root: &Agent, c: &mut Child, run: &Value) -> Option<String> 
     {
         return None;
     }
+    let requested = n["requested_model"].as_str()?;
     let mut deps = json!({});
     let mut parent = None;
     let mut depth = 1;
@@ -378,30 +380,58 @@ fn infer(app: &App, root: &Agent, c: &mut Child, run: &Value) -> Option<String> 
         subscription: run["request"]["subscription_only"] == true,
     };
     let turn = proxy::Turn {
+        flow: crate::flow::Flow::start(&Value::Null, requested, Some(&scope)),
         sid: util::uuid_hex(),
         turn_id: util::uuid_hex(),
         client: Value::Null,
         eval_ctx: None,
     };
+    let output = infer_request(app, c, run, &cfg, &scope, &turn, requested, &deps, n);
+    c.flow = Some(turn.flow);
+    output
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_request(
+    app: &App,
+    c: &mut Child,
+    run: &Value,
+    cfg: &Value,
+    scope: &Scope,
+    turn: &proxy::Turn,
+    requested: &str,
+    deps: &Value,
+    n: &Value,
+) -> Option<String> {
+    if requested.starts_with("auto-")
+        && !requested.contains('/')
+        && cfg["swarm"]["profiles"][requested]["enabled"] != true
+    {
+        c.error = Some("Auto profile is disabled or unavailable");
+        turn.flow.end("error");
+        return None;
+    }
     let input =
         json!({"input":run["request"]["input"],"node":c.node,"dependencies":deps}).to_string();
     if input.len() > 128 * 1024 {
+        turn.flow.end("error");
         return None;
     }
     let body = json!({"max_tokens":4096,"messages":[{"role":"system","content":n["rule"]},{"role":"user","content":input}]});
     let (sink, mut rx) = Sink::new();
     proxy::swarm_direct::chat(
         app,
-        &cfg,
-        &turn,
+        cfg,
+        turn,
         &body,
-        n["requested_model"].as_str()?,
+        requested,
         true,
         &sink,
-        Some(&scope),
+        Some(scope),
         scope.subscription,
         Some(c),
     )
+    .inspect_err(|_| turn.flow.end("error"))
     .ok()?;
     let Msg::Full {
         status: 200, body, ..
@@ -409,19 +439,26 @@ fn infer(app: &App, root: &Agent, c: &mut Child, run: &Value) -> Option<String> 
     else {
         return None;
     };
-    let reply: Value = serde_json::from_slice(&body).ok()?;
+    let reply: Value = serde_json::from_slice(&body)
+        .inspect_err(|_| turn.flow.end("error"))
+        .ok()?;
     let choice = &reply["choices"][0];
     let msg = &choice["message"];
     if choice["finish_reason"] != "stop"
         || !msg["tool_calls"].is_null()
         || !msg["function_call"].is_null()
     {
+        turn.flow.end("error");
         return None;
     }
-    msg["content"]
+    let output = msg["content"]
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 32768)
-        .map(str::to_owned)
+        .map(str::to_owned);
+    if output.is_none() {
+        turn.flow.end("error");
+    }
+    output
 }
 fn claim(run: &mut Value) -> Result<Option<(String, Value)>> {
     let nodes = run["nodes"].as_object().ok_or(STORE)?;
@@ -489,13 +526,14 @@ async fn drive(app: Arc<App>, key: Key, root: Agent) {
                 let mut c = Child {
                     key,
                     node,
+                    flow: None,
                     excluded: vec![],
                     actual: String::new(),
                     event: None,
                     error: None,
                 };
                 let output = infer(&app, &root, &mut c, &run);
-                app.dag.update(&c.key, |run| {
+                let outcome = app.dag.update(&c.key, |run| {
                     let n = &mut run["nodes"][&c.node];
                     n["event_id"] = json!(c.event);
                     n["actual_model"] = json!(c.actual);
@@ -511,7 +549,12 @@ async fn drive(app: Arc<App>, key: Key, root: Agent) {
                         stop(run, "failed")
                     }
                     Ok(())
-                })
+                });
+                if let (Some(flow), Err(Fault(code, _))) = (&c.flow, &outcome) {
+                    // A late upstream result must not turn a cancelled run into a completion.
+                    flow.end(if *code == 409 { "stopped" } else { "error" });
+                }
+                outcome
             });
         } else {
             match children.join_next().await {

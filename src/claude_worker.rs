@@ -851,8 +851,8 @@ fn run_inner(body: &Value, model: &str, sid: &str, cfg: &Value, exact: bool) -> 
     Ok(json!({
         "id": format!("chatcmpl-rw-{}", util::uuid_hex()), "object": "chat.completion",
         "created": util::now_i(), "model": "auto",
-        "_execution_model": data["_execution_model"].as_str()
-            .or_else(|| (!exact && !chosen.is_empty()).then_some(chosen.as_str())),
+        "_execution_model": data["_execution_model"].as_str(),
+        "_configured_model": (!exact && !chosen.is_empty()).then_some(chosen.as_str()),
         "choices": [{"index": 0, "message": reply, "finish_reason": "stop"}],
         "usage": finish(),
     }))

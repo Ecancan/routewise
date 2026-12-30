@@ -24,14 +24,15 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 it('marks protected navigation and uses the same destination-aware login on click and direct hash', async () => {
   mount('#/limits')
-  const link = await screen.findByRole('link', { name: 'Swarm, sign-in required' })
+  const link = await screen.findByRole('link', { name: 'Orchestration, sign-in required' })
+  expect(link).toHaveAttribute('href', '#/swarm')
   expect(screen.getByRole('link', { name: 'Limits' })).toHaveAttribute('aria-current', 'page')
   await userEvent.click(link)
-  await screen.findByText('Sign in to continue to Swarm')
+  await screen.findByText('Sign in to continue to Orchestration')
   expect(window.location.hash).toBe('#/swarm')
   cleanup()
   mount('#/swarm')
-  await screen.findByText('Sign in to continue to Swarm')
+  await screen.findByText('Sign in to continue to Orchestration')
 })
 
 it('does not let a late sign-in navigate away from the newer hash', async () => {

@@ -23,7 +23,7 @@ test.beforeEach(async ({ page }) => {
   await login(page)
 })
 
-test('Swarm rejects once, keeps the draft, then confirms one write even when refresh fails', async ({ page }, info) => {
+test('Orchestration rejects once, keeps the draft, then confirms one write even when refresh fails', async ({ page }, info) => {
   const draft = `fixture/${info.project.name}`
   const shots = path.join(ARTIFACTS_DIR, 'screenshots')
   const shot = (name: string) => page.screenshot({ path: path.join(shots, `${info.project.name}-${name}.png`), animations: 'disabled' })
@@ -44,10 +44,10 @@ test('Swarm rejects once, keeps the draft, then confirms one write even when ref
   failRead = true
   await save(page).click()
   await expect(notices(page).getByText('Saved', { exact: true })).toHaveCount(1)
-  await expect(page.getByRole('alert')).toContainText('Could not refresh Swarm')
+  await expect(page.getByRole('alert')).toContainText('Could not refresh Orchestration')
   await expect(save(page)).toHaveCount(0)
   await shot('swarm-save-refresh-error')
-  const reload = page.getByRole('button', { name: 'Reload Swarm' })
+  const reload = page.getByRole('button', { name: 'Reload Orchestration' })
   failRead = false
   await reload.press('Enter')
   await expect(denied(page)).toHaveValue(draft)
@@ -66,7 +66,7 @@ test('one Error toast remains visible across expired-session login handoff', asy
   const rejected = page.waitForResponse((r) => r.url() === `${BASE_URL}/api/swarm/catalog` && r.request().method() === 'PUT')
   await save(page).click()
   expect((await rejected).status()).toBe(401)
-  await expect(page.getByText('Sign in to continue to Swarm')).toBeVisible()
+  await expect(page.getByText('Sign in to continue to Orchestration')).toBeVisible()
   await expect(notices(page)).toHaveCount(1)
   await expect(notices(page)).toHaveAttribute('aria-live', 'polite')
   await expect(notices(page).getByText('Error', { exact: true })).toHaveCount(1)

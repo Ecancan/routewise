@@ -32,17 +32,32 @@ const env = {
 
 let calls = 0
 let lastModel
+const heldReplies = new Map()
 const mock = createServer(async (req, res) => {
   // Do not let idle fixture sockets carry over between desktop and mobile tests.
   res.setHeader('Connection', 'close')
   if (req.method === 'GET' && req.url === '/calls') return res.end(String(calls))
   if (req.method === 'GET' && req.url === '/last-model') return res.end(lastModel)
+  if (req.method === 'POST' && req.url?.startsWith('/release/')) {
+    const release = heldReplies.get(req.url.slice('/release/'.length))
+    res.writeHead(release ? 204 : 404).end()
+    release?.()
+    return
+  }
   if (req.method !== 'POST' || req.url !== '/v1/chat/completions') { res.writeHead(404).end(); return }
   calls++
   let text = ''
   for await (const chunk of req) text += chunk
-  const { model } = JSON.parse(text)
+  const { model, messages } = JSON.parse(text)
   lastModel = model
+  if (messages?.at(-1)?.content === 'hold-live-routing-fixture') {
+    await new Promise(resolve => {
+      heldReplies.set(model, resolve)
+      res.once('close', resolve)
+    })
+    heldReplies.delete(model)
+    if (res.destroyed) return
+  }
   res.setHeader('Content-Type', 'application/json')
   res.end(JSON.stringify({ model, choices: [{ message: { role: 'assistant', content: 'loopback DAG result' }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 2, completion_tokens: 3 } }))

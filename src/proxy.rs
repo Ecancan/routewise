@@ -38,6 +38,7 @@ const POOL_INSTRUCTIONS: &str = "Choose one model from this pre-ranked shortlist
 
 /// Per-request context (the Python handler's sid / turn id / client / eval ctx).
 pub struct Turn {
+    pub flow: crate::flow::Flow,
     pub sid: String,
     pub turn_id: String,
     pub client: Value,
@@ -917,6 +918,7 @@ pub fn choose_route(
     sid: &str,
     turn_id: &str,
     client: &Value,
+    flow: &crate::flow::Flow,
 ) -> Result<Value, Failure> {
     let images = Images::new(body);
     let users: Vec<String> = messages(body)
@@ -963,7 +965,13 @@ pub fn choose_route(
         );
     }
     let mut captured: Vec<Value> = Vec::new();
-    let mut cap = |u: Value| captured.push(u);
+    let mut cap = |u: Value| {
+        flow.decision(
+            util::get_str(&u, "_routewise_provider").unwrap_or("openrouter"),
+            util::get_str(&u, "_routewise_model").unwrap_or_else(|| s(cfg, "decision_model")),
+        );
+        captured.push(u);
+    };
     let tools = tools_required(body);
     let credits: &dyn Fn(&str) -> Result<f64, Failure> = &router::openrouter_balance;
     let chat: router::ChatFn<'_> = &decision_chat_fn;
@@ -1515,9 +1523,14 @@ impl Exec<'_> {
             let provider = s(&decision, "provider").to_string();
             if client_only && provider == claude_worker::PROVIDER {
                 self.sink.error(400, claude_worker::CLIENT_ONLY);
+                self.turn.flow.end("error");
                 return Ok(None);
             }
             let model = s(&decision, "model").to_string();
+            let reason = if provider != seat && s(&decision, "model_reason").starts_with("api_key_for_") {
+                "subscription_api_adapter"
+            } else { s(&decision, "model_reason") };
+            self.turn.flow.select(&provider, &model, s(&decision, "route"), reason);
             // Over the context threshold: send a compacted history (summary + recent tail).
             let compacted = if images.required() {
                 None
@@ -1538,7 +1551,9 @@ impl Exec<'_> {
             let mut operation = self.operation.borrow_mut();
             let send = admission::begin(&mut operation, self.sink, &provider, bound)?;
             let mut executed = None;
+            let mut reported = String::new();
             let mut replayed = false;
+            self.turn.flow.attempt(&model);
             let result = (|| -> Result<Value, Failure> {
                 if provider == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) {
                     return Err(Failure::new(
@@ -1557,8 +1572,13 @@ impl Exec<'_> {
                     let mut reply = with_heartbeat(body, self.sink, &self.turn.sid, || {
                         claude_worker::complete(body, &model, &self.turn.sid, cfg, &mut replayed)
                     })?;
-                    executed = reply.as_object_mut().and_then(|obj| obj.remove("_execution_model"))
-                        .and_then(|v| v.as_str().map(str::to_owned));
+                    if let Some(obj) = reply.as_object_mut() {
+                        let observed = obj.remove("_execution_model").and_then(|v| v.as_str().map(str::to_owned));
+                        let configured = obj.remove("_configured_model").and_then(|v| v.as_str().map(str::to_owned));
+                        reported = observed.clone().unwrap_or_default();
+                        // Preserve the existing ledger fallback without calling it an observation.
+                        executed = observed.or(configured);
+                    }
                     reply
                 } else if matches!(provider.as_str(), "openai-codex" | "openai-api" | "anthropic-api") {
                     with_heartbeat(body, self.sink, &self.turn.sid, || {
@@ -1571,6 +1591,9 @@ impl Exec<'_> {
                 } else {
                     subscription_completion(&provider, &model, body, Some(&self.turn.sid))?
                 };
+                if provider != claude_worker::PROVIDER {
+                    reported = s(&completion, "model").to_owned();
+                }
                 subscription_payload(completion)
             })();
             // A failed spawn produced no worker output. The SSE channel may
@@ -1578,6 +1601,9 @@ impl Exec<'_> {
             let retry = !self.sink.disconnected() && result.as_ref().is_err_and(|e| {
                 admission::safe(e) && (!self.sink.sse_open() || e.kind == Kind::WorkerNotStarted)
             });
+            if result.is_err() {
+                self.turn.flow.result(&provider, &reported, if self.sink.disconnected() { "stopped" } else { "error" });
+            }
             send.finish(result.as_ref().ok().and_then(|p|p.get("_provider_usage").or_else(||p.get("usage"))),result.as_ref().err(),retry)?;
             drop(operation);
             let exc = match result {
@@ -1586,6 +1612,8 @@ impl Exec<'_> {
                     let latency = elapsed_ms(started);
                     let local = provider == claude_worker::PROVIDER
                         && payload.as_object_mut().and_then(|p| p.remove("_local_no_inference")) == Some(json!(true));
+                    self.turn.flow.result(&provider, &reported,
+                        if replayed { "replayed" } else if local { "local" } else { "complete" });
                     let translated = if provider == "anthropic-api" {
                         payload.as_object_mut().and_then(|p| p.remove("_provider_usage"))
                     } else { None };
@@ -1698,6 +1726,7 @@ impl Exec<'_> {
                     ],
                 );
                 let (np, nm) = (s(next, "provider").to_string(), s(next, "model").to_string());
+                self.turn.flow.fallback(&np, &nm, s(&decision, "route"), s(&decision, "reason"));
                 let np = if np == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) { claude_worker::PROVIDER.to_string() } else { np };
                 // Compression can strip image parts or expose them to a text-only summarizer.
                 if images.required() { continue; }
@@ -1752,6 +1781,8 @@ impl Exec<'_> {
                 decision["model_reason"] = json!(reason);
             }
             let degraded = Exec { operation:self.operation, cfg: self.cfg, key: self.key, body, turn: self.turn, sink: self.sink };
+            self.turn.flow.fallback(s(&decision, "provider"), s(&decision, "model"),
+                s(&decision, "route"), s(&decision, "reason"));
             degraded.openrouter(decision)?;
             return Ok(None);
         }
@@ -1765,15 +1796,18 @@ impl Exec<'_> {
                 images.mark(&mut decision);
             }
             let model = s(&decision, "model").to_string();
+            self.turn.flow.select(s(&decision, "provider"), &model, s(&decision, "route"), s(&decision, "model_reason"));
             let mut started = false;
             let mut usage: Option<Value> = None;
             let t0 = Instant::now();
             let stream = util::truthy(util::get(self.body, "stream"));
-            let attempt =
-                self.openrouter_attempt(&decision, &model, stream, &mut started, &mut usage);
+            let mut reported = String::new();
+            let mut dispatched = false;
+            let attempt = self.openrouter_attempt(&decision, &model, stream, &mut started, &mut usage, &mut reported, &mut dispatched);
             let exc = match attempt {
                 Err(e) if e.type_name == "AdmissionDenied" => return Err(e),
                 Ok(Step::Done(payload)) => {
+                    self.turn.flow.result(s(&decision, "provider"), &reported, "complete");
                     let latency = elapsed_ms(t0);
                     record_inference(None,
                         self.turn,
@@ -1799,6 +1833,7 @@ impl Exec<'_> {
                     return Ok(());
                 }
                 Ok(Step::Retry(next)) => {
+                    self.turn.flow.fallback(s(&next, "provider"), s(&next, "model"), s(&next, "route"), s(&next, "reason"));
                     decision = next;
                     continue;
                 }
@@ -1809,6 +1844,12 @@ impl Exec<'_> {
             } else {
                 error_class(&exc)
             };
+            if dispatched {
+                self.turn.flow.result(s(&decision, "provider"), &reported,
+                    if self.sink.disconnected() { "stopped" } else { "error" });
+            } else {
+                self.turn.flow.end("error");
+            }
             record_inference(None,
                 self.turn,
                 &decision,
@@ -1840,8 +1881,10 @@ impl Exec<'_> {
                     vec![
                         ("model", remaining[0].clone()),
                         ("free_remaining", Value::Array(remaining[1..].to_vec())),
+                        ("model_reason", json!("next_free_model")),
                     ],
                 );
+                self.turn.flow.fallback(s(&decision, "provider"), s(&decision, "model"), s(&decision, "route"), "next_free_model");
                 continue;
             }
             if self.sink.sse_open() {
@@ -1856,6 +1899,7 @@ impl Exec<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn openrouter_attempt(
         &self,
         decision: &Value,
@@ -1863,6 +1907,8 @@ impl Exec<'_> {
         stream: bool,
         started: &mut bool,
         usage: &mut Option<Value>,
+        reported: &mut String,
+        dispatched: &mut bool,
     ) -> Result<Step, Failure> {
         let key = self.key;
         if key.is_empty() {
@@ -1925,9 +1971,12 @@ impl Exec<'_> {
         let bound = admission::reserve(&outbound, "openrouter", covered, row);
         let mut operation = self.operation.borrow_mut();
         let send = admission::begin(&mut operation, self.sink, "openrouter", bound)?;
+        *dispatched = true;
+        self.turn.flow.attempt(model);
         let result=(|| {
         if !stream {
             let mut payload = req.post_json(&outbound)?;
+            *reported = s(&payload, "model").to_owned();
             *usage = payload.get("usage").cloned();
             if let Some(o) = payload.as_object_mut() {
                 o.insert("model".into(), json!("auto"));
@@ -1955,6 +2004,9 @@ impl Exec<'_> {
                 }
                 if event.get("usage").map(Value::is_object).unwrap_or(false) {
                     *usage = event.get("usage").cloned();
+                }
+                if reported.is_empty() {
+                    *reported = s(&event, "model").to_owned();
                 }
                 if let Some(o) = event.as_object_mut() {
                     o.insert("model".into(), json!("auto"));
@@ -2205,12 +2257,16 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink) -> Result<(), Fa
             return Ok(());
         }
     };
+    let flow = crate::flow::Flow::start(&client, requested, scope.as_ref());
     if requested != "auto" || scope.is_some() || subscription {
-        let turn = if scope.is_some(){Turn{sid:util::uuid_hex(),turn_id:util::uuid_hex(),client:Value::Null,eval_ctx:None}}else{Turn { sid, turn_id, client, eval_ctx: None }};
-        return swarm_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None);
+        let turn = if scope.is_some(){Turn{flow,sid:util::uuid_hex(),turn_id:util::uuid_hex(),client:Value::Null,eval_ctx:None}}else{Turn { flow, sid, turn_id, client, eval_ctx: None }};
+        let result = swarm_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None);
+        if result.is_err() { turn.flow.end(if sink.disconnected() { "stopped" } else { "error" }); }
+        return result;
     }
     if client_only && !client_routes(&mut cfg) {
         sink.error(400, claude_worker::CLIENT_ONLY);
+        flow.end("error");
         return Ok(());
     }
     let key = app.key();
@@ -2220,8 +2276,13 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink) -> Result<(), Fa
         // Lazy matrix refresh: a stale matrix is rebuilt in the background.
         matrix::maybe_refresh(&cfg, &key);
         let mut states = app.states.lock().unwrap_or_else(|e| e.into_inner());
-        choose_route(&body, client_only, &mut states, &cfg, &key, &sid, &turn_id, &client)?
+        choose_route(&body, client_only, &mut states, &cfg, &key, &sid, &turn_id, &client, &flow)
+            .inspect_err(|_| flow.end("error"))?
     };
+    flow.routed(s(&decision, "provider"), s(&decision, "model"), s(&decision, "route"), s(&decision, "reason"));
+    if matches!(s(&decision, "reason"), "free_fallback" | "all_subscriptions_unavailable" | "all_subscriptions_cooling_down") {
+        flow.fallback(s(&decision, "provider"), s(&decision, "model"), s(&decision, "route"), s(&decision, "reason"));
+    }
     let fmt_opt = |k: &str, d: &str| match util::get(&decision, k) {
         Value::Null => d.to_string(),
         Value::String(s) => s.clone(),
@@ -2242,25 +2303,34 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink) -> Result<(), Fa
         fmt_opt("pool_shares", "")
     );
     let turn = Turn {
+        flow,
         sid,
         turn_id,
         client,
         eval_ctx,
     };
-    let root=auto_root(&app.runtime.scheduler, &cfg)?;
+    let result = execute_auto(app, &cfg, &key, &body, &turn, sink, decision, client_only);
+    if result.is_err() { turn.flow.end(if sink.disconnected() { "stopped" } else { "error" }); }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_auto(app: &App, cfg: &Value, key: &str, body: &Value, turn: &Turn,
+    sink: &Sink, decision: Value, client_only: bool) -> Result<(), Failure> {
+    let root=auto_root(&app.runtime.scheduler, cfg)?;
     let operation=std::cell::RefCell::new(admission::open(&root)?);
     let exec = Exec {
         operation:&operation,
-        cfg: &cfg,
-        key: &key,
-        body: &body,
-        turn: &turn,
+        cfg,
+        key,
+        body,
+        turn,
         sink,
     };
     if s(&decision, "provider") == "openrouter" {
-        let compacted = if vision::count(&body) == 0 {
-            compaction::prepare_with(&cfg, &body, &turn.sid, "openrouter", s(&decision, "model"), |f| {
-                with_heartbeat(&body, sink, &turn.sid, f)
+        let compacted = if vision::count(body) == 0 {
+            compaction::prepare_with(cfg, body, &turn.sid, "openrouter", s(&decision, "model"), |f| {
+                with_heartbeat(body, sink, &turn.sid, f)
             })
         } else {
             None
@@ -2274,17 +2344,18 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink) -> Result<(), Fa
     let Some(payload) = exec.run_subscription(decision, client_only)? else {
         return Ok(());
     };
-    if !util::truthy(util::get(&body, "stream")) {
+    if !util::truthy(util::get(body, "stream")) {
         sink.send_json(200, &payload);
         return Ok(());
     }
     sink.open_sse(200);
     for chunk in stream_chunks(&payload) {
         if sink.write(sse_line(&chunk)).is_err() {
+            turn.flow.end("stopped");
             return Ok(());
         }
     }
-    let _ = sink.write(b"data: [DONE]\n\n".to_vec());
+    if sink.write(b"data: [DONE]\n\n".to_vec()).is_err() { turn.flow.end("stopped"); }
     Ok(())
 }
 
@@ -2476,7 +2547,7 @@ printf '%s\n' '{"type":"result","result":"ok","usage":{"input_tokens":5,"output_
 "#);
         let cfg = json!({"claude_worker":{"enabled":true},"handoff":{"enabled":false}});
         let body = json!({"messages":[{"role":"user","content":"hello"}]});
-        let turn = Turn { sid: "test".into(), turn_id: "one".into(), client: Value::Null, eval_ctx: None };
+        let turn = Turn { flow: crate::flow::Flow::start(&Value::Null,"auto",None), sid: "test".into(), turn_id: "one".into(), client: Value::Null, eval_ctx: None };
         let (sink, _rx) = Sink::new();
         let rt=tokio::runtime::Runtime::new().unwrap();
         let _entered=rt.enter();

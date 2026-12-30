@@ -42,7 +42,8 @@ async function openSavedGraph(page: Page, id: string) {
   const graph = await page.request.put(`/api/swarm/orchestrations/${id}`, { headers, data: { nodes: { only: id }, edges: [] } })
   expect(graph.status()).toBe(201)
   await page.goto('/dashboard#/swarm')
-  await page.getByRole('button', { name: 'Orchestrations', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Orchestration', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Workflows', exact: true }).click()
   await page.getByRole('button', { name: id, exact: true }).click()
   return page.getByRole('textbox', { name: 'Run input' })
 }

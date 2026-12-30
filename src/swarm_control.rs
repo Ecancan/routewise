@@ -124,12 +124,12 @@ fn rule_content(v: &Value, field: &str) -> Check {
     Ok(())
 }
 
-fn agent(v: &Value) -> Check {
+fn agent(v: &Value, swarm: &Value) -> Check {
     fields(object(v)?, &["owner", "role", "model", "rules"])?;
     owner(v)?;
     if !matches!(string(v, "role")?, "orchestrator" | "worker" | "reviewer") { return Err("invalid agent role"); }
     let model = string(v, "model")?;
-    if model != "auto" && !PROFILES.contains(&model) && !direct_model(model) { return Err("invalid model ID"); }
+    if model != "auto" && !PROFILES.contains(&model) && swarm["profiles"].get(model).is_none() && !direct_model(model) { return Err("invalid model ID"); }
     let rules = v["rules"].as_array().filter(|a| !a.is_empty() && a.len() <= MAX_VERSIONS).ok_or("invalid rule history")?;
     for (i, rule) in rules.iter().enumerate() {
         fields(object(rule)?, &["version", "content"])?;
@@ -165,9 +165,19 @@ pub(crate) fn validate_config(cfg: &Value) -> Check {
                     }
                 }
             }
-            "profiles" => for (id, profile) in entries(value, PROFILES.len())? {
-                if !PROFILES.contains(&id.as_str()) { return Err("unknown profile"); }
-                fields(object(profile)?, &["enabled", "pools", "active_pool"])?;
+            "profiles" => for (id, profile) in entries(value, PROFILES.len() + 32)? {
+                if PROFILES.contains(&id.as_str()) {
+                    fields(object(profile)?, &["enabled", "pools", "active_pool"])?;
+                } else {
+                    let slug = id.strip_prefix("auto-").ok_or("invalid custom profile ID")?;
+                    if id.len() > 64 || slug.split('-').any(|part| part.is_empty() ||
+                        !part.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())) {
+                        return Err("invalid custom profile ID");
+                    }
+                    fields(object(profile)?, &["enabled", "pools", "active_pool", "strategy"])?;
+                    if !PROFILES.contains(&string(profile, "strategy")?) { return Err("invalid ranking strategy"); }
+                    string(profile, "active_pool")?;
+                }
                 required_bool(profile, "enabled")?;
                 if let Some(pools) = profile.get("pools") {
                     for (pool_id, pool) in entries(pools, 32)? {
@@ -201,7 +211,7 @@ pub(crate) fn validate_config(cfg: &Value) -> Check {
             _ => for (id, record) in entries(value, 256)? {
                 if !identifier(id) { return Err("invalid record ID"); }
                 match section.as_str() {
-                    "agents" => agent(record)?,
+                    "agents" => agent(record, swarm)?,
                     "orchestrations" => dag(swarm, record)?,
                     "clients" => {
                         fields(object(record)?, &["owner", "enabled", "agents", "orchestrations", "integration"])?;
