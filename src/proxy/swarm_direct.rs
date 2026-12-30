@@ -310,6 +310,7 @@ impl Attempt<'_> {
         reply["model"] = json!(target.id);
         if let Some(object) = reply.as_object_mut() {
             object.remove("_execution_model");
+            object.remove("_configured_model");
             object.remove("_provider_usage");
         }
         if matches!(target.transport, Transport::Codex | Transport::ClaudeCode) {
@@ -392,6 +393,10 @@ pub(crate) fn chat(
         requested
     };
     let policy = swarm_catalog::enabled_profile(cfg, requested);
+    // Only borrow the ranking formula. Membership always belongs to the requested alias.
+    let profile = policy
+        .and_then(|p| p["strategy"].as_str())
+        .unwrap_or(profile);
     let ranked = requested == "auto" || policy.is_some();
     let mut account = None;
     let named_pool = policy.is_some_and(|p| p.get("active_pool").is_some());
@@ -455,6 +460,7 @@ pub(crate) fn chat(
             app.runtime.abandon(r)
         }
         sink.error(reason.0, reason.1);
+        turn.flow.end("error");
         return Ok(());
     };
     target.id = requested.into();
@@ -493,6 +499,22 @@ pub(crate) fn chat(
     } else {
         &target.provider
     };
+    let (route, reason) = if ranked {
+        (
+            "profile",
+            if named_pool {
+                "named_pool_rank"
+            } else {
+                "profile_rank"
+            },
+        )
+    } else {
+        ("direct", "explicit_model")
+    };
+    if ranked {
+        turn.flow.routed(provider, &target.model, route, reason);
+    }
+    turn.flow.select(provider, &target.model, route, reason);
     let bound = admission::reserve(
         &attempt.body,
         provider,
@@ -504,6 +526,11 @@ pub(crate) fn chat(
             app.runtime.abandon(r)
         }
         sink.error(429, "Inference admission denied");
+        turn.flow.end(if sink.disconnected() {
+            "stopped"
+        } else {
+            "error"
+        });
         return Ok(());
     };
     // A queued request must not survive grant revocation or a rule change.
@@ -523,7 +550,16 @@ pub(crate) fn chat(
             return Ok(());
         }
     }
+    turn.flow.attempt(&target.model);
     let result = attempt.run(&key, turn, &mut actual, &mut usage);
+    let (reported, status) = if sink.disconnected() {
+        ("", "stopped")
+    } else if result.is_ok() {
+        (actual.as_str(), "complete")
+    } else {
+        ("", "error")
+    };
+    turn.flow.result(provider, reported, status);
     send.finish(usage.as_ref(), result.as_ref().err(), false)?;
     let failure = result.as_ref().err();
     let provider = if matches!(target.transport, Transport::ClaudeCode) {
@@ -572,6 +608,7 @@ pub(crate) fn chat(
             app.runtime.complete(r, id, &actual)
         }
         if event.is_none() {
+            turn.flow.end("error");
             if sink.sse_open() {
                 sink.sse_error("Ledger unavailable")
             } else {

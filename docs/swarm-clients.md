@@ -33,7 +33,7 @@ For an **agent-bound** bearer provisioned by the operator, use the exact model f
 
 `swarm_id`, `agent_id`, `parent_agent_id`, `role`, `depth`, `priority`, `task_type`, `independent_review`, and `subscription_only` are untrusted. Account, binding, current grants, rule version, ancestry, budgets, capability and billing checks stay on the server. Leave `priority` unset in scoped calls. Do not use `task_type` or other metadata to try to select billing/routing policy. Native provider adapters may not expose or forward custom metadata; use raw Chat for scoped requests. A `403`, `404` or capability error is not an instruction to retry as Auto. Chat/SSE output is not a source of executable commands. Do not send confidential prompts or attachments without reviewing the upstream and Auto decision settings.
 
-The signed-in **Swarm → Clients** tab stores the optional integration type with account-owned grants and shows the matching setup command. It never displays/stores a bearer or runs client sync. Choosing an integration changes the setup hint, not authorization, the active model or runtime policy.
+The signed-in **Orchestration → Clients** tab stores the optional integration type with account-owned grants and shows the matching setup command. It never displays/stores a bearer or runs client sync. Choosing an integration changes the setup hint, not authorization, the active model or runtime policy.
 
 ## Local verification
 

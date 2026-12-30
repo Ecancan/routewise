@@ -12,6 +12,7 @@ import {
   LogOut,
   Network,
   PlugZap,
+  Route,
   Server,
   ShieldCheck,
   TrendingUp,
@@ -57,6 +58,7 @@ import { usePolling } from '@/state/usePolling'
 import { LoginPage } from '@/pages/LoginPage'
 import { OverviewPage } from '@/pages/OverviewPage'
 import { ActivityPage } from '@/pages/ActivityPage'
+import { LiveRoutingPage } from '@/pages/RoutingFlow'
 import { LimitsPage } from '@/pages/LimitsPage'
 import { EvolutionPage } from '@/pages/EvolutionPage'
 import { RoutingPage } from '@/pages/RoutingPage'
@@ -81,6 +83,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
     items: [
       { id: 'overview', icon: LayoutDashboard },
       { id: 'activity', icon: Activity },
+      { id: 'live-routing', icon: Route },
       { id: 'limits', icon: Gauge },
       { id: 'evolution', icon: TrendingUp },
     ],
@@ -250,6 +253,8 @@ function Page({ id, stats }: { id: PageId; stats: ReturnType<typeof usePolling<S
   switch (id) {
     case 'activity':
       return <ActivityPage />
+    case 'live-routing':
+      return <LiveRoutingPage />
     case 'limits':
       return <LimitsPage />
     case 'evolution':

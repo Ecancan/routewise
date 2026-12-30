@@ -63,11 +63,11 @@ describe.each(['PUT', 'DELETE'])('Swarm %s', method => {
     expect(screen.queryByRole('button', { name: 'Reset catalog' })).not.toBeInTheDocument()
     expect(requests()).toEqual([...reads, `${method} /api/swarm/catalog`, ...reads])
 
-    fireEvent.click(screen.getByRole('button', { name: 'Reload Swarm' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Orchestration' }))
     expect(await screen.findByRole('alert')).toHaveTextContent(/could not refresh.*500/i)
     expect(screen.queryByLabelText('Denied model IDs')).not.toBeInTheDocument()
     expect(notifySaved).toHaveBeenCalledTimes(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Reload Swarm' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Orchestration' }))
 
     expect(await screen.findByLabelText('Denied model IDs')).toHaveValue('fresh/model')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
@@ -92,11 +92,11 @@ describe.each(['PUT', 'DELETE'])('Swarm %s', method => {
     const requests = mockFetch(verb => verb !== 'GET' ? reply(stage === 'write' ? 401 : 200) : reply(stage === 'retry' && ++attempts === 1 ? 500 : 401))
     await start()
     write(method)
-    if (stage === 'retry') fireEvent.click(await screen.findByRole('button', { name: 'Reload Swarm' }))
+    if (stage === 'retry') fireEvent.click(await screen.findByRole('button', { name: 'Reload Orchestration' }))
     expect(await screen.findByText('signed_out')).toBeInTheDocument()
     expect(notifySaved).toHaveBeenCalledTimes(stage === 'write' ? 0 : 1)
     expect(notifySaveError).toHaveBeenCalledTimes(stage === 'write' ? 1 : 0)
-    expect(screen.queryByRole('button', { name: 'Reload Swarm' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reload Orchestration' })).not.toBeInTheDocument()
     expect(requests()).toEqual([...reads, `${method} /api/swarm/catalog`, ...(stage === 'write' ? [] : reads), ...(stage === 'retry' ? reads : [])])
   })
 

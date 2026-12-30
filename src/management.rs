@@ -114,7 +114,7 @@ pub fn local_request(app: &App, req: &Req) -> bool {
 }
 
 pub fn session_only(path: &str) -> bool {
-    matches!(path, "/api/acp" | "/api/config" | "/api/activity" | "/api/worker/live" | "/api/evolution" | "/api/evolution/live")
+matches!(path, "/api/acp" | "/api/config" | "/api/activity" | "/api/activity/flow" | "/api/worker/live" | "/api/evolution" | "/api/evolution/live")
 }
 
 pub fn ready_account(email: &str) -> bool {
@@ -311,6 +311,11 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
     let answered = (|| -> Result<bool, Failure> {
         match path {
             "/api/acp" => sink.send_json(200, &crate::acp::status(&app.cfg())),
+            "/api/activity/flow" => {
+                if session_user(app, req).as_deref() != Some(users::administrator_email().as_str()) {
+                    sink.error(403, "Administrator required");
+                } else { sink.send_json(200, &crate::flow::snapshot()); }
+            }
             "/api/config" => sink.send_json(200, &legacy_config(app.cfg())),
             "/api/me" => match session_user(app, req) {
                 Some(user) => {
