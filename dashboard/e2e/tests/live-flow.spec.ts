@@ -102,7 +102,7 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
   expect.soft(geometry.document, 'document horizontal scroll width').toBeLessThanOrEqual(geometry.viewport)
   expect.soft(geometry.section.left).toBeGreaterThanOrEqual(0)
   expect.soft(geometry.section.right).toBeLessThanOrEqual(geometry.viewport)
-  expect(geometry.cards).toHaveLength(4)
+  expect(geometry.cards).toHaveLength(5) // Four stages plus the primary execution branch.
   for (const [name, box] of Object.entries({selector: geometry.selector, ...Object.fromEntries(geometry.cards.map((card, i) => [`card ${i + 1}`, card]))})) {
     expect.soft(box.left, `${name} left edge`).toBeGreaterThanOrEqual(geometry.section.left)
     expect.soft(box.right, `${name} right edge`).toBeLessThanOrEqual(geometry.section.right)
