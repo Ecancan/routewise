@@ -26,14 +26,30 @@ it('marks protected navigation and uses the same destination-aware login on clic
   mount('#/limits')
   const link = await screen.findByRole('link', { name: 'Orchestration, sign-in required' })
   expect(screen.getByRole('link', { name: /^Custom APIs/ })).toHaveTextContent('Beta')
-  expect(link).toHaveAttribute('href', '#/swarm')
+  expect(link).toHaveAttribute('href', '#/orchestration')
   expect(screen.getByRole('link', { name: 'Limits' })).toHaveAttribute('aria-current', 'page')
   await userEvent.click(link)
   await screen.findByText('Sign in to continue to Orchestration')
-  expect(window.location.hash).toBe('#/swarm')
+  expect(window.location.hash).toBe('#/orchestration')
   cleanup()
   mount('#/swarm')
   await screen.findByText('Sign in to continue to Orchestration')
+})
+
+it.each(['#/orchestration', '#/swarm'])('loads only the canonical API after signing in at %s', async hash => {
+  const requests = mount(hash, false, path => {
+    if (path === '/api/config') return response({})
+    if (path === '/api/orchestration') return response({ catalog: {}, profiles: {}, agents: {}, clients: {}, workflows: {}, scheduler: {} })
+    if (path === '/api/orchestration/options') return response({ models: [], administrator: false })
+  })
+  await screen.findByText('Sign in to continue to Orchestration')
+  expect(requests.mock.calls.some(([path]) => /^\/api\/(orchestration|swarm)/.test(path))).toBe(false)
+  await userEvent.type(screen.getByLabelText('E-mail'), user.email)
+  await userEvent.type(screen.getByLabelText('Password'), 'fixture-only')
+  await userEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+  await screen.findByRole('button', { name: 'Workflows' })
+  expect(requests.mock.calls.map(([path]) => path).filter(path => /^\/api\/(orchestration|swarm)/.test(path)))
+    .toEqual(['/api/orchestration', '/api/orchestration/options'])
 })
 
 it('does not let a late sign-in navigate away from the newer hash', async () => {
@@ -78,7 +94,7 @@ it('keeps the requested hash while requiring an initial password change', async 
   await screen.findByRole('heading', { name: 'Account' })
   expect(screen.getByLabelText('Current password')).toBeVisible()
   expect(window.location.hash).toBe('#/swarm')
-  expect(fetcher.mock.calls.some(([path]) => path.startsWith('/api/swarm') || path === '/api/config')).toBe(false)
+  expect(fetcher.mock.calls.some(([path]) => (/^\/api\/(orchestration|swarm)/.test(path) || path === '/api/config'))).toBe(false)
 })
 
 it('drops late private success and unauthorized responses from before logout', async () => {

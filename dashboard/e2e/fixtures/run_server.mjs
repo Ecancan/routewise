@@ -101,7 +101,7 @@ try {
   const cfg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'data', 'routes.example.json'), 'utf8'))
   cfg.matrix_refresh = { max_age_seconds: 0 }
   cfg.fallback_free_only = false
-  cfg.swarm = { catalog: { allow: ['openai-api/e2e-dag', 'openai-api/e2e-alternate'] } }
+  cfg.orchestration = { catalog: { allow: ['openai-api/e2e-dag', 'openai-api/e2e-alternate'] } }
   writeFileSync(env.ROUTEWISE_CONFIG, JSON.stringify(cfg))
   writeFileSync(path.join(home, 'capability_matrix.json'), JSON.stringify({ models: [
     { provider: 'openai-api', model: 'e2e-dag', max_usd_per_m: 1, quota_cost: 1 },

@@ -25,12 +25,12 @@ CREATE TABLE IF NOT EXISTS events (
   cost_usd REAL,
   cost_basis TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS swarm_runs (
+CREATE TABLE IF NOT EXISTS orchestration_runs (
   event_id INTEGER PRIMARY KEY REFERENCES events(id), parent_event_id INTEGER REFERENCES events(id),
-  owner TEXT NOT NULL, client_id TEXT NOT NULL, swarm_id TEXT NOT NULL, agent_id TEXT NOT NULL,
-  role TEXT NOT NULL, depth INTEGER NOT NULL, rule_version INTEGER NOT NULL, UNIQUE(swarm_id,agent_id)
+  owner TEXT NOT NULL, client_id TEXT NOT NULL, orchestration_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+  role TEXT NOT NULL, depth INTEGER NOT NULL, rule_version INTEGER NOT NULL, UNIQUE(orchestration_id,agent_id)
 );
-CREATE INDEX IF NOT EXISTS swarm_owner ON swarm_runs(owner,event_id);
+CREATE INDEX IF NOT EXISTS orchestration_owner ON orchestration_runs(owner,event_id);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 ";
 
@@ -62,6 +62,43 @@ fn add_column(db: &Connection, name: &str, decl: &str) -> DbResult<()> {
     Ok(())
 }
 
+#[test]
+fn orchestration_migration_keeps_ids_and_parent_links() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE swarm_runs(event_id INTEGER PRIMARY KEY, parent_event_id INTEGER,
+        owner TEXT, swarm_id TEXT, agent_id TEXT, UNIQUE(swarm_id,agent_id));
+        CREATE INDEX swarm_owner ON swarm_runs(owner,event_id);
+        INSERT INTO swarm_runs VALUES (17,NULL,'owner','scope','lead'),(18,17,'owner','scope','child');").unwrap();
+    migrate_orchestration(&db).unwrap();
+    migrate_orchestration(&db).unwrap();
+    assert_eq!(db.query_row("SELECT parent_event_id FROM orchestration_runs WHERE event_id=18 AND orchestration_id='scope'",
+        [], |row| row.get::<_, i64>(0)).unwrap(), 17);
+    assert!(db.execute("INSERT INTO orchestration_runs VALUES (19,17,'owner','scope','child')", []).is_err());
+    db.execute_batch("CREATE TABLE swarm_runs(swarm_id TEXT); INSERT INTO swarm_runs VALUES ('other');").unwrap();
+    assert!(migrate_orchestration(&db).is_err());
+    assert_eq!(db.query_row("SELECT swarm_id FROM swarm_runs", [], |row| row.get::<_, String>(0)).unwrap(), "other");
+    assert_eq!(db.query_row("SELECT count(*) FROM orchestration_runs", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+}
+
+fn migrate_orchestration(db: &Connection) -> DbResult<()> {
+    let legacy_exists = |db: &Connection| db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='swarm_runs')",
+        [], |row| row.get::<_, bool>(0),
+    );
+    if legacy_exists(db)? {
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        if legacy_exists(&tx)? {
+            // ALTER fails (and rolls back) if both tables already exist. Do not merge conflicting IDs.
+            tx.execute_batch("ALTER TABLE swarm_runs RENAME TO orchestration_runs;
+                ALTER TABLE orchestration_runs RENAME COLUMN swarm_id TO orchestration_id;
+                DROP INDEX IF EXISTS swarm_owner;
+                CREATE INDEX orchestration_owner ON orchestration_runs(owner,event_id);")?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 pub fn connect() -> DbResult<Connection> {
     let path = paths::ledger_file();
     if let Some(parent) = path.parent() {
@@ -70,6 +107,7 @@ pub fn connect() -> DbResult<Connection> {
     let db = Connection::open(&path)?;
     db.busy_timeout(Duration::from_secs(10))?;
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    migrate_orchestration(&db)?;
     db.execute_batch(SCHEMA)?;
     let existing = columns(&db)?;
     for name in ["reason", "model_reason", "route", "turn_id"]
@@ -175,7 +213,7 @@ fn cut(s: &str, n: usize) -> String {
 
 pub fn record(ev: &Event<'_>) -> DbResult<()> { record_linked(ev,None).map(|_|()) }
 
-pub fn record_linked(ev: &Event<'_>,link:Option<&crate::swarm_runtime::Scope>) -> DbResult<i64> {
+pub fn record_linked(ev: &Event<'_>,link:Option<&crate::orchestration_runtime::Scope>) -> DbResult<i64> {
     let empty = Value::Object(Map::new());
     let local = ev.provider == "claude-code" && ev.cost_basis == "local";
     let usage = ev.usage.filter(|u| !local && u.is_object()).unwrap_or(&empty);
@@ -295,8 +333,8 @@ pub fn record_linked(ev: &Event<'_>,link:Option<&crate::swarm_runtime::Scope>) -
     )?;
     let id=db.last_insert_rowid();
     if let Some(r)=link {
-        db.execute("INSERT INTO swarm_runs(event_id,parent_event_id,owner,client_id,swarm_id,agent_id,role,depth,rule_version) VALUES(?,?,?,?,?,?,?,?,?)",
-          rusqlite::params![id,r.parent,r.owner,r.client,r.swarm,r.id,r.role,r.depth,r.version])?;
+        db.execute("INSERT INTO orchestration_runs(event_id,parent_event_id,owner,client_id,orchestration_id,agent_id,role,depth,rule_version) VALUES(?,?,?,?,?,?,?,?,?)",
+          rusqlite::params![id,r.parent,r.owner,r.client,r.orchestration,r.id,r.role,r.depth,r.version])?;
     }
     db.commit()?;
     Ok(id)

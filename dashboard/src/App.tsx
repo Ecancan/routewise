@@ -71,7 +71,7 @@ import { CustomApisPage } from '@/pages/CustomApisPage'
 import { AccessPage } from '@/pages/AccessPage'
 import { SystemPage } from '@/pages/SystemPage'
 import { AccountPage } from '@/pages/AccountPage'
-import { SwarmPage } from '@/pages/SwarmPage'
+import { OrchestrationPage } from '@/pages/OrchestrationPage'
 
 interface NavItem {
   id: PageId
@@ -93,7 +93,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
     label: 'Routing',
     items: [
       { id: 'routing', icon: Workflow },
-      { id: 'swarm', icon: Network },
+      { id: 'orchestration', icon: Network },
       { id: 'pool', icon: Network },
       { id: 'matrix', icon: Grid3x3 },
       { id: 'worker', icon: Server },
@@ -266,8 +266,8 @@ function Page({ id, stats }: { id: PageId; stats: ReturnType<typeof usePolling<S
       return <EvolutionPage />
     case 'routing':
       return <RoutingPage />
-    case 'swarm':
-      return <SwarmPage />
+    case 'orchestration':
+      return <OrchestrationPage />
     case 'pool':
       return <PoolPage />
     case 'matrix':

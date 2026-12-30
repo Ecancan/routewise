@@ -21,8 +21,8 @@ use std::time::{Duration, Instant, SystemTime};
 #[cfg(test)]
 mod progress_tests;
 mod admission;
-mod swarm_catalog;
-pub(crate) mod swarm_direct;
+mod orchestration_catalog;
+pub(crate) mod orchestration_direct;
 
 #[cfg(test)]
 #[path = "proxy/rw29_capture.rs"]
@@ -200,7 +200,7 @@ fn workload(decision: &Value) -> &str {
 /// Record one inference event for `decision`.
 #[allow(clippy::too_many_arguments)]
 fn record_inference(
-    scope: Option<&crate::swarm_runtime::Scope>,
+    scope: Option<&crate::orchestration_runtime::Scope>,
     turn: &Turn,
     decision: &Value,
     provider: &str,
@@ -1473,7 +1473,7 @@ fn with_heartbeat<T>(body: &Value, sink: &Sink, sid: &str, f: impl FnOnce() -> T
 
 /// Shared inputs for executing one decided request.
 struct Exec<'a> {
-    operation:&'a std::cell::RefCell<crate::swarm_scheduler::Operation>,
+    operation:&'a std::cell::RefCell<crate::orchestration_scheduler::Operation>,
     cfg: &'a Value,
     key: &'a str,
     body: &'a Value,
@@ -2142,10 +2142,10 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                 let key = app.key();
                 if !key.is_empty() && std::env::var_os("ROUTEWISE_MATRIX").is_none()
                     && matrix_path(&cfg) == paths::matrix_json()
-                    && cfg["swarm"]["catalog"]["enabled"] != false {
+                    && cfg["orchestration"]["catalog"]["enabled"] != false {
                     matrix::maybe_refresh(&cfg, &key);
                 }
-                match swarm_catalog::listing(&cfg, &key, req) {
+                match orchestration_catalog::listing(&cfg, &key, req) {
                     Ok(data) => sink.send_json(200, &data),
                     Err(reason) => sink.error(400, reason),
                 }
@@ -2199,13 +2199,13 @@ fn merge_into(target: &mut Value, extra: Value) {
 }
 
 fn auto_root(
-    scheduler: &crate::swarm_scheduler::Scheduler,
+    scheduler: &crate::orchestration_scheduler::Scheduler,
     cfg: &Value,
-) -> Result<crate::swarm_scheduler::Agent, Failure> {
-    if cfg["swarm"].get("scheduler").is_none() {
+) -> Result<crate::orchestration_scheduler::Agent, Failure> {
+    if cfg["orchestration"].get("scheduler").is_none() {
         scheduler.new_standalone_auto()
     } else {
-        scheduler.new_swarm()
+        scheduler.new_orchestration()
     }.map_err(|_| admission::denied())
 }
 
@@ -2222,7 +2222,7 @@ const ROLES: [&str; 6] = [
 pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink) -> Result<(), Failure> {
     let mut cfg = app.cfg();
     if let Err(e)=admission::cap(&mut body){sink.error(400,&e.message);return Ok(())}
-    let Ok(scope)=crate::swarm_runtime::prepare(app,req,&cfg,&mut body) else{sink.error(403,"Agent scope denied");return Ok(())};
+    let Ok(scope)=crate::orchestration_runtime::prepare(app,req,&cfg,&mut body) else{sink.error(403,"Agent scope denied");return Ok(())};
     let subscription=scope.as_ref().is_some_and(|r|r.subscription)||body["metadata"]["subscription_only"]==true;
     body.as_object_mut().unwrap().remove("metadata");
     let client = clients::identify(&req.headers, &req.peer);
@@ -2260,7 +2260,7 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink) -> Result<(), Fa
     let flow = crate::flow::Flow::start(&client, requested, scope.as_ref());
     if requested != "auto" || scope.is_some() || subscription {
         let turn = if scope.is_some(){Turn{flow,sid:util::uuid_hex(),turn_id:util::uuid_hex(),client:Value::Null,eval_ctx:None}}else{Turn { flow, sid, turn_id, client, eval_ctx: None }};
-        let result = swarm_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None);
+        let result = orchestration_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None);
         if result.is_err() { turn.flow.end(if sink.disconnected() { "stopped" } else { "error" }); }
         return result;
     }
@@ -2427,17 +2427,17 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_auto_long_history() {
-        use crate::swarm_scheduler::{Error, Scheduler, SchedulerConfig};
+        use crate::orchestration_scheduler::{Error, Scheduler, SchedulerConfig};
         let body = json!({"model":"auto","messages":[{"role":"user","content":"abc ".repeat(26000)}],"max_tokens":64});
         let mut bound = admission::reserve(&body, "openai-codex", true, &Value::Null);
         assert!(bound.tokens > 100_000);
         let p = "openai-codex";
         let scheduler = Scheduler::new(Default::default(), [p]).unwrap();
-        let mut scoped = scheduler.new_swarm().unwrap().open(1).unwrap();
+        let mut scoped = scheduler.new_orchestration().unwrap().open(1).unwrap();
         assert_eq!(scoped.acquire(p, bound).await.err(), Some(Error::BudgetLimit));
         let policy = json!({"agent":{"max_tokens":100000}});
         let explicit = Scheduler::new(SchedulerConfig::parse(&policy).unwrap(), [p]).unwrap();
-        let cfg = json!({"swarm":{"scheduler":policy}});
+        let cfg = json!({"orchestration":{"scheduler":policy}});
         let mut limited = auto_root(&explicit, &cfg).unwrap().open(1).unwrap();
         assert_eq!(limited.acquire(p, bound).await.err(), Some(Error::BudgetLimit));
         let root = auto_root(&scheduler, &json!({})).unwrap();
@@ -2551,8 +2551,8 @@ printf '%s\n' '{"type":"result","result":"ok","usage":{"input_tokens":5,"output_
         let (sink, _rx) = Sink::new();
         let rt=tokio::runtime::Runtime::new().unwrap();
         let _entered=rt.enter();
-        let sched=crate::swarm_scheduler::Scheduler::new(Default::default(),crate::swarm_runtime::providers(&cfg)).unwrap();
-        let fresh=||admission::open(&sched.new_swarm().unwrap()).unwrap();
+        let sched=crate::orchestration_scheduler::Scheduler::new(Default::default(),crate::orchestration_runtime::providers(&cfg)).unwrap();
+        let fresh=||admission::open(&sched.new_orchestration().unwrap()).unwrap();
         let op=std::cell::RefCell::new(fresh());
         let exec = Exec { operation:&op,cfg: &cfg, key: "", body: &body, turn: &turn, sink: &sink };
         let worker = json!({"provider":"claude-code","model":"claude-test"});

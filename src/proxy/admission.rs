@@ -1,7 +1,7 @@
 //! Blocking adapters stay on the dispatch thread until teardown. Never race a
 //! detached transport against cancellation: only the queue wait is interruptible.
 use super::{Failure, Kind, Sink};
-use crate::swarm_scheduler::{Agent, Operation, Outcome, Permit, Usage};
+use crate::orchestration_scheduler::{Agent, Operation, Outcome, Permit, Usage};
 use serde_json::{json, Value};
 
 pub(super) fn denied() -> Failure {

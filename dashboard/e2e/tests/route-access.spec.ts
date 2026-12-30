@@ -5,7 +5,7 @@ import { ARTIFACTS_DIR, BASE_URL, EMAIL, PASSWORD } from '../fixtures/paths'
 
 const publicRoutes = [['overview', 'Overview'], ['activity', 'Activity'], ['limits', 'Limits']] as const
 const protectedRoutes = [
-  ['evolution', 'Model evolution'], ['routing', 'Routes and decisions'], ['swarm', 'Orchestration'],
+  ['evolution', 'Model evolution'], ['routing', 'Routes and decisions'], ['orchestration', 'Orchestration'],
   ['pool', 'Subscription pool'], ['matrix', 'Capability matrix'], ['worker', 'Claude Code worker'],
   ['integrations', 'Integrations'], ['custom', 'Custom APIs'], ['access', 'Access'], ['system', 'System'],
   ['account', 'Account'],
@@ -14,10 +14,21 @@ const protectedRoutes = [
 const route = (id: string) => `/dashboard#/${id}`
 const title = (page: Page, name: string) => page.getByRole('heading', { level: 1, name, exact: true })
 const toggle = (page: Page) => page.getByRole('button', { name: 'Toggle Sidebar' })
+const workflows = (page: Page) => page.getByRole('button', { name: 'Workflows', exact: true })
+const machineLabel = (page: Page) => page.getByRole('textbox', { name: 'Machine label', exact: true })
+const apiResponse = (page: Page, path: string, method: string) =>
+  page.waitForResponse((response) => response.url() === `${BASE_URL}${path}` && response.request().method() === method)
+
 async function login(page: Page) {
   await page.getByLabel('E-mail').fill(EMAIL)
   await page.getByLabel('Password').fill(PASSWORD)
-  await page.getByRole('button', { name: 'Sign in' }).click()
+  // Start UI assertions after the real server has verified the password.
+  const [session] = await Promise.all([
+    apiResponse(page, '/api/session', 'POST'),
+    page.getByRole('button', { name: 'Sign in', exact: true }).click(),
+  ])
+  expect(session.status()).toBe(200)
+  expect(await session.json()).toMatchObject({ email: EMAIL, must_change_password: false })
 }
 
 // Restrict the browser itself to the real Rust fixture, not provider URLs.
@@ -69,12 +80,14 @@ test('all dashboard routes obey the same access policy', async ({ page }, info) 
     '/api/me', '/api/stats', '/api/limits', '/api/activity/summary',
   ].includes(url))).toEqual([])
 
-  await page.goto(route('swarm'))
+  await page.goto(route('orchestration'))
   await login(page)
   await expect(title(page, 'Orchestration')).toBeVisible()
-  await expect(page).toHaveURL(/#\/swarm$/)
+  await expect(workflows(page)).toBeVisible()
+  await expect(page).toHaveURL(/#\/orchestration$/)
   await page.reload()
   await expect(title(page, 'Orchestration')).toBeVisible()
+  await expect(workflows(page)).toBeVisible()
 
   for (const [id, label] of [...publicRoutes, ...protectedRoutes]) {
     await page.goto(route(id))
@@ -96,13 +109,22 @@ test('private 401 drops the page and re-login keeps the protected hash', async (
   await page.goto(route('system'))
   await login(page)
   await expect(title(page, 'System')).toBeVisible()
-  await page.route('**/api/system', (request) => request.fulfill({ status: 401, json: { error: { message: 'Sign in to continue' } } }), { times: 1 })
+  await expect(machineLabel(page)).toBeVisible()
   await page.goto(route('overview'))
   await expect(title(page, 'Overview')).toBeVisible()
-  await page.goto(route('system'))
+  // Revoke the shared browser session without notifying React or reloading the SPA.
+  const logout = await page.request.post('/api/logout', { headers: { Origin: BASE_URL }, data: {} })
+  expect(logout.status()).toBe(200)
+  const [system] = await Promise.all([
+    apiResponse(page, '/api/system', 'GET'),
+    page.goto(route('system')),
+  ])
+  expect(system.status()).toBe(401)
   await expect(page.getByText('Sign in to continue to System')).toBeVisible()
   await expect(title(page, 'System')).toHaveCount(0)
+  await expect(machineLabel(page)).toHaveCount(0)
   await login(page)
   await expect(title(page, 'System')).toBeVisible()
+  await expect(machineLabel(page)).toBeVisible()
   await expect(page).toHaveURL(/#\/system$/)
 })

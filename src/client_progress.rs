@@ -142,7 +142,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                     return false;
                 };
                 let cfg = app.cfg.read().unwrap_or_else(|e| e.into_inner());
-                let client = &cfg["swarm"]["clients"][id];
+                let client = &cfg["orchestration"]["clients"][id];
                 client["enabled"] == true && client["owner"] == binding["owner"]
             }));
     if !allowed {

@@ -36,19 +36,19 @@ async function shot(page: Page, name: string, project: string) {
 async function openSavedGraph(page: Page, id: string) {
   await signIn(page)
   const headers = { origin: BASE_URL }
-  const agent = await page.request.put(`/api/swarm/agents/${id}`, { headers,
+  const agent = await page.request.put(`/api/orchestration/agents/${id}`, { headers,
     data: { role: 'worker', model: 'openai-api/e2e-dag', rule: 'Return the fixture result.' } })
   expect(agent.status()).toBe(201)
-  const graph = await page.request.put(`/api/swarm/orchestrations/${id}`, { headers, data: { nodes: { only: id }, edges: [] } })
+  const graph = await page.request.put(`/api/orchestration/workflows/${id}`, { headers, data: { nodes: { only: id }, edges: [] } })
   expect(graph.status()).toBe(201)
-  await page.goto('/dashboard#/swarm')
+  await page.goto('/dashboard#/orchestration')
   await expect(page.getByRole('heading', { name: 'Orchestration', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Workflows', exact: true }).click()
   await page.getByRole('button', { name: id, exact: true }).click()
   return page.getByRole('textbox', { name: 'Run input' })
 }
 
-const runStart = (url: string) => /\/api\/swarm\/runs\/[^/?]+$/.test(url)
+const runStart = (url: string) => /\/api\/orchestration\/runs\/[^/?]+$/.test(url)
 const calls = async (page: Page) => Number(await (await page.request.get(`${MOCK_URL}/calls`)).text())
 
 async function expectRunResult(page: Page) {

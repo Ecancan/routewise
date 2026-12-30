@@ -7,7 +7,7 @@ export const ROUTES = {
   limits: { label: 'Limits', access: 'public' },
   evolution: { label: 'Model evolution', access: 'account' },
   routing: { label: 'Routes and decisions', access: 'account' },
-  swarm: { label: 'Orchestration', access: 'account' },
+  orchestration: { label: 'Orchestration', access: 'account' },
   pool: { label: 'Subscription pool', access: 'account' },
   matrix: { label: 'Capability matrix', access: 'account' },
   worker: { label: 'Claude Code worker', access: 'account' },
@@ -26,6 +26,7 @@ export function requiresAccount(page: PageId) {
 
 function read(): PageId {
   const raw = window.location.hash.replace(/^#\/?/, '').split('?')[0]
+  if (raw === 'swarm') return 'orchestration'
   return Object.hasOwn(ROUTES, raw) ? (raw as PageId) : 'overview'
 }
 

@@ -1,7 +1,8 @@
 # Upgrading Routewise
 
-Every install is a Git checkout started through `scripts/serve.sh`. Upgrades never change the
-service definition, `var/`, the bearer token, the usage ledger, dashboard accounts or vendor logins.
+Every install is a Git checkout started through `scripts/serve.sh`. Upgrades keep the service
+definition, `var/`, the bearer token, usage history, dashboard accounts and vendor logins.
+See the migration notes below for any on-disk format changes.
 
 ## The one command
 
@@ -29,6 +30,17 @@ Plain `git pull` followed by a service restart also works: `scripts/serve.sh` no
 `bin/routewise` is missing or older than the checkout and rebuilds it before starting. That path
 has no health check or rollback, and needs `cargo` on the service user's `PATH` (`~/.cargo/bin`
 is added automatically), so prefer `scripts/install.sh`.
+
+## Orchestration upgrade and rollback
+
+Before upgrading an instance that already uses Orchestration, pause writes and take consistent
+backups of the active routes JSON, the usage ledger (`routewise-usage.sqlite3`), and the private
+workflow store (`routewise-dag.sqlite3`), if present. Protect these backups like the originals.
+The update keeps existing records and IDs, but can migrate schema names in place; see
+[Orchestration control compatibility](orchestration-control-api.md). The installer's automatic
+rollback only switches binaries. It does not reverse state migrations. If you must run a
+pre-migration binary, keep a separate copy of the upgraded state (including any new writes)
+and restore the pre-upgrade state together with the old binary before reopening traffic.
 
 ## From 0.3 (Python) to 0.4+ (Rust)
 

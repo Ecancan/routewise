@@ -1,9 +1,0 @@
-{
-  "mcpServers": {
-    "routewise": {
-      "type": "stdio",
-      "command": "node",
-      "args": ["/absolute/path/to/routewise/integrations/swarm/client.mjs", "mcp"]
-    }
-  }
-}

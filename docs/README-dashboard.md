@@ -63,7 +63,7 @@ When the build directory is missing (a checkout that skipped `npm run build`), `
 
 ## Endpoints
 
-`GET /api/stats` is the public overview: anonymous callers get aggregate data, not log rows. Sign in via `POST /api/session` and sign out via `POST /api/logout`. Configuration, activity, worker and evolution logs, and [Orchestration management](swarm-control-api.md) require an account session with a changed password; a client bearer cannot access those endpoints. Other existing operator endpoints retain their legacy authentication. Loopback Host+port validation (or an exact allow-listed HTTPS name) and foreign-Origin rejection always apply.
+`GET /api/stats` is the public overview: anonymous callers get aggregate data, not log rows. Sign in via `POST /api/session` and sign out via `POST /api/logout`. Configuration, activity, worker and evolution logs, and [Orchestration management](orchestration-control-api.md) require an account session with a changed password; a client bearer cannot access those endpoints. Other existing operator endpoints retain their legacy authentication. Loopback Host+port validation (or an exact allow-listed HTTPS name) and foreign-Origin rejection always apply.
 
 - `POST /api/session` — `{ "email", "password" }`; sets the cookie and returns the public profile.
 - `POST /api/logout` — ends the current session.

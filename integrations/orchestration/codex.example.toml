@@ -1,0 +1,6 @@
+# Review and merge only into an explicitly authorized Codex profile/project.
+[mcp_servers.routewise]
+command = "node"
+args = ["/absolute/path/to/routewise/integrations/orchestration/client.mjs", "mcp"]
+env_vars = ["ROUTEWISE_BASE_URL", "ROUTEWISE_API_KEY"]
+tool_timeout_sec = 320

@@ -92,7 +92,8 @@ pub fn read_config(path: Option<&Path>) -> Result<Value, Failure> {
             format!("{}: {}", path.display(), e),
         )
     })?;
-    let cfg: Value = serde_json::from_str(&text).map_err(|e| Failure::value(e.to_string()))?;
+    let mut cfg: Value = serde_json::from_str(&text).map_err(|e| Failure::value(e.to_string()))?;
+    crate::orchestration_compat::config(&mut cfg).map_err(Failure::value)?;
     let routes = util::get(&cfg, "routes");
     if !["subscription", "budget", "premium"]
         .iter()
