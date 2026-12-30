@@ -451,6 +451,38 @@ fn serve_dashboard_asset(sink: &Sink, rel: &str) {
 
 // ------------------------------------------------------------------ GET / POST
 
+// Only ship the public client runtime built into this binary, never host files.
+fn client_installer() -> String {
+    let mut script = String::from(r#"#!/bin/sh
+set -eu
+umask 077
+if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' 2>/dev/null; then
+    printf '%s\n' 'Routewise requires Node.js 22+. Install or select it in this terminal and retry.' >&2
+    exit 1
+fi
+dir=$(mktemp -d "${TMPDIR:-/tmp}/routewise.XXXXXXXX")
+trap 'rm -rf -- "$dir"' EXIT
+mkdir "$dir/clients" "$dir/acp"
+"#);
+    macro_rules! bundle {
+        ($path:literal) => {
+            script.push_str(concat!(
+                "cat >\"$dir/", $path, "\" <<'ROUTEWISE_MODULE_END'\n",
+                include_str!(concat!("../integrations/", $path)),
+                "\nROUTEWISE_MODULE_END\n"
+            ));
+        };
+    }
+    bundle!("clients/setup.mjs");
+    bundle!("clients/connection.mjs");
+    bundle!("clients/jsonc.mjs");
+    bundle!("clients/local-files.mjs");
+    bundle!("clients/launch-acp.mjs");
+    bundle!("acp/routewise-acp.mjs");
+    script.push_str("node \"$dir/clients/setup.mjs\" \"$@\"\n");
+    script
+}
+
 fn do_get(app: &App, req: &Req, sink: &Sink) {
     if !management::local_request(app, req) {
         return sink.error(403, "loopback host required");
@@ -460,6 +492,17 @@ fn do_get(app: &App, req: &Req, sink: &Sink) {
     }
     if req.path.starts_with("/api/") && management::get(app, req, sink) {
         return;
+    }
+    if req.path == "/install-client.sh" {
+        return sink.send(
+            200,
+            vec![
+                ("Content-Type".into(), "text/plain; charset=utf-8".into()),
+                ("Cache-Control".into(), "no-store".into()),
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+            ],
+            client_installer().into_bytes(),
+        );
     }
     if req.path == "/dashboard" {
         return serve_dashboard_index(sink);

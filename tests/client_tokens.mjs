@@ -171,9 +171,15 @@ test('the installed Zed launcher selects an advertised model through the real ro
   const home = join(realpathSync(f.dir), 'device')
   mkdirSync(home, { mode: 0o700 })
   const env = { HOME: home, XDG_CONFIG_HOME: join(home, 'config'), PATH: '/usr/bin:/bin' }
-  const result = spawnSync(process.execPath, [join(root, 'integrations/clients/setup.mjs'), '--client', 'zed', '--url', f.origin, '--apply', '--token-stdin'], { env, input: `${token}\n`, timeout: 10_000 })
+  const installer = join(home, 'install.sh')
+  const download = spawnSync('curl', ['-qfsS', '--noproxy', '*', `${f.origin}/install-client.sh`, '-o', installer], { env })
+  assert.equal(download.status, 0, 'proxy must serve the standalone installer')
+  const installEnv = { ...env, PATH: `${join(process.execPath, '..')}:${env.PATH}`, TMPDIR: home }
+  const argsForSetup = [installer, '--client', 'zed', '--url', f.origin]
+  const result = spawnSync('sh', [...argsForSetup, '--apply', '--token-stdin'], { cwd: home, env: installEnv, input: `${token}\n`, timeout: 10_000 })
   assert.equal(result.status, 0, 'isolated setup must succeed')
   assert.ok(!result.stdout.includes(token) && !result.stderr.includes(token))
+  assert.equal(spawnSync('sh', [...argsForSetup, '--test'], { cwd: home, env: installEnv, timeout: 10_000 }).status, 0)
   const { command, args } = JSON.parse(readFileSync(join(env.XDG_CONFIG_HOME, 'zed/settings.json'), 'utf8')).agent_servers.routewise
   const child = spawn(command, args, { env, timeout: 10_000 })
   const exited = once(child, 'exit')
