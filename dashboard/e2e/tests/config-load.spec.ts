@@ -40,6 +40,7 @@ for (const [id, role, name] of [
   ['access', 'textbox', 'New host name'],
 ] as const) {
   test(`${id}: initial config failure can be retried without writes`, async ({ page }) => {
+    if (id === 'worker') await page.route('**/api/integrations/status', route => route.fulfill({ json: { 'claude-code': { label: 'Claude Code', signed_in: true, state: 'signed_in' } } }))
     await page.goto(`/dashboard#/${id}`)
     await signIn(page)
     const field = page.getByRole(role, { name, exact: true })

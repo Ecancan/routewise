@@ -148,6 +148,42 @@ it('Account retains the password draft on failure and clears it only after confi
   expect(api.writes).toHaveLength(2)
 })
 
+it.each(['save', 'remove'])('preserves a newer Claude disconnect during provider %s when refresh fails', async (action) => {
+  const api = fixture()
+  api.allow()
+  const fetcher = vi.mocked(fetch)
+  const status = (signed_in: boolean) => Response.json({
+    ...integrations, 'claude-code': { label: 'Claude Code', signed_in },
+  })
+  const original = fetcher.getMockImplementation()!
+  let connected = true
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => { finish = resolve })
+  fetcher.mockImplementation(async (path, init) => {
+    if (path === '/api/integrations/status' && connected) return status(true)
+    if (path === '/api/integrations/openrouter') await pending
+    return original(path, init)
+  })
+  show(IntegrationsPage)
+  await screen.findByText('Claude Code')
+  expect(screen.queryByText('Set up a Claude subscription')).not.toBeInTheDocument()
+  if (action === 'save') {
+    await userEvent.type(screen.getByLabelText('Replace API key'), 'fixture-only')
+    await userEvent.click(screen.getByRole('button', { name: 'Verify and save' }))
+  } else {
+    await userEvent.click(screen.getByRole('button', { name: 'Remove key' }))
+    await userEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove' }))
+  }
+  connected = false
+  fetcher.mockResolvedValueOnce(status(false))
+  await userEvent.click(screen.getByRole('button', { name: 'Check again' }))
+  const setup = await screen.findByText('Set up a Claude subscription')
+  api.failReads()
+  finish()
+  await screen.findByText(/Could not refresh integration status/)
+  expect(setup).toBeInTheDocument()
+})
+
 it('Integrations retains a rejected key and clears it after confirmed retry', async () => {
   const api = fixture()
   show(IntegrationsPage)
