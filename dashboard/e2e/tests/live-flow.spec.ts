@@ -50,8 +50,18 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
     await expect(secondOption).toContainText('complete')
     await expect(current).toContainText(models[0])
     await expect(diagram).not.toContainText(models[1])
+    await current.click()
+    const modal = page.getByRole('dialog')
+    await expect(modal).toContainText('Primary execution', { timeout: 2000 })
+    await expect(modal).toContainText('running')
+    await expect(modal).not.toContainText(models[1])
     expect((await release(models[0])).status).toBe(204)
     expect((await first)?.status).toBe(200)
+    await expect(modal).toContainText('complete')
+    await expect(modal).toContainText('1 message')
+    await expect(modal).toContainText('Response')
+    await expect(modal).not.toContainText('hold-live-routing-fixture')
+    await page.keyboard.press('Escape')
     await expect(current).toHaveCount(0)
     await expect(diagram).toContainText(/complete · \d+ ms/)
   } finally {
@@ -107,6 +117,41 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
     expect.soft(box.left, `${name} left edge`).toBeGreaterThanOrEqual(geometry.section.left)
     expect.soft(box.right, `${name} right edge`).toBeLessThanOrEqual(geometry.section.right)
   }
+})
+
+test('decision details distinguish confidence, shortlist scores and execution', async ({page}, info) => {
+  const row = {id:'trace-inspect',started:10,finished:11,status:'complete',requested:'auto',decisions:['jev'],attempts:[],
+    selected:'alpha',actual:'served',threshold:0.65,classification:{workload:{choice:'coding',confidence:0.92}},
+    ranking:[{id:'alpha',score:1.23,quality:2,quota:1},{id:'beta',score:1.12,quality:2,quota:2}],
+    events:[{kind:'decision',at:10.2,status:'complete',pick:{choice:'beta',confidence:0.4,threshold:0.65,options:['alpha','beta'],total:2}}]}
+  await page.route('**/api/activity/flow', route => route.fulfill({json:[row]}))
+  await page.goto('/dashboard#/live-routing')
+  await page.getByRole('button',{name:'Inspect Decision'}).click()
+  const dialog = page.getByRole('dialog')
+  for (const value of ['coding · 92%', 'Backend choice: beta', '40% confidence', 'Below threshold', 'Selected: alpha','Actual: served','Score 1.230']) await expect(dialog).toContainText(value)
+  expect(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true)
+  for (const dark of [true,false]) {
+    await page.evaluate(mode=>document.documentElement.classList.toggle('dark', mode),dark)
+    await dialog.screenshot({path:`${ARTIFACTS_DIR}/screenshots/${info.project.name}-inspect-${dark}.png`})
+  }
+})
+
+test('execution inspector expires when ring eviction shifts fallback indexes', async ({page}) => {
+  const events = [
+    {kind:'received',at:10,status:'routing'},
+    ...['first','second','third'].map((model,i) => ({kind:'fallback',at:11+i,status:'running',model})),
+    ...Array.from({length:60}, (_,i) => ({kind:'attempt',at:14+i,status:'error'})),
+  ]
+  const row = {id:'ring',started:10,status:'running',requested:'auto',decisions:[],attempts:[],events,event_evictions:0}
+  await page.route('**/api/activity/flow', route => route.fulfill({json:[row]}))
+  await page.goto('/dashboard#/live-routing')
+  await page.getByRole('button',{name:'Inspect Fallback 2'}).click()
+  await expect(page.getByRole('dialog')).toContainText('second')
+  events.splice(1,1)
+  events.push({kind:'attempt',at:74,status:'running'})
+  row.event_evictions++
+  await expect(page.getByRole('button',{name:/Trace expired/})).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
 })
 
 test('flow follows live updates without mixing requests', async ({page},info)=>{

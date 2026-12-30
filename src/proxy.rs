@@ -419,6 +419,7 @@ fn select_upstream(
     tools: bool,
     images: &Images,
     sink: router::UsageSink<'_>,
+    flow: Option<&crate::flow::Flow>,
 ) -> Result<(String, String), Failure> {
     let route_name = req_str(decision, "route")?;
     let provider = req_str(decision, "provider")?;
@@ -518,6 +519,7 @@ fn select_upstream(
         fallback,
         sink,
         router::SELECT_INSTRUCTIONS,
+        flow,
     ))
 }
 
@@ -773,6 +775,7 @@ fn pool_select(
     cfg: &Value,
     key: &str,
     sink: router::UsageSink<'_>,
+    flow: Option<&crate::flow::Flow>,
     tools: bool,
     client_only: bool,
     images: &Images,
@@ -820,7 +823,7 @@ fn pool_select(
     let (chosen, reason) = match apply_affinity(&ranked, affinity) {
         Ok(kept) => (kept, "same_task_sticky".to_string()),
         Err(open) => {
-            let selected = shortlist_pick(prompt, &open, cfg, key, sink, wl, &shares, routine);
+            let selected = shortlist_pick(prompt, &open, cfg, key, sink, flow, wl, &shares, routine);
             if cfg["simple_economy"] != false && selected.1 == "model_low_confidence"
                 && decision["difficulty"] == "simple" && wl == "general" && !images.required()
                 && affinity.0 != Affinity::Avoid {
@@ -881,6 +884,7 @@ fn shortlist_pick(
     cfg: &Value,
     key: &str,
     sink: router::UsageSink<'_>,
+    flow: Option<&crate::flow::Flow>,
     wl: &str,
     shares: &pool::Shares,
     routine: bool,
@@ -891,6 +895,7 @@ fn shortlist_pick(
         }
     }
     let short = pool::shortlist(ranked, cfg);
+    if let Some(flow) = flow { flow.ranking(&short); }
     let choices: router::Choices = short
         .iter()
         .map(|c| (c.ident(), pool::describe(c, wl, shares)))
@@ -904,6 +909,7 @@ fn shortlist_pick(
         &first,
         &mut *sink,
         POOL_INSTRUCTIONS,
+        flow,
     );
     if reason.starts_with("model_decision_error") || reason == "no_model_decision" {
         // OpenRouter Jev unavailable: same choice via the chat backends.
@@ -916,6 +922,7 @@ fn shortlist_pick(
             &first,
             sink,
             POOL_INSTRUCTIONS,
+        flow,
         );
     }
     let chosen = short
@@ -1021,6 +1028,7 @@ pub fn choose_route(
         Some(credits),
         &mut cap,
         Some(chat),
+        Some(flow),
     )?;
     if failure_signal {
         prior_failure_count += 1;
@@ -1046,6 +1054,7 @@ pub fn choose_route(
             cfg,
             key,
             &mut cap,
+            Some(flow),
             tools,
             client_only,
             &images,
@@ -1094,7 +1103,7 @@ pub fn choose_route(
                 .ok_or_else(|| key_error("model"))?;
             decision["reason"] = json!("all_subscriptions_unavailable");
             if cfg["fallback_free_only"] != true {
-                let (m, r) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap)?;
+                let (m, r) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap, Some(flow))?;
                 decision["model"] = json!(m);
                 decision["model_reason"] = json!(r);
             }
@@ -1105,7 +1114,7 @@ pub fn choose_route(
         let rows = matrix_rows(cfg).unwrap_or_default();
         let free_budget = cfg["fallback_free_only"] == true && decision["route"] == "budget";
         if !free_budget {
-            let selected = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap);
+            let selected = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap, Some(flow));
             if let Ok((model, reason)) = &selected {
                 decision["model"] = json!(model);
                 decision["model_reason"] = json!(reason);
@@ -1133,7 +1142,7 @@ pub fn choose_route(
         && util::get(&decision, "provider") == util::get(&prior_decision, "provider")
     {
         if failure_signal {
-            let (m, r) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap)?;
+            let (m, r) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap, Some(flow))?;
             decision["model"] = json!(m);
             decision["model_reason"] = json!(r);
         } else {
@@ -1141,7 +1150,7 @@ pub fn choose_route(
             decision["model_reason"] = json!("same_task");
         }
     } else {
-        match select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap) {
+        match select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap, Some(flow)) {
             Ok((m, r)) => {
                 decision["model"] = json!(m);
                 decision["model_reason"] = json!(r);
@@ -1159,7 +1168,7 @@ pub fn choose_route(
                 decision["provider"] = route["provider"].clone();
                 decision["model"] = route["model"].clone();
                 decision["model_reason"] = json!("catalog_unavailable");
-                let (m, _) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap)?;
+                let (m, _) = select_upstream(&latest, &decision, cfg, key, tools, &images, &mut cap, Some(flow))?;
                 decision["model"] = json!(m);
             }
         }
@@ -1167,7 +1176,7 @@ pub fn choose_route(
     if util::get(cfg, "fallback_free_only") == &Value::Bool(true)
         && util::get_str(&decision, "route") == Some("budget")
     {
-        decision = free_fallback(body, &decision, cfg, key, &mut cap)?;
+        decision = free_fallback(body, &decision, cfg, key, &mut cap, Some(flow))?;
     }
     decision["failure_count"] = json!(if failure_signal {
         prior_failure_count
@@ -1238,6 +1247,7 @@ pub fn free_fallback(
     cfg: &Value,
     key: &str,
     sink: router::UsageSink<'_>,
+    flow: Option<&crate::flow::Flow>,
 ) -> Result<Value, Failure> {
     let prompt = messages(body)
         .iter()
@@ -1286,6 +1296,7 @@ pub fn free_fallback(
         &first,
         sink,
         router::SELECT_INSTRUCTIONS,
+        flow,
     );
     if !choices.iter().any(|(id, _)| *id == picked) {
         picked = first;
@@ -1787,7 +1798,7 @@ impl Exec<'_> {
                 code
             );
             decision = if free_only {
-                free_fallback(body, &decision, cfg, self.key, &mut |_| {})?
+                free_fallback(body, &decision, cfg, self.key, &mut |_| {}, Some(&self.turn.flow))?
             } else {
                 util::merged(
                     &decision,
@@ -1813,7 +1824,7 @@ impl Exec<'_> {
             };
             if images.required() && !free_only {
                 let (model, reason) = select_upstream(&images.prompt(String::new()), &decision,
-                    cfg, self.key, tools_required(body), &images, &mut |_| {})?;
+                    cfg, self.key, tools_required(body), &images, &mut |_| {}, Some(&self.turn.flow))?;
                 decision["model"] = json!(model);
                 decision["model_reason"] = json!(reason);
             }
@@ -1969,6 +1980,7 @@ impl Exec<'_> {
                     self.cfg,
                     key,
                     &mut |_| {},
+                    Some(&self.turn.flow),
                 )?));
             }
             let context = if images.required() { request_context(self.body) } else { 0.0 };
@@ -2325,6 +2337,7 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: Option<&
         }
     };
     let flow = crate::flow::Flow::start(&client, requested, scope.as_ref());
+    flow.request(messages(&body).len(), body["tools"].as_array().map_or(0, Vec::len), body["stream"] == true);
     if requested != "auto" || scope.is_some() || subscription || scoped.is_some() {
         let turn = if scope.is_some() && scoped.is_none(){Turn{flow,sid:util::uuid_hex(),turn_id:util::uuid_hex(),client:Value::Null,eval_ctx:None}}else{Turn { flow, sid, turn_id, client, eval_ctx: None }};
         let result = orchestration_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None,scoped.map(|c| (c,Some(req))));
@@ -2448,9 +2461,9 @@ mod tests {
         assert!(!routine_reply("test yaz ve çalıştır", &json!({})));
         assert!(!routine_reply("test", &json!({"simple_economy":false})));
         let ranked = [candidate(0.95), candidate(0.2)];
-        let (chosen, _) = shortlist_pick("sadece bana test mesajını yaz", &ranked, &json!({}), "", &mut |_| {}, "general", &Default::default(), routine_reply("sadece bana test mesajını yaz", &json!({})));
+        let (chosen, _) = shortlist_pick("sadece bana test mesajını yaz", &ranked, &json!({}), "", &mut |_| {}, None, "general", &Default::default(), routine_reply("sadece bana test mesajını yaz", &json!({})));
         assert_eq!(chosen.quota_cost, 0.2);
-        let (_, reason) = shortlist_pick("test", &ranked, &json!({}), "", &mut |_| {}, "coding", &Default::default(), false);
+        let (_, reason) = shortlist_pick("test", &ranked, &json!({}), "", &mut |_| {}, None, "coding", &Default::default(), false);
         assert_ne!(reason, "simple_economy");
     }
 

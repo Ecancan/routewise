@@ -9,7 +9,11 @@ import { cn } from '@/lib/utils'
 import { useSession } from '@/state/session-context'
 import { usePolling } from '@/state/usePolling'
 
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+
+type Answer = { choice: string; confidence: number }
 type FlowEvent = {
+  pick?: Answer & { threshold: number; options: string[]; total: number }
   kind: string; at: number; provider?: string; model?: string; status?: string; route?: string; reason?: string
 }
 type Trace = {
@@ -18,6 +22,11 @@ type Trace = {
   route?: string; decisions: string[]; provider?: string; selected?: string; actual?: string
   attempts: {provider: string; selected?: string; model: string; status: string}[]
   events?: FlowEvent[]
+  event_evictions?: number
+  input?: {messages: number; tools: number; stream: boolean}
+  threshold?: number
+  classification?: Record<string, Answer>
+  ranking?: {id: string; score: number; quality: number; quota: number}[]
 }
 
 type Branch = {
@@ -81,7 +90,68 @@ function BranchNode({ branch, index, current }: { branch: Branch; index: number;
     </p>)}
   </>
 }
-type Step = { id: string; current: boolean; visited: boolean; body: React.ReactNode }
+function percent(n: number) { return `${Number((100 * n).toFixed(2))}%` }
+
+function DecisionEvidence({ row }: { row: Trace }) {
+  return <>
+    {row.classification && <section>
+      <h3 className="font-medium">Classification · threshold {percent(row.threshold!)}</h3>
+      {Object.entries(row.classification).map(([key, answer]) => <div key={key} className="flex justify-between gap-3 py-1">
+        <span className="text-muted-foreground">{key.replaceAll('_', ' ')}</span>
+        <span>{answer.choice} · {percent(answer.confidence)}{answer.confidence < row.threshold! && ' · below threshold'}</span>
+      </div>)}
+    </section>}
+    {row.events?.map(({pick}, i) => pick && <section key={i}>
+      <h3 className="font-medium">Backend choice: {pick.choice || 'Not reported'}</h3>
+      <p>{percent(pick.confidence)} confidence · {percent(pick.threshold)} threshold</p>
+      {pick.confidence < pick.threshold && <p>Below threshold. The router used a default instead.</p>}
+      <p className="mt-1 text-muted-foreground">Candidates ({pick.options.length} of {pick.total}): {pick.options.join(', ')}</p>
+    </section>)}
+    {row.ranking?.length ? <section>
+      <h3 className="font-medium">Pool shortlist</h3>
+      <p className="mb-2 text-muted-foreground">Router scores, not probabilities. The first candidate is the router’s recommendation.</p>
+      {row.ranking.map((c,i) => <div key={i} className="border-t py-2">
+        {i+1}. {c.id || 'Not reported'}
+        <p className="text-xs text-muted-foreground">Score {c.score?.toFixed(3)} · Quality {c.quality?.toFixed(3)} · Quota cost {c.quota?.toFixed(3)}</p>
+      </div>)}
+    </section> : null}
+  </>
+}
+
+function Inspector({row, step, close}: {row: Trace; step: Step; close: () => void}) {
+  const input = row.input
+  return <Dialog open onOpenChange={open => { if (!open) close() }}>
+    <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto text-sm wrap-anywhere tabular-nums sm:max-w-xl">
+      <DialogHeader className="pr-5 text-left">
+        <DialogTitle>{step.title}</DialogTitle>
+        <DialogDescription>Request {row.id} · {new Date(row.started*1000).toLocaleTimeString()}</DialogDescription>
+      </DialogHeader>
+      <div className="grid gap-3 border-y py-3 sm:grid-cols-2">
+        <div><h3 className="font-medium">Request</h3>{row.requested}
+          <p className="text-muted-foreground">{[row.machine,row.harness,row.source,row.role,row.agent].filter(Boolean).join(' · ')}</p>
+          {input && <p className="text-muted-foreground">{input.messages} message{input.messages === 1 ? '' : 's'} · {input.tools} tools · {input.stream ? 'Streaming' : 'Non-streaming'}</p>}
+        </div>
+        <div><h3 className="font-medium">Response · {row.status}</h3>
+          <p>Selected: {row.selected || 'Not recorded'}</p>
+          <p>Actual: {row.actual || (row.finished == null ? 'Pending' : 'Not reported')}</p>
+          {row.finished != null && <p>{Math.round((row.finished-row.started)*1000)} ms total</p>}
+        </div>
+      </div>
+      {step.id === '1' && <DecisionEvidence row={row} />}
+      <section><h3 className="font-medium">Step history</h3>
+        {!step.events.length && <p className="text-muted-foreground">No events recorded for this step.</p>}
+        {step.events.map((event,i) => <div key={i} className="mt-2 grid grid-cols-[5rem_1fr] gap-2">
+          <span className="text-muted-foreground">+{Math.round((event.at-row.started)*1000)} ms</span>
+          <div><p>{[event.kind,event.status,event.route,target(event)].filter(Boolean).join(' · ')}</p>
+            {event.reason && <p className="text-muted-foreground">{event.reason}</p>}</div>
+        </div>)}
+      </section>
+      <p className="text-xs text-muted-foreground">Metadata only. Message bodies and private reasoning are not retained.</p>
+    </DialogContent>
+  </Dialog>
+}
+
+type Step = { id: string; title: string; events: FlowEvent[]; inspect: () => void; current: boolean; visited: boolean; body: React.ReactNode }
 type RouteNode = Node<Record<string, never>, 'route'>
 const RouteSteps = createContext(new Map<string, Step>())
 
@@ -90,7 +160,12 @@ function RouteCard({ id, targetPosition, sourcePosition }: NodeProps<RouteNode>)
   return <div role="listitem" aria-current={data.current ? 'step' : undefined} data-path={data.visited ? 'visited' : undefined}
     className={cn('rounded-lg border bg-card text-sm wrap-anywhere', data.current ? 'border-signal ring-2 ring-signal/40' : data.visited && 'border-muted-foreground/60')}>
     <Handle type="target" position={targetPosition!} className="invisible" />
-    <div className="nowheel nodrag max-h-44 overflow-auto p-3">{data.body}</div>
+    <div role="button" tabIndex={0} aria-haspopup="dialog" aria-label={`Inspect ${data.title}`}
+      onClick={data.inspect} onKeyDown={event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); data.inspect() }
+      }} className="pointer-events-auto nowheel nodrag nopan max-h-44 cursor-pointer overflow-auto rounded-lg p-3 hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-signal">
+      {data.body}
+    </div>
     <Handle type="source" position={sourcePosition!} className="invisible" />
   </div>
 }
@@ -142,7 +217,7 @@ async function loadFlow() {
 }
 export function LiveRoutingPage() {
   return <>
-    <PageHeader title="Live Routing" description="Watch a request move through Routewise. Choose a request to keep it selected while new requests arrive." />
+    <PageHeader title="Live Routing" description="Select a step to inspect its request, response and recorded events. Choose a request to keep it selected while new requests arrive." />
     <RoutingFlow />
   </>
 }
@@ -151,6 +226,7 @@ function RoutingFlow() {
   const [frozen,setFrozen]=useState<Trace[] | null>(null)
   const paused = frozen !== null
   const [pin,setPin]=useState('')
+  const [inspecting, inspect] = useState<{request: string; step: string; evictions?: number} | null>(null)
   const session=useSession()
   const {data,error,loading,refresh}=usePolling(loadFlow,1500,false,session.expire,!paused)
   const [connected, setConnected] = useState(false)
@@ -184,7 +260,8 @@ function RoutingFlow() {
   }, [watching, refresh])
   if (!loading && !error && !data) return <p role="alert" className="text-sm text-muted-foreground">Request traces are not available to this account.</p>
   const rows=frozen ?? (Array.isArray(data)?data:[])
-  const r=pin?rows.find(v=>v.id===pin):rows.reduce<Trace | undefined>((latest, row) =>
+  const followed = inspecting?.request || pin
+  const r=followed?rows.find(v=>v.id===followed):rows.reduce<Trace | undefined>((latest, row) =>
     !latest || row.started > latest.started ? row : latest, undefined)
   const path = observedPath(r?.events ?? [])
   const initial = path.branches[0].selections[0]
@@ -200,7 +277,8 @@ function RoutingFlow() {
   ]:[]
   const cards: Step[] = steps.map(([label,value,detail],i) => {
     const current = active === i && !path.activeBranch
-    return { id: String(i), current, visited: path.visited.has(i), body: <>
+    const events = (r?.events ?? []).filter(e => e.kind === ['received','decision','selected','terminal'][i])
+    return { id: String(i), title: label!, events, inspect: () => inspect({request:r!.id,step:String(i)}), current, visited: path.visited.has(i), body: <>
         <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
           {label}{current && <span className="font-medium text-signal">Current</span>}
         </div>
@@ -218,8 +296,14 @@ function RoutingFlow() {
     if (!branch.fallback && !branch.attempts.length) return
     const current = active === 2 && path.activeBranch === branch
     cards.splice(cards.length - 1, 0, { id: `execution-${index}`, current, visited: true,
+      title: index ? `Fallback ${index}` : 'Primary execution',
+      events: [branch.fallback, ...branch.selections, ...branch.attempts.flatMap(a => [a.start,a.result])].filter((e): e is FlowEvent => !!e),
+      inspect: () => inspect({request:r!.id,step:`execution-${index}`,evictions:r!.event_evictions ?? 0}),
       body: <BranchNode branch={branch} index={index} current={current} /> })
   })
+  // Execution indexes can refer to different branches after ring eviction.
+  const expired = inspecting?.evictions !== undefined && inspecting.evictions !== (r?.event_evictions ?? 0)
+  const step = expired ? undefined : cards.find(c => c.id === inspecting?.step)
   return <section aria-label="Routing flow" className="mb-4 grid min-w-0 grid-cols-1 gap-4 rounded-xl border bg-card p-4 text-sm">
     <div className="flex flex-wrap items-center gap-3">
       <h2 className="font-medium">Routing flow</h2>
@@ -231,6 +315,8 @@ function RoutingFlow() {
       </select>
       <Button variant="outline" size="sm" disabled={loading} onClick={()=>setFrozen(paused?null:rows)}>{paused?'Resume':'Pause'}</Button>
     </div>
+    {inspecting && (r && step ? <Inspector row={r} step={step} close={() => inspect(null)} /> :
+      <Button variant="outline" onClick={() => inspect(null)}>Trace expired · Return to diagram</Button>)}
     {error&&<p role="alert">Refresh failed. Showing the last snapshot.</p>}
     {r?<><Diagram key={r.id} steps={cards} live={!paused && !error} />
     <div className="flex flex-wrap gap-3 text-xs text-muted-foreground"><span>Request {r.id.slice(0,8)} · {new Date(r.started*1000).toLocaleTimeString()}</span>

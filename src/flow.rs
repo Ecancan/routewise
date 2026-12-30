@@ -87,10 +87,14 @@ fn event(row: &mut Value, kind: &str, status: &str, ids: [&str; 3], reason: &str
     if let Some(reason) = public_reason(code) {
         entry["reason"] = json!(reason);
     }
-    if events.len() == EVENT_LIMIT {
+    let evicted = events.len() == EVENT_LIMIT;
+    if evicted {
         events.remove(1);
     } // Keep receipt and newest transitions.
     events.push(entry);
+    if evicted {
+        row["event_evictions"] = json!(row["event_evictions"].as_u64().unwrap_or(0) + 1);
+    }
     at
 }
 
@@ -122,7 +126,7 @@ impl Flow {
             "requested": model_id(requested).unwrap_or("(invalid)"),
             "machine": client["machine"], "harness": client["harness"],
             "agent": scope.map(|s| short(&s.id)), "source": scope.map(|s| short(&s.client)),
-            "role": scope.map(|s| short(&s.role)), "attempts": [], "decisions": [], "events": []
+            "role": scope.map(|s| short(&s.role)), "attempts": [], "decisions": [], "events": [], "event_evictions": 0
         });
         row["started"] = json!(event(&mut row, "received", "routing", [""; 3], ""));
         if let Ok(mut q) = RECENT.lock() {
@@ -138,6 +142,37 @@ impl Flow {
                 changed();
             }
         }
+    }
+    pub fn request(&self, messages: usize, tools: usize, stream: bool) {
+        self.update(|r| r["input"] = json!({"messages":messages,"tools":tools,"stream":stream}));
+    }
+    pub fn classification(&self, answers: &crate::router::Judgment, threshold: f64) {
+        self.update(|r| {
+            r["threshold"] = json!(threshold);
+            // Only validated classifier enums; optional difficulty may have a synthetic default.
+            for key in ["route", "workload", "execution", "task_relation", "difficulty"] {
+                if let Some((choice, confidence)) = answers.get(key) {
+                    if key != "difficulty" || *confidence > 0.0 {
+                        r["classification"][key] = json!({"choice":choice,"confidence":confidence});
+                    }
+                }
+            }
+        });
+    }
+    pub fn ranking(&self, candidates: &[crate::pool::Candidate]) {
+        let ranked: Vec<_> = candidates.iter().take(16).map(|c| json!({
+            "id":model_id(&c.ident()), "score":c.score, "quality":c.quality, "quota":c.quota_cost
+        })).collect();
+        self.update(|r| r["ranking"] = json!(ranked));
+    }
+    pub fn pick(&self, choices: &crate::router::Choices, choice: &str, confidence: f64, threshold: f64) {
+        let ids: Vec<_> = choices.iter().take(16).filter_map(|(id, _)| model_id(id)).collect();
+        self.update(|r| {
+            let pick = json!({"choice":model_id(choice),"confidence":confidence,
+                "threshold":threshold,"options":ids,"total":choices.len()});
+            event(r, "decision", "complete", ["";3], if confidence < threshold { "model_low_confidence" } else { "jev_model" });
+            r["events"].as_array_mut().unwrap().last_mut().unwrap()["pick"] = pick;
+        });
     }
     pub fn decision(&self, provider: &str, model: &str) {
         self.update(|r| {
@@ -235,6 +270,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inspect_validated_pick_before_policy_override() {
+        let flow = Flow::start(&Value::Null, "auto", None);
+        let choices = vec![("a".into(), "PRIVATE".into()), ("b".into(), "PRIVATE".into())];
+        let chat = |_: &str, _: &str, _: Value| Ok((r#"{"choice":"b","confidence":0.4,"reason":"PRIVATE"}"#.into(), Value::Null));
+        let cfg = json!({"decision_backends":[{"provider":"fixture"}]});
+        let result = crate::router::select_candidate_via_chat("PRIVATE", &choices, &cfg, Some(&chat), "a", &mut |_| flow.decision("fixture", "classifier"), "test", Some(&flow));
+        assert_eq!(result.0, "a");
+        let rows = snapshot();
+        let row = rows.as_array().unwrap().iter().find(|v| v["id"] == flow.0).unwrap();
+        assert_eq!(row["events"][2]["pick"]["choice"], "b");
+        assert_eq!(row["events"][2]["pick"]["confidence"], 0.4);
+        assert!(!row.to_string().contains("PRIVATE"));
+    }
+
+    #[test]
     fn active_trace_survives_history_churn_and_full_active_capacity() {
         let mut q = VecDeque::new();
         insert(&mut q, json!({"id":"active"}));
@@ -267,6 +317,7 @@ mod tests {
         let finish = event(&mut row, "terminal", "stopped", [""; 3], "");
         let events = row["events"].as_array().unwrap();
         assert_eq!(events.len(), EVENT_LIMIT);
+        assert_eq!(row["event_evictions"], EVENT_LIMIT + 2);
         assert_eq!(events[0]["at"], start);
         assert_eq!(events.last().unwrap()["at"], finish);
         assert_eq!(events.last().unwrap()["kind"], "terminal");
