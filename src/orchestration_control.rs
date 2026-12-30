@@ -25,7 +25,7 @@ pub(crate) fn route_tail(path: &str) -> Option<&str> {
     })
 }
 
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
@@ -273,6 +273,19 @@ fn record(section: &str, previous: &Value, mut body: Value, user: &str) -> Check
 pub(crate) fn handle(app: &App, req: &Req, sink: &Sink, tail: &str) {
     use crate::orchestration_compat as compat;
     if !management::local_request(app, req) { return sink.error(403, "same-origin host required"); }
+    if let Some(id) = tail.strip_prefix("/runs/").filter(|id| identifier(id)) {
+        if let Some(key) = crate::client_tokens::authenticate(req) {
+            if !matches!(req.method.as_str(), "GET" | "PUT") { return sink.error(405,"Method not allowed"); }
+            let body = if req.method == "PUT" {
+                if req.body.len() > MAX_BODY { return sink.error(413,"Invalid request size"); }
+                match serde_json::from_slice::<Value>(&req.body) {
+                    Ok(v) if v.is_object() => v,
+                    _ => return sink.error(400,"JSON object required"),
+                }
+            } else { Value::Null };
+            return app.dag.panel(&app.cfg()["orchestration"], &key.owner, Some(id), &req.method, body, sink, false, Some(&key));
+        }
+    }
     if management::session_user(app, req).is_none() { return sink.error(401, "Sign in to continue"); }
     if tail == "/options" {
         if req.method != "GET" { return sink.error(405, "method not allowed"); }
@@ -326,7 +339,7 @@ pub(crate) fn handle(app: &App, req: &Req, sink: &Sink, tail: &str) {
     let orchestration = &cfg["orchestration"];
     if section == Some("runs") {
         if id.is_some_and(|id| !id.split('/').all(identifier)) {return sink.error(404,"not found");}
-        return app.dag.panel(orchestration, &user, id, &req.method, body, sink, legacy);
+        return app.dag.panel(orchestration, &user, id, &req.method, body, sink, legacy, None);
     }
     if !writing {
         let mut data = match (section, id) {

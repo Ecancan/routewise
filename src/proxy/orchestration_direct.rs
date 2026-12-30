@@ -100,7 +100,9 @@ fn validate(body: &Value, target: &Target, client_only: bool) -> Result<(), &'st
 fn observe_model(expected: &str, value: &Value, actual: &mut String) -> Result<(), Failure> {
     if let Some(model) = value.as_str().filter(|v| !v.is_empty()) {
         // Upstream's own model identity is ledger data, never client-facing.
-        if model.len() <= 250 && orchestration_catalog::split_id(&format!("model/{model}")).is_some() {
+        if model.len() <= 250
+            && orchestration_catalog::split_id(&format!("model/{model}")).is_some()
+        {
             *actual = model.to_owned();
         }
         if model != expected {
@@ -273,7 +275,11 @@ impl Attempt<'_> {
             }
             Transport::Codex | Transport::ClaudeCode => {
                 let claude = matches!(target.transport, Transport::ClaudeCode);
-                let key = if claude { "claude-code" } else { "openai-codex" };
+                let key = if claude {
+                    "claude-code"
+                } else {
+                    "openai-codex"
+                };
                 if let Some(path) = crate::acp::select(self.cfg, key, &self.body)? {
                     crate::acp::complete(&path, &self.body, model)?
                 } else if claude {
@@ -380,6 +386,7 @@ pub(crate) fn chat(
     scope: Option<&crate::orchestration_runtime::Scope>,
     subscription: bool,
     mut child: Option<&mut crate::orchestration_dag::Child>,
+    managed: Option<(&crate::client_tokens::Client, Option<&crate::server::Req>)>,
 ) -> Result<(), Failure> {
     let key = app.key();
     let profile = if requested == "auto" {
@@ -408,6 +415,9 @@ pub(crate) fn chat(
     let mut best = None;
     let mut high = f64::NEG_INFINITY;
     for (id, mut t) in orchestration_catalog::targets(cfg, &key, (!ranked).then_some(requested)) {
+        if managed.is_some_and(|(c, _)| !c.allows(&id)) {
+            continue;
+        }
         if policy.is_some_and(|p| !orchestration_catalog::profile_allows(p, &id)) {
             continue;
         }
@@ -426,8 +436,8 @@ pub(crate) fn chat(
             continue;
         }
         if matches!(t.transport, Transport::OpenRouter) {
-            let Ok(rows) =
-                account.get_or_insert_with(|| orchestration_catalog::openrouter_account(&key, true))
+            let Ok(rows) = account
+                .get_or_insert_with(|| orchestration_catalog::openrouter_account(&key, true))
             else {
                 reason = (503, "Model entitlement unavailable");
                 continue;
@@ -463,6 +473,7 @@ pub(crate) fn chat(
         turn.flow.end("error");
         return Ok(());
     };
+    let selected = target.id.clone();
     target.id = requested.into();
     let stream = body["stream"] == true;
     let include_usage = body["stream_options"]["include_usage"] == true;
@@ -539,6 +550,24 @@ pub(crate) fn chat(
             app.runtime.abandon(r);
         }
         sink.error(403, "Routing policy changed");
+        return Ok(());
+    }
+    if managed.is_some_and(|(client, req)| {
+        let active = match req {
+            Some(req) => crate::client_tokens::authenticate(req),
+            None => crate::client_tokens::by_principal(&client.principal),
+        };
+        !active.is_some_and(|c| {
+            c.principal == client.principal
+                && c.allows(requested)
+                && c.allows(&selected)
+                && (req.is_none() || scope.map_or(true, |r| c.agents.contains(&r.id)))
+        })
+    }) {
+        if let Some(r) = scope {
+            app.runtime.abandon(r);
+        }
+        sink.error(403, "Client permissions changed");
         return Ok(());
     }
     if let Some(r) = scope {

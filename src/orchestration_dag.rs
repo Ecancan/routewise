@@ -1,10 +1,11 @@
 //! Private, opt-in DAGs. One SQLite writer holds an exclusive lock for its
 //! lifetime. Never hold the DB mutex across scheduler waits or network I/O.
 use crate::{
-    management, paths, proxy,
-    server::{App, Msg, Sink},
+    management,
     orchestration_runtime::Scope,
     orchestration_scheduler::Agent,
+    paths, proxy,
+    server::{App, Msg, Sink},
     util,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -17,6 +18,7 @@ const BAD: Fault = Fault(400, "Invalid run request");
 const MISSING: Fault = Fault(404, "Run or assignment unavailable");
 const CONFLICT: Fault = Fault(409, "Run state conflict");
 const STORE: Fault = Fault(503, "Run store unavailable");
+const DENIED: Fault = Fault(403, "Client workflow scope denied");
 impl From<rusqlite::Error> for Fault {
     fn from(_: rusqlite::Error) -> Self {
         STORE
@@ -62,7 +64,8 @@ fn load(db: &Connection, user: &str, id: &str) -> Result<Option<Value>> {
         let mut run = serde_json::from_str(&s).map_err(|_| STORE)?;
         crate::orchestration_compat::stored_run(&mut run).map_err(|_| STORE)?;
         Ok(run)
-    }).transpose()
+    })
+    .transpose()
 }
 fn save(db: &Connection, user: &str, run: &Value) -> Result<()> {
     db.execute("INSERT INTO runs(owner,id,state,data) VALUES(?,?,?,?) ON CONFLICT(owner,id) DO UPDATE SET state=excluded.state,data=excluded.data",params![user,run["id"].as_str(),run["status"].as_str(),run.to_string()])?;
@@ -196,10 +199,15 @@ impl Engine {
         body: Value,
         sink: &Sink,
         legacy: bool,
+        managed: Option<&crate::client_tokens::Client>,
     ) {
-        let Some(owner) = namespace(user) else {
+        let Some(owner_namespace) = namespace(user) else {
             return sink.error(403, "Account unavailable");
         };
+        let owner = managed.map_or_else(
+            || owner_namespace.clone(),
+            |c| format!("{}:{}", owner_namespace, c.principal),
+        );
         let reply = self.store(|db| {
             let Some(path) = path else {
                 if method != "GET" {
@@ -220,7 +228,12 @@ impl Engine {
                 .map_or((path, None), |(id, c)| (id, Some(c)));
             let old = load(db, &owner, id)?;
             if method == "GET" && control.is_none() {
-                return Ok((200, old.ok_or(MISSING)?));
+                let mut run = old.ok_or(MISSING)?;
+                if let Some(key) = managed {
+                    check_grants(orchestration, key, &run)?;
+                    redact_rules(&mut run);
+                }
+                return Ok((200, run));
             }
             if method != "PUT" {
                 return Err(BAD);
@@ -252,7 +265,12 @@ impl Engine {
                                 .ok_or(BAD)?);
                         } else {
                             fields(&body, &["node", "agent_id"])?;
-                            assign(orchestration, user, n, body["agent_id"].as_str().ok_or(BAD)?)?;
+                            assign(
+                                orchestration,
+                                user,
+                                n,
+                                body["agent_id"].as_str().ok_or(BAD)?,
+                            )?;
                         }
                     }
                     _ => return Err(MISSING),
@@ -261,13 +279,23 @@ impl Engine {
                 return Ok((200, run));
             }
             if let Some(run) = old {
+                if let Some(key) = managed {
+                    check_grants(orchestration, key, &run)?;
+                }
                 return if run["request"] == body {
+                    let mut run = run;
+                    if managed.is_some() {
+                        redact_rules(&mut run);
+                    }
                     Ok((200, run))
                 } else {
                     Err(CONFLICT)
                 };
             }
-            let run = plan(orchestration, user, id, &body)?;
+            let mut run = plan(orchestration, user, id, &body)?;
+            if let Some(key) = managed {
+                check_grants(orchestration, key, &run)?;
+            }
             if db.query_row("SELECT count(*) FROM runs WHERE state='active'", [], |r| {
                 r.get::<_, usize>(0)
             })? >= 8
@@ -275,19 +303,30 @@ impl Engine {
                 return Err(Fault(429, "Run capacity reached"));
             }
             let app = self.app.get().and_then(Weak::upgrade).ok_or(STORE)?;
-            let root = app.runtime.scheduler.new_orchestration().map_err(|_| STORE)?;
+            let root = app
+                .runtime
+                .scheduler
+                .new_orchestration()
+                .map_err(|_| STORE)?;
             save(db, &owner, &run)?;
             let key = Key {
                 owner,
+                owner_namespace,
                 user: user.to_owned(),
                 id: id.to_owned(),
+                managed: managed.map(|c| c.principal.clone()),
             };
             tokio::spawn(drive(app, key, root));
+            if managed.is_some() {
+                redact_rules(&mut run);
+            }
             Ok((201, run))
         });
         match reply {
             Ok((status, mut run)) => {
-                if legacy { crate::orchestration_compat::response(Some("runs"), path.is_some(), &mut run); }
+                if legacy {
+                    crate::orchestration_compat::response(Some("runs"), path.is_some(), &mut run);
+                }
                 sink.send_json(status, &run)
             }
             Err(Fault(code, msg)) => sink.error(code, msg),
@@ -324,8 +363,51 @@ impl Engine {
 #[derive(Clone)]
 struct Key {
     owner: String,
+    owner_namespace: String,
     user: String,
     id: String,
+    managed: Option<String>,
+}
+
+fn check_grants(
+    orchestration: &Value,
+    key: &crate::client_tokens::Client,
+    run: &Value,
+) -> Result<()> {
+    let id = run["request"]["workflow"].as_str().ok_or(DENIED)?;
+    let graph = &orchestration["workflows"][id];
+    if graph["owner"] != key.owner || !key.workflows.iter().any(|v| v == id) {
+        return Err(DENIED);
+    }
+    let nodes = run["nodes"].as_object().ok_or(DENIED)?;
+    if graph["nodes"]
+        .as_object()
+        .map_or(true, |g| g.len() != nodes.len())
+    {
+        return Err(DENIED);
+    }
+    for (name, node) in nodes {
+        let id = node["agent_id"].as_str().ok_or(DENIED)?;
+        let agent = &orchestration["agents"][id];
+        let model = node["requested_model"].as_str().ok_or(DENIED)?;
+        if graph["nodes"][name] != id
+            || agent["owner"] != key.owner
+            || agent["model"] != model
+            || !key.agents.iter().any(|v| v == id)
+            || !key.allows(model)
+        {
+            return Err(DENIED);
+        }
+    }
+    Ok(())
+}
+
+fn redact_rules(run: &mut Value) {
+    if let Some(nodes) = run["nodes"].as_object_mut() {
+        for node in nodes.values_mut().filter_map(Value::as_object_mut) {
+            node.remove("rule");
+        }
+    }
 }
 pub struct Child {
     key: Key,
@@ -338,13 +420,21 @@ pub struct Child {
 }
 fn infer(app: &App, root: &Agent, c: &mut Child, run: &Value) -> Option<String> {
     let cfg = app.cfg();
+    let managed = match c.key.managed.as_deref() {
+        Some(id) => {
+            let key = crate::client_tokens::by_principal(id)?;
+            check_grants(&cfg["orchestration"], &key, run).ok()?;
+            Some(key)
+        }
+        None => None,
+    };
     let nodes = &run["nodes"];
     let n = &nodes[&c.node];
     let agent_id = n["agent_id"].as_str()?;
     let a = &cfg["orchestration"]["agents"][agent_id];
     let version = n["rule_version"].as_u64()?;
     if !management::ready_account(&c.key.user)
-        || namespace(&c.key.user)? != c.key.owner
+        || namespace(&c.key.user)? != c.key.owner_namespace
         || a["owner"] != c.key.user
         || a["role"] != n["role"]
         || a["model"] != n["requested_model"]
@@ -378,7 +468,9 @@ fn infer(app: &App, root: &Agent, c: &mut Child, run: &Value) -> Option<String> 
         orchestration: run["orchestration_id"].as_str()?.into(),
         id: c.node.clone(),
         owner: c.key.user.clone(),
-        client: "panel".into(),
+        client: managed
+            .as_ref()
+            .map_or_else(|| "panel".into(), |c| c.principal.clone()),
         role: n["role"].as_str()?.into(),
         version,
         depth,
@@ -390,10 +482,21 @@ fn infer(app: &App, root: &Agent, c: &mut Child, run: &Value) -> Option<String> 
         flow: crate::flow::Flow::start(&Value::Null, requested, Some(&scope)),
         sid: util::uuid_hex(),
         turn_id: util::uuid_hex(),
-        client: Value::Null,
+        client: managed.as_ref().map_or(Value::Null, |c| c.identity("")),
         eval_ctx: None,
     };
-    let output = infer_request(app, c, run, &cfg, &scope, &turn, requested, &deps, n);
+    let output = infer_request(
+        app,
+        c,
+        run,
+        &cfg,
+        &scope,
+        &turn,
+        requested,
+        &deps,
+        n,
+        managed.as_ref(),
+    );
     c.flow = Some(turn.flow);
     output
 }
@@ -409,6 +512,7 @@ fn infer_request(
     requested: &str,
     deps: &Value,
     n: &Value,
+    managed: Option<&crate::client_tokens::Client>,
 ) -> Option<String> {
     if requested.starts_with("auto-")
         && !requested.contains('/')
@@ -437,6 +541,7 @@ fn infer_request(
         Some(scope),
         scope.subscription,
         Some(c),
+        managed.map(|c| (c, None)),
     )
     .inspect_err(|_| turn.flow.end("error"))
     .ok()?;

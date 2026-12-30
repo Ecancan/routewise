@@ -109,6 +109,9 @@ impl Runtime {
     }
     pub fn scope(&self, req: &Req, cfg: &Value, body: &mut Value) -> Option<Scope> {
         let b = self.binding(req)?;
+        self.scope_with(b,cfg,body,None)
+    }
+    fn scope_with(&self, b: &Value, cfg: &Value, body: &mut Value, managed: Option<&crate::client_tokens::Client>) -> Option<Scope> {
         let owner = text(b, "owner")?;
         let client = text(b, "client")?;
         dashboard_users::public_view(owner)?;
@@ -126,7 +129,13 @@ impl Runtime {
         }
         let m = &body["metadata"];
         let id = text(m, "agent_id")?.to_owned();
-        let a = granted(cfg, b, &id)?;
+        let grant = |id: &str| {
+            if let Some(key) = managed {
+                let a = &cfg["orchestration"]["agents"][id];
+                (key.agents.iter().any(|v|v==id) && a["owner"] == key.owner && a["model"].as_str().is_some_and(|m|key.allows(m))).then_some(a)
+            } else { granted(cfg,b,id) }
+        };
+        let a = grant(&id)?;
         let role = text(a, "role")?;
         let rule = a["rules"].as_array()?.last()?;
         if body["model"] != a["model"]
@@ -153,7 +162,7 @@ impl Runtime {
             let p = runs.get(&(orchestration.into(), pid.into()))?;
             if p.owner != owner
                 || p.client != client
-                || granted(cfg, b, pid)?["role"] != p.role
+                || grant(pid)?["role"] != p.role
                 || !matches!(
                     (p.role.as_str(), role),
                     ("orchestrator", "worker" | "reviewer") | ("worker", "reviewer")
@@ -250,7 +259,7 @@ impl Runtime {
 }
 
 // Accept one spelling per restriction; never forward routing metadata upstream.
-pub fn prepare(app: &App, req: &Req, cfg: &Value, body: &mut Value) -> Result<Option<Scope>, ()> {
+pub fn prepare(app: &App, req: &Req, cfg: &Value, body: &mut Value, scoped_client: Option<&crate::client_tokens::Client>) -> Result<Option<Scope>, ()> {
     let mut meta = body.get("metadata").cloned().unwrap_or(json!({}));
     if !meta.is_object() {
         return Err(());
@@ -283,7 +292,11 @@ pub fn prepare(app: &App, req: &Req, cfg: &Value, body: &mut Value) -> Result<Op
             return Err(());
         }
     }
-    if management::bearer(app, req) {
+    if let Some(key) = scoped_client.filter(|_| meta.get("agent_id").is_some()) {
+        body["metadata"] = meta;
+        return app.runtime.scope_with(&json!({"owner":key.owner,"client":key.principal}),cfg,body,Some(key)).map(Some).ok_or(());
+    }
+    if management::bearer(app, req) || scoped_client.is_some() {
         if [
             "agent_id",
             "parent_agent_id",
@@ -295,6 +308,7 @@ pub fn prepare(app: &App, req: &Req, cfg: &Value, body: &mut Value) -> Result<Op
         .iter()
         .any(|k| meta.get(k).is_some())
             || meta["independent_review"] == true
+            || (scoped_client.is_some() && ["owner", "client_id", "client"].iter().any(|k| meta.get(k).is_some()))
         {
             return Err(());
         }

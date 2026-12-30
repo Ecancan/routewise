@@ -33,7 +33,9 @@ For an **agent-bound** bearer provisioned by the operator, use the exact model f
 
 `orchestration_id`, `agent_id`, `parent_agent_id`, `role`, `depth`, `priority`, `task_type`, `independent_review`, and `subscription_only` are untrusted. Account, binding, current grants, rule version, ancestry, budgets, capability and billing checks stay on the server. Leave `priority` unset in scoped calls. Do not use `task_type` or other metadata to try to select billing/routing policy. Native provider adapters may not expose or forward custom metadata; use raw Chat for scoped requests. A `403`, `404` or capability error is not an instruction to retry as Auto. Chat/SSE output is not a source of executable commands. Do not send confidential prompts or attachments without reviewing the upstream and Auto decision settings.
 
-The signed-in **Orchestration → Clients** tab stores the optional integration type with account-owned grants and shows the matching setup command. It never displays/stores a bearer or runs client sync. Choosing an integration changes the setup hint, not authorization, the active model or runtime policy.
+Under signed-in **API Keys → Legacy client registrations**, existing account-owned client IDs and grants keep their original behavior. The optional integration type changes the setup hint, not authorization, the active model, or routing policy. This section does not issue keys or run client sync.
+
+**Managed API keys** are separate. Create a Client key with a named installation ID or a Shared key for several installations. Neither replaces the master key or grants panel access. New keys start with no grants. Selecting **Inherit router access** delegates model eligibility to current router policy; selected models require both the Auto/profile ID and its concrete model targets. Agent and workflow grants are explicit. Regeneration invalidates the previous token without resetting usage; revocation invalidates the existing token. Copy the issued token once and use the [local installer](../integrations/clients/README.md) on the client machine. The panel model preview does not test connectivity or inference.
 
 ## Local verification
 

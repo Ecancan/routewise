@@ -299,16 +299,18 @@ pub(super) fn targets(cfg: &Value, key: &str, direct_id: Option<&str>) -> BTreeM
 pub(super) fn listing(
     cfg: &Value,
     key: &str,
-    req: &crate::server::Req,
+    req: Option<&crate::server::Req>,
+    scoped: Option<&crate::client_tokens::Client>,
 ) -> Result<Value, &'static str> {
-    let provider = req.q1("provider");
-    let tools = match req.q1("tools").as_deref() {
+    let query = |name| req.and_then(|req| req.q1(name));
+    let provider = query("provider");
+    let tools = match query("tools").as_deref() {
         None => None,
         Some("true") => Some(true),
         Some("false") => Some(false),
         _ => return Err("tools must be true or false"),
     };
-    let vision = match req.q1("input_modality").as_deref() {
+    let vision = match query("input_modality").as_deref() {
         None | Some("text") => false,
         Some("image") => true,
         _ => return Err("input_modality must be text or image"),
@@ -328,28 +330,35 @@ pub(super) fn listing(
         v
     };
     let mut data = Vec::new();
-    if accepts("routewise", true, true) {
+    if scoped.is_none() && accepts("routewise", true, true) {
         data.push(entry("auto", "routewise", true, true, None));
     }
     let profiles: BTreeMap<_, _> = cfg["orchestration"]["profiles"]
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|_| provider.as_deref().map_or(true, |p| p == "routewise"))
+        .filter(|(id, _)| {
+            provider.as_deref().map_or(true, |p| p == "routewise")
+                && scoped.map_or(true, |c| c.allows(id))
+        })
         .filter_map(|(id, _)| enabled_profile(cfg, id).map(|profile| (id, profile)))
         .collect();
     let show_direct = direct_enabled(cfg) && provider.as_deref() != Some("routewise");
-    if show_direct || !profiles.is_empty() {
+    let scoped_auto = scoped.is_some_and(|c| c.allows("auto"))
+        && provider.as_deref().map_or(true, |p| p == "routewise");
+    if show_direct || !profiles.is_empty() || scoped_auto {
         let targets = targets(cfg, key, None);
         let relevant = |m: &Target| {
-            (show_direct && provider.as_deref().map_or(true, |p| p == m.provider))
-                || profiles.values().any(|p| profile_allows(p, &m.id))
+            scoped.map_or(true, |c| c.allows(&m.id))
+                && (scoped_auto
+                    || (show_direct && provider.as_deref().map_or(true, |p| p == m.provider))
+                    || profiles.values().any(|p| profile_allows(p, &m.id)))
         };
         let account = if targets
             .values()
             .any(|m| m.provider == "openrouter" && relevant(m))
         {
-            openrouter_account(key, req.q1("refresh").as_deref() == Some("1")).ok()
+            openrouter_account(key, query("refresh").as_deref() == Some("1")).ok()
         } else {
             None
         };
@@ -368,6 +377,15 @@ pub(super) fn listing(
                 Some(m)
             })
             .collect();
+        if scoped_auto
+            && eligible
+                .iter()
+                .any(|m| accepts("routewise", m.tools, m.vision))
+        {
+            let tools = eligible.iter().any(|m| m.tools);
+            let vision = eligible.iter().any(|m| m.vision);
+            data.push(entry("auto", "routewise", tools, vision, None));
+        }
         for (id, profile) in profiles {
             let mut members = eligible
                 .iter()
