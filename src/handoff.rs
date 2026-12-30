@@ -93,7 +93,7 @@ fn summarize(
     model: &str,
     transcript_chars: usize,
 ) -> Option<String> {
-    summarize_with(SUMMARY_PROMPT, old, progress, target, model, transcript_chars)
+    summarize_with(SUMMARY_PROMPT, old, progress, target, model, transcript_chars).map(|(text, _)| text)
 }
 
 /// LLM summary of `old` via a Codex/OpenCode model; `None` for other targets or on error.
@@ -104,7 +104,7 @@ pub(crate) fn summarize_with(
     target: &str,
     model: &str,
     transcript_chars: usize,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let mut transcript = claude_worker::render(old, 0, transcript_chars);
     if let Some(p) = progress {
         transcript.push_str(&format!(
@@ -133,7 +133,8 @@ pub(crate) fn summarize_with(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            (!t.is_empty()).then_some(t)
+            let actual = util::get_str(&v, "model").filter(|s| !s.trim().is_empty()).unwrap_or(model);
+            (!t.is_empty()).then(|| (t, format!("{target}/{actual}")))
         }
         Err(e) => {
             warn!(LOG, "handoff summary via {} failed: {}", target, e.message);

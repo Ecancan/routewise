@@ -166,8 +166,7 @@ fn choose_cut(messages: &[Value], base: usize, budget: usize) -> Option<usize> {
     best
 }
 
-/// Provider/model used to write the summary: the target when it can, else the first
-/// Codex/OpenCode subscription route, else `context_compaction.summarizer`.
+/// Custom override, then a supported target, then the first supported subscription.
 fn summarizer(cfg: &Value, provider: &str, model: &str) -> Option<(String, String)> {
     let can = |p: &str| matches!(p, "openai-codex" | "opencode-console" | "opencode-go");
     let sc = util::get(ccfg(cfg), "summarizer");
@@ -230,12 +229,12 @@ fn rolling_excerpt(old: &[Value], limit: usize) -> String {
     blocks.into_iter().map(|b| b.3).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
-fn summarize(cfg: &Value, old: &[Value], provider: &str, model: &str, window: usize, rolling: bool) -> (String, &'static str) {
+fn summarize(cfg: &Value, old: &[Value], provider: &str, model: &str, window: usize, rolling: bool) -> (String, &'static str, Option<String>) {
     let transcript_chars = util::num(util::get(ccfg(cfg), "transcript_chars"))
         .unwrap_or(DEFAULT_TRANSCRIPT_CHARS as f64) as usize;
     if let Some((p, m)) = summarizer(cfg, provider, model) {
-        if let Some(t) = handoff::summarize_with(COMPACT_PROMPT, old, None, &p, &m, transcript_chars) {
-            return (t, "model_summary");
+        if let Some((t, actual)) = handoff::summarize_with(COMPACT_PROMPT, old, None, &p, &m, transcript_chars) {
+            return (t, "model_summary", Some(actual));
         }
     }
     // Deterministic fallback: an extractive excerpt of ~15% of the window.
@@ -245,11 +244,11 @@ fn summarize(cfg: &Value, old: &[Value], provider: &str, model: &str, window: us
     } else {
         claude_worker::render(old, 0, limit)
     };
-    (excerpt, "extractive_fallback")
+    (excerpt, "extractive_fallback", None)
 }
 
-pub fn record(provider: &str, model: &str, reason: &str, method: &str, threshold: f64, before: usize, after: Option<usize>) {
-    if crate::ledger::record_compaction(provider, model, reason, method, threshold, before, after).is_err() {
+pub fn record(provider: &str, model: &str, reason: &str, method: &str, threshold: f64, before: usize, after: Option<usize>, actual: Option<&str>) {
+    if crate::ledger::record_compaction(provider, model, reason, method, threshold, before, after, actual).is_err() {
         crate::warn!(LOG, "Could not record compaction activity");
     }
 }
@@ -316,7 +315,7 @@ pub fn prepare(cfg: &Value, body: &Value, sid: &str, provider: &str, model: &str
     if old.is_empty() {
         return None;
     }
-    let (summary, method) = summarize(cfg, &old, provider, model, window, prior.is_some());
+    let (summary, method, actual) = summarize(cfg, &old, provider, model, window, prior.is_some());
     if summary.trim().is_empty() {
         return None;
     }
@@ -332,7 +331,7 @@ pub fn prepare(cfg: &Value, body: &Value, sid: &str, provider: &str, model: &str
     store(sid, cut, messages, &summary);
     let reason = if prior.is_some() { "rolling" } else { "initial" };
     if !cfg!(test) {
-        record(provider, model, reason, method, thr, before, Some(after));
+        record(provider, model, reason, method, thr, before, Some(after), actual.as_deref());
     }
     info!(
         LOG,

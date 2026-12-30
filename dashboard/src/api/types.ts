@@ -37,6 +37,7 @@ export interface RecentEvent {
   compaction_before_tokens?: number | null
   compaction_after_tokens?: number | null
   compaction_method?: string | null
+  compaction_summarizer?: string | null
   provider: string
   model: string
   workload: string
@@ -199,7 +200,7 @@ export interface ClaudeWorkerSettings {
 }
 
 export interface RouterConfig {
-  context_compaction?: { enabled?: boolean; threshold?: number }
+  context_compaction?: { enabled?: boolean; threshold?: number; summarizer?: { provider: string; model: string } | null }
   decision_model: string
   decision_backends?: DecisionBackend[]
   simple_economy?: boolean

@@ -139,6 +139,7 @@ pub fn connect() -> DbResult<Connection> {
         ("compaction_before_tokens", "INTEGER"),
         ("compaction_after_tokens", "INTEGER"),
         ("compaction_method", "TEXT"),
+        ("compaction_summarizer", "TEXT"),
     ] {
         if !existing.iter().any(|c| c == name) {
             add_column(&db, name, decl)?;
@@ -357,13 +358,13 @@ pub fn record_linked(ev: &Event<'_>,link:Option<&crate::orchestration_runtime::S
 /// Compaction estimates are not upstream usage, and carry no session or content.
 pub fn record_compaction(
     provider: &str, model: &str, reason: &str, method: &str, threshold: f64,
-    before: usize, after: Option<usize>,
+    before: usize, after: Option<usize>, actual: Option<&str>,
 ) -> DbResult<()> {
     connect()?.execute(
         "INSERT INTO events(ts, session, kind, provider, model, workload, status, reason, cost_basis,
-          compaction_method, compaction_threshold, compaction_before_tokens, compaction_after_tokens)
-         VALUES (?, '', 'compaction', ?, ?, '', 'complete', ?, 'none', ?, ?, ?, ?)",
-        rusqlite::params![util::now_i(), provider, model, reason, method, threshold, before, after],
+          compaction_summarizer, compaction_method, compaction_threshold, compaction_before_tokens, compaction_after_tokens)
+         VALUES (?, '', 'compaction', ?, ?, '', 'complete', ?, 'none', ?, ?, ?, ?, ?)",
+        rusqlite::params![util::now_i(), provider, model, reason, actual, method, threshold, before, after],
     )?;
     Ok(())
 }
@@ -384,7 +385,7 @@ const EVENT_FIELDS: &str =
                   cost_usd, cost_basis,
                   client_machine, client_os, client_harness, client_version, client_address,
                   error_class, latency_ms, error_detail,
-                  compaction_threshold, compaction_before_tokens, compaction_after_tokens, compaction_method";
+                  compaction_threshold, compaction_before_tokens, compaction_after_tokens, compaction_method, compaction_summarizer";
 
 fn event(mut row: Value) -> Value {
     let provider = util::str_or(&row, "provider", "").to_string();

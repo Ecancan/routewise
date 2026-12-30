@@ -509,6 +509,7 @@ function CompactionDetails({ event }: { event: RecentEvent }) {
   return (
     <div className="grid gap-1 whitespace-normal text-[12px] text-muted-foreground tabular">
       <span>{reason}{method ? ` · ${method}` : ''}</span>
+      {event.compaction_method === 'model_summary' && <span className="break-all">Summarized by: {event.compaction_summarizer || 'Not recorded'}</span>}
       {event.compaction_threshold != null && <span>Threshold: {Number(`${event.compaction_threshold}e2`)}%</span>}
       {before != null && <span>Est. tokens: {formatNumber(before)}{after != null ? ` → ${formatNumber(after)}` : ' before'}</span>}
     </div>
