@@ -197,6 +197,8 @@ export interface ClaudeWorkerSettings {
 export interface RouterConfig {
   decision_model: string
   decision_backends?: DecisionBackend[]
+  simple_economy?: boolean
+  simple_reset_affinity?: boolean
   min_confidence: number
   allow_delegation?: boolean
   premium_enabled: boolean

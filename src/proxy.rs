@@ -812,9 +812,21 @@ fn pool_select(
     if ranked.is_empty() {
         return Ok(None);
     }
+    let routine = !images.required() && wl == "general" && decision["difficulty"] != "hard"
+        && affinity.0 != Affinity::Avoid && routine_reply(prompt, cfg);
+    let affinity = if affinity.0 == Affinity::Keep && cfg["simple_reset_affinity"] != false && routine {
+        (Affinity::None, None)
+    } else { affinity };
     let (chosen, reason) = match apply_affinity(&ranked, affinity) {
         Ok(kept) => (kept, "same_task_sticky".to_string()),
-        Err(open) => shortlist_pick(prompt, &open, cfg, key, sink, wl, &shares),
+        Err(open) => {
+            let selected = shortlist_pick(prompt, &open, cfg, key, sink, wl, &shares, routine);
+            if cfg["simple_economy"] != false && selected.1 == "model_low_confidence"
+                && decision["difficulty"] == "simple" && wl == "general" && !images.required()
+                && affinity.0 != Affinity::Avoid {
+                economical(&open).map(|c| (c, "simple_low_confidence".into())).unwrap_or(selected)
+            } else { selected }
+        }
     };
     pool::remember(&chosen.provider, &chosen.model);
     let chosen_id = chosen.ident();
@@ -843,6 +855,25 @@ fn pool_select(
     Ok(Some((chosen, reason, failover, summary)))
 }
 
+// Match complete, standalone requests only. Short commands can still be hard.
+fn routine_reply(prompt: &str, cfg: &Value) -> bool {
+    if cfg["simple_economy"] == false || prompt.len() > 160 { return false; }
+    let text = prompt.trim().trim_end_matches(['.', '!', '?']).replace('İ', "i").to_lowercase();
+    matches!(text.as_str(), "hi" | "hello" | "selam" | "merhaba" | "ping" | "test"
+        | "test yaz" | "sadece test yaz" | "bana test yaz" | "sadece bana test yaz"
+        | "test mesajı yaz" | "test mesajını yaz" | "bana test mesajı yaz"
+        | "sadece test mesajını yaz" | "sadece bana test mesajı yaz"
+        | "bana test mesajını yaz" | "sadece bana test mesajını yaz"
+        | "reply only test" | "just say test" | "reply with test")
+}
+
+fn economical(ranked: &[pool::Candidate]) -> Option<pool::Candidate> {
+    // Keep the pool's ranking for equal costs and avoid large quality drops.
+    let floor = ranked.first()?.quality - 0.2;
+    ranked.iter().filter(|c| c.quality >= floor && c.quota_cost >= 0.0)
+        .min_by(|a, b| a.quota_cost.total_cmp(&b.quota_cost)).cloned()
+}
+
 /// Let Jev pick from the diverse shortlist of `ranked` (non-empty).
 fn shortlist_pick(
     prompt: &str,
@@ -852,7 +883,13 @@ fn shortlist_pick(
     sink: router::UsageSink<'_>,
     wl: &str,
     shares: &pool::Shares,
+    routine: bool,
 ) -> (pool::Candidate, String) {
+    if routine {
+        if let Some(pick) = economical(ranked) {
+            return (pick, "simple_economy".into());
+        }
+    }
     let short = pool::shortlist(ranked, cfg);
     let choices: router::Choices = short
         .iter()
@@ -2373,6 +2410,18 @@ mod tests {
         assert_eq!(pool_affinity("decision_error:runtime", false, 40_000.0), Affinity::Keep);
         // A reported failure moves away from the previous model.
         assert_eq!(pool_affinity("same_task", true, 40_000.0), Affinity::Avoid);
+    }
+
+    #[test]
+    fn simple_economy_prefers_lower_quota() {
+        let candidate = |cost| pool::Candidate { provider: "openai-codex".into(), model: format!("m{cost}"), score: 1., quality: 0.9, quota_cost: cost, breakdown: vec![] };
+        assert!(!routine_reply("test yaz ve çalıştır", &json!({})));
+        assert!(!routine_reply("test", &json!({"simple_economy":false})));
+        let ranked = [candidate(0.95), candidate(0.2)];
+        let (chosen, _) = shortlist_pick("sadece bana test mesajını yaz", &ranked, &json!({}), "", &mut |_| {}, "general", &Default::default(), routine_reply("sadece bana test mesajını yaz", &json!({})));
+        assert_eq!(chosen.quota_cost, 0.2);
+        let (_, reason) = shortlist_pick("test", &ranked, &json!({}), "", &mut |_| {}, "coding", &Default::default(), false);
+        assert_ne!(reason, "simple_economy");
     }
 
     #[test]

@@ -17,6 +17,8 @@ const KEYS = [
   'routing_mode',
   'decision_model',
   'decision_backends',
+  'simple_economy',
+  'simple_reset_affinity',
   'min_confidence',
   'routes',
   'model_selection',
@@ -108,7 +110,7 @@ export function RoutingPage() {
                   />
                 )}
               </Field>
-              <Field label="Minimum confidence" hint="Below this, keep the previous route">
+              <Field label="Minimum confidence" hint="Below this threshold, use the fallback policy">
                 {(id, describedBy) => (
                   <NumberInput id={id} aria-describedby={describedBy} value={draft.min_confidence} step={0.05} onChange={(v) => set('min_confidence', v ?? 0)} />
                 )}
@@ -124,6 +126,19 @@ export function RoutingPage() {
               />
             </div>
           </div>
+        </Panel>
+
+        <Panel title="Subscription pool savings" description="Applies to Auto in Subscription pool mode. Fixed routes stay unchanged." className="xl:col-span-2">
+          <ToggleRow
+            title="Simple requests"
+            description="Prefer lower quota use for greetings and test replies, and for simple general tasks when model confidence is low."
+            control={<Switch checked={draft.simple_economy ?? true} onCheckedChange={(v) => set('simple_economy', v)} aria-label="Simple requests" />}
+          />
+          <ToggleRow
+            title="Reconsider previous model"
+            description="Let a new greeting or test reply switch models even in the same task. Requires Simple requests."
+            control={<Switch checked={draft.simple_reset_affinity ?? true} onCheckedChange={(v) => set('simple_reset_affinity', v)} aria-label="Reconsider previous model" />}
+          />
         </Panel>
 
         <Panel
