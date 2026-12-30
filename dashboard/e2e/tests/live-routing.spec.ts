@@ -3,6 +3,23 @@ import { ARTIFACTS_DIR, BASE_URL, EMAIL, PASSWORD } from '../fixtures/paths'
 
 const endpoint = '/api/activity/flow'
 
+test('Live Routing leaves the provider-to-actual edge inactive on failure before selection', async ({ page }) => {
+  const started = 1710000000
+  await page.route('**/api/activity/flow', r => r.fulfill({ json: [{
+    id: 'early', started, finished: started + 1, requested: 'auto', status: 'error', decisions: [], attempts: [],
+    events: [{ kind: 'received', at: started }, { kind: 'terminal', status: 'error', at: started + 1 }],
+  }] }))
+  await page.goto('/dashboard#/live-routing')
+  await page.getByLabel('E-mail').fill(EMAIL)
+  await page.getByLabel('Password', { exact: true }).fill(PASSWORD)
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  const diagram = page.getByRole('list', { name: 'Observed routing path' })
+  await expect(diagram).toContainText('Not selected')
+  const edge = diagram.locator('.react-flow__edge[data-id="2-3"]')
+  await expect(edge.locator('.react-flow__edge-path')).toHaveAttribute('style', /var\(--muted-foreground\)/)
+  await expect(edge).not.toHaveClass(/animated/)
+})
+
 test('Live Routing highlights the observed route and fallback without switching a pinned request', async ({ page }, info) => {
   await page.route('**/*', r => new URL(r.request().url()).origin === BASE_URL ? r.continue() : r.abort())
   expect((await page.request.get(endpoint)).status()).toBe(401)
@@ -58,6 +75,9 @@ test('Live Routing highlights the observed route and fallback without switching 
   const current = diagram.locator('[aria-current="step"]')
   const chooser = flow.getByLabel('Follow request')
   await expect(diagram).toContainText('Hermes')
+  await expect(flow.getByText('Live', { exact: true })).toBeVisible()
+  await expect(diagram.locator('.react-flow__node')).toHaveCount(5)
+  await expect(diagram.locator('.react-flow__edge.animated')).toHaveCount(1)
   await expect(diagram).toContainText('Requested: auto-fast')
   await expect(diagram).toContainText('router/decision')
   await expect(diagram).toContainText('Profile route selected by policy')
@@ -83,6 +103,8 @@ test('Live Routing highlights the observed route and fallback without switching 
   await expect(current).toHaveCount(0)
   await expect(diagram).toContainText('observed-model')
   await expect(diagram).toContainText('2500 ms')
+  await expect(diagram.locator('.react-flow__node')).toHaveCount(6)
+  await expect(diagram.locator('.react-flow__edge.animated')).toHaveCount(0)
   await expect(chooser).toHaveValue('one')
   await page.evaluate(() => document.fonts.ready.then(() => undefined))
   const geometry = await flow.evaluate(el => ({ viewport: document.documentElement.clientWidth, document: document.documentElement.scrollWidth,
