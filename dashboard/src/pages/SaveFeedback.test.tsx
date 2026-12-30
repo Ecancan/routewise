@@ -81,6 +81,8 @@ it('shows Fixed routes for the legacy configuration value', async () => {
 })
 
 it.each([
+  { Page: RoutingPage, key: 'simple_economy', label: 'Simple requests', role: 'switch' },
+  { Page: RoutingPage, key: 'simple_reset_affinity', label: 'Reconsider previous model', role: 'switch' },
   { Page: RoutingPage, key: 'premium_enabled', label: 'Premium spending', role: 'switch' },
   { Page: WorkerPage, key: 'claude_worker', label: 'Worker enabled', role: 'switch' },
   { Page: PoolPage, key: 'pool', label: 'Matrix file', role: 'textbox' },

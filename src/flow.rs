@@ -49,6 +49,8 @@ fn public_reason(code: &str) -> Option<&'static str> {
         "jev_model" | "jev_model_chat" => {
             "The decision backend selected a model from the shortlist"
         }
+        "simple_economy" => "Selected a lower quota option for a simple reply",
+        "simple_low_confidence" => "Preferred lower quota use for a simple task after an uncertain choice",
         "model_low_confidence" => "Used the default candidate because selection confidence was low",
         "no_model_decision" => "Used the default candidate without a model decision",
         "no_text" => "No new user text; used the subscription route",

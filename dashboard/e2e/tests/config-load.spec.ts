@@ -17,6 +17,22 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/*', (route) => new URL(route.request().url()).origin === BASE_URL ? route.continue() : route.abort())
 })
 
+test('pool savings persist across reloads', async ({ page }) => {
+  await page.goto('/dashboard#/routing')
+  await signIn(page)
+  for (const enabled of [false, true]) {
+    for (const name of ['Reconsider previous model', 'Simple requests']) {
+      await page.getByRole('switch', { name, exact: true }).click()
+    }
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+    await page.reload()
+    for (const name of ['Reconsider previous model', 'Simple requests']) {
+      await expect(page.getByRole('switch', { name, exact: true })).toHaveAttribute('aria-checked', String(enabled))
+    }
+  }
+})
+
 for (const [id, role, name] of [
   ['routing', 'switch', 'Delegation hints'],
   ['pool', 'textbox', 'Shortlist size'],

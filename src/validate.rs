@@ -218,7 +218,7 @@ pub fn validate(cfg: &Value) -> R {
             return err("allowed_hosts contains duplicates");
         }
     }
-    for field in ["premium_enabled", "allow_delegation", "fallback_free_only"] {
+    for field in ["premium_enabled", "allow_delegation", "fallback_free_only", "simple_economy", "simple_reset_affinity"] {
         if cfg.get(field).map(|v| !v.is_boolean()).unwrap_or(false) {
             return err(format!("{} must be boolean", field));
         }
