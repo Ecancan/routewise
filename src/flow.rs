@@ -58,6 +58,7 @@ fn public_reason(code: &str) -> Option<&'static str> {
         "same_task_sticky" => "Kept the previous model because it was still eligible",
         "failure_signal" | "failure_redecision" => "Reconsidered routing after a failure signal",
         "fixed_subscription_model" => "Used the configured subscription model",
+        "fixed_priority" => "Selected the first eligible model in fixed priority order",
         "all_subscriptions_unavailable" => "No eligible subscription was available",
         "all_subscriptions_exhausted" => "No subscription retry remained",
         "quota_exhausted_failover" => "Tried the next eligible subscription after a failed attempt",

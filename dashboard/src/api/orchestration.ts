@@ -1,5 +1,5 @@
 import { call } from './client'
-import type { MatrixModel } from './types'
+import type { MatrixModel, RouteCandidate } from './types'
 
 export const profiles = ['auto-fast', 'auto-quality', 'auto-economy', 'auto-coding', 'auto-reasoning', 'auto-worker', 'auto-orchestrator']
 export const roles = ['orchestrator', 'worker', 'reviewer'] as const
@@ -17,7 +17,8 @@ export type Budget = { max_tokens?: number; max_cost_microusd?: number; max_dept
 export type Provider = { max_concurrent?: number; requests_per_minute?: number; cooldown_ms?: number }
 export type Scheduler = { auto_max_tokens?: number; max_concurrent?: number; root_reserve?: number; max_queue?: number; queue_timeout_ms?: number; agent?: Budget; orchestration?: Budget; providers?: Record<string, Provider> }
 export type Orchestration = { catalog: Catalog; profiles: Profiles; agents: Record<string, Agent>; workflows: Record<string, Graph>; clients: Record<string, Client>; scheduler: Scheduler }
-export type Options = { administrator: boolean; models: string[] }
+export type SubscriptionCandidate = RouteCandidate & { credential: string }
+export type Options = { administrator: boolean; models: string[]; subscription_candidates?: SubscriptionCandidate[] }
 export type RunStatus = 'active' | 'complete' | 'failed' | 'cancelled' | 'interrupted'
 export type RunSummary = { id: string; status: RunStatus }
 export type Start = { workflow: string; input: string; parallelism: number; subscription_only: boolean }

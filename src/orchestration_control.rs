@@ -171,7 +171,13 @@ pub(crate) fn validate_config(cfg: &Value) -> Check {
                 }
             }
             "profiles" => for (id, profile) in entries(value, PROFILES.len() + 32)? {
-                if PROFILES.contains(&id.as_str()) {
+                if id == "auto" {
+                    fields(object(profile)?, &["enabled", "pools", "active_pool", "strategy"])?;
+                    if profile["enabled"] != true { return Err("Default profile cannot be disabled"); }
+                    if profile.get("strategy").is_some() && !PROFILES.contains(&string(profile, "strategy")?) {
+                        return Err("invalid ranking strategy");
+                    }
+                } else if PROFILES.contains(&id.as_str()) {
                     fields(object(profile)?, &["enabled", "pools", "active_pool"])?;
                 } else {
                     let slug = id.strip_prefix("auto-").ok_or("invalid custom profile ID")?;
@@ -291,12 +297,17 @@ pub(crate) fn handle(app: &App, req: &Req, sink: &Sink, tail: &str) {
         if req.method != "GET" { return sink.error(405, "method not allowed"); }
         let Some(user) = management::session_user(app, req) else { return sink.error(401, "Sign in to continue"); };
         if !management::ready_account(&user) { return sink.error(403, "Change your password to continue"); }
-        let models = crate::pool::load_matrix(&crate::proxy::matrix_path(&app.cfg()))
+        let cfg = app.cfg();
+        let administrator = user == dashboard_users::administrator_email();
+        let models = crate::pool::load_matrix(&crate::proxy::matrix_path(&cfg))
             .unwrap_or_default().iter().filter_map(|row| {
                 let id = format!("{}/{}", row["provider"].as_str()?, row["model"].as_str()?);
                 direct_model(&id).then_some(id)
             }).collect::<std::collections::BTreeSet<_>>();
-        return sink.send_json(200, &json!({"models": models, "administrator": user == dashboard_users::administrator_email()}));
+        let subscription_candidates = if administrator {
+            crate::proxy::fixed_subscription_candidates(&cfg, &app.key())
+        } else { Vec::new() };
+        return sink.send_json(200, &json!({"models": models, "administrator": administrator, "subscription_candidates": subscription_candidates}));
     }
     let legacy = req.route().starts_with(LEGACY_API_PREFIX);
     if tail == "/monitor" {
