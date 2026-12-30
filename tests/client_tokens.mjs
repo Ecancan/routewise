@@ -207,6 +207,30 @@ test('the installed Zed launcher selects an advertised model through the real ro
   child.stdin.end()
 })
 
+test('managed Auto admits long standalone history without widening direct model budgets', async t => {
+  const f = await fixture(t)
+  const { token } = await f.adminPost({ action: 'create', scope: 'client', id: 'long-auto', kind: 'hermes', label: 'Long Auto', models: ['auto', model] })
+  const send = (requested, status) => f.request('/v1/chat/completions', status, {
+    headers: auth(token), body: { model: requested, max_tokens: 64, messages: [{ role: 'user', content: 'abc '.repeat(26000) }] },
+  })
+  await send(model, 429)
+  assert.deepEqual(f.calls, [])
+  assert.equal((await send('auto', 200)).model, 'auto')
+  assert.deepEqual(f.calls, ['fixture/nested'])
+  const path = '/api/orchestration/scheduler'
+  const limit = (auto_max_tokens, status = 200) => f.request(path, status, { method: 'PUT', body: { auto_max_tokens } })
+  await limit(-1, 400)
+  await limit(100000)
+  assert.equal((await f.request(path, 200)).auto_max_tokens, 100000)
+  await send('auto', 429)
+  await limit(250000)
+  await send('auto', 200)
+  await send(model, 429)
+  await f.restart()
+  await send('auto', 200)
+  assert.equal(f.calls.length, 3)
+})
+
 test('Direct Catalog off preserves scoped Auto grants and preview without advertising direct IDs', async t => {
   const f = await fixture(t)
   await f.request('/api/orchestration/catalog', 200, { method: 'PUT', body: { enabled: false, allow: [model, other] } })

@@ -79,7 +79,9 @@ fn budget(value: &Value, path: &str, d: &Budget) -> Result<Budget, String> {
 impl SchedulerConfig {
     pub(crate) fn parse(value: &Value) -> Result<Self, String> {
         let path = "config.orchestration.scheduler";
-        let o = object(value, path, &["max_concurrent", "root_reserve", "max_queue", "queue_timeout_ms", "agent", "orchestration", "providers"])?;
+        let o = object(value, path, &["max_concurrent", "root_reserve", "max_queue", "queue_timeout_ms", "auto_max_tokens", "agent", "orchestration", "providers"])?;
+        // Applied from the request snapshot, not the startup queue policy.
+        int(o, path, "auto_max_tokens", 0, 0, MAX_EXACT_INTEGER)?;
         let mut c = Self::default();
         c.concurrent = int(o, path, "max_concurrent", c.concurrent as u64, 1, 1024)? as usize;
         c.root_reserve = int(o, path, "root_reserve", c.root_reserve as u64, 0, 1023)? as usize;
