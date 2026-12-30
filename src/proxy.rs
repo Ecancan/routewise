@@ -1999,6 +1999,16 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
             );
             return Ok(());
         }
+        if route == "/api/activity/summary" {
+            // No client, provider or event filters: only the aggregate count is public.
+            let days = match req.q1("days").as_deref().unwrap_or("7").parse() {
+                Ok(days) => days,
+                Err(_) => { sink.error(400, "days must be an integer"); return Ok(()); }
+            };
+            let total = ledger::activity_total(days).map_err(|e| e.to_string())?;
+            sink.send_json(200, &json!({"total": total}));
+            return Ok(());
+        }
         if route == "/api/activity" {
             let mut filters = Map::new();
             for k in ACTIVITY_FILTERS {
@@ -2078,7 +2088,7 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                     Err(reason) => sink.error(400, reason),
                 }
             }
-            p if p.starts_with("/api/limits") => {
+            "/api/limits" => {
                 let mut providers: Vec<String> = util::get(util::get(&cfg, "pool"), "target_share")
                     .as_object()
                     .map(|o| o.keys().cloned().collect())
@@ -2099,6 +2109,14 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                 }
                 if let Some(credits) = catalog::openrouter_limits(&app.key(), 60.0) {
                     data.insert("openrouter".into(), credits);
+                }
+                if !management::authorized(app, req) {
+                    // Public Limits only needs displayable windows, not provider response metadata.
+                    for windows in data.values_mut().filter_map(Value::as_array_mut) {
+                        for window in windows {
+                            *window = json!({"label": window["label"], "used_percent": window["used_percent"], "reset_at": window["reset_at"]});
+                        }
+                    }
                 }
                 sink.send_json(200, &Value::Object(data));
             }

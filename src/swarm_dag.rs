@@ -326,6 +326,7 @@ pub struct Child {
     pub excluded: Vec<String>,
     pub actual: String,
     pub event: Option<i64>,
+    pub error: Option<&'static str>,
 }
 fn infer(app: &App, root: &Agent, c: &mut Child, run: &Value) -> Option<String> {
     let cfg = app.cfg();
@@ -491,6 +492,7 @@ async fn drive(app: Arc<App>, key: Key, root: Agent) {
                     excluded: vec![],
                     actual: String::new(),
                     event: None,
+                    error: None,
                 };
                 let output = infer(&app, &root, &mut c, &run);
                 app.dag.update(&c.key, |run| {
@@ -503,6 +505,9 @@ async fn drive(app: Arc<App>, key: Key, root: Agent) {
                         n["output"] = json!(text)
                     } else {
                         n["status"] = json!("failed");
+                        if let Some(error) = c.error {
+                            n["error"] = json!(error);
+                        }
                         stop(run, "failed")
                     }
                     Ok(())

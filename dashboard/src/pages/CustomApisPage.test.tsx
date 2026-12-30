@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ConfigProvider } from '@/state/config'
@@ -58,7 +58,7 @@ describe('CustomApisPage', () => {
 
   it('adds an endpoint: fetches its models, keeps the suggested benchmark slug and saves the choice', async () => {
     const fetchMock = mockFetch((url, body) => {
-      if (url === '/api/me') return { status: 200, body: { email: 'ops@example.com' } }
+      if (url === '/api/me') return { status: 200, body: { email: 'ops@example.com', must_change_password: false } }
       if (url === '/api/config') return { status: 200, body: { routes: {} } }
       if (url !== '/api/custom-providers') return { status: 404, body: {} }
       if (!body) return { status: 200, body: { providers: [], ...LIMITS } }
@@ -76,6 +76,7 @@ describe('CustomApisPage', () => {
       return { status: 200, body: { status: 'saved', id: 'custom-groq', providers: [GROQ], matrix_refresh_started: true } }
     })
     renderPage()
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/config', expect.anything()))
     await userEvent.click((await screen.findAllByRole('button', { name: /Add custom API/ }))[0])
     const dialog = await screen.findByRole('dialog')
     await userEvent.type(within(dialog).getByLabelText('Name'), 'Groq')
@@ -105,12 +106,13 @@ describe('CustomApisPage', () => {
 
   it('edits without resending the saved key and removes a provider', async () => {
     const fetchMock = mockFetch((url, body) => {
-      if (url === '/api/me') return { status: 200, body: { email: 'ops@example.com' } }
+      if (url === '/api/me') return { status: 200, body: { email: 'ops@example.com', must_change_password: false } }
       if (url === '/api/config') return { status: 200, body: { routes: {} } }
       if (!body) return { status: 200, body: { providers: [GROQ], ...LIMITS } }
       return { status: 200, body: { status: body.action === 'delete' ? 'deleted' : 'saved', id: 'custom-groq', providers: [], matrix_refresh_started: true } }
     })
     renderPage()
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/config', expect.anything()))
     expect(await screen.findByText('Groq')).toBeInTheDocument()
     expect(screen.getByText('20%')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Edit' }))

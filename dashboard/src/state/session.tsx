@@ -1,64 +1,73 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { api, ApiError } from '@/api/client'
-
+import { toast } from 'sonner'
+import { api, advanceSession, watchSessionExpiry } from '@/api/client'
 import type { DashboardUser } from '@/api/types'
 import { SessionContext } from './session-context'
 import type { AuthStatus } from './session-context'
 
-/**
- * Account session. The password only lives in the sign-in form and the one
- * request body; the server answers with an HttpOnly cookie and the user's
- * public profile. Nothing is written to localStorage.
- */
+interface SessionState {
+  status: AuthStatus
+  user: DashboardUser | null
+  generation: number
+}
+
+/** The HttpOnly cookie is authoritative; no credentials are stored by the UI. */
 export function SessionProvider({ children }: { children: ReactNode }) {
-  const [status, setStatus] = useState<AuthStatus>('checking')
-  const [user, setUserState] = useState<DashboardUser | null>(null)
-
-  useEffect(() => {
-    let alive = true
-    api
-      .me()
-      .then((me) => {
-        if (!alive) return
-        setUserState(me)
-        setStatus('signed_in')
-      })
-      .catch(() => {
-        if (alive) setStatus('signed_out')
-      })
-    return () => {
-      alive = false
-    }
-  }, [])
-
-  const signIn = useCallback(async (email: string, password: string) => {
-    const me = await api.signIn(email, password)
-    setUserState(me)
-    setStatus('signed_in')
-  }, [])
-
-  const signOut = useCallback(async () => {
-    try {
-      await api.signOut()
-    } catch (err) {
-      if (!(err instanceof ApiError)) throw err
-    } finally {
-      setUserState(null)
-      setStatus('signed_out')
-    }
+  const [state, setState] = useState<SessionState>({ status: 'checking', user: null, generation: 0 })
+  const current = useRef(state)
+  const signingIn = useRef(false)
+  const transition = useCallback((status: AuthStatus, user: DashboardUser | null = null) => {
+    const next = { status, user, generation: advanceSession() }
+    current.current = next
+    setState(next)
   }, [])
 
   const expire = useCallback(() => {
-    setUserState(null)
-    setStatus('signed_out')
-  }, [])
+    if (current.current.status === 'signed_in') transition('signed_out')
+  }, [transition])
 
-  const setUser = useCallback((next: DashboardUser) => setUserState(next), [])
+  useEffect(() => {
+    const unwatch = watchSessionExpiry(expire)
+    let alive = true
+    const initial = current.current
+    void api.me().then(
+      (user) => { if (alive && current.current === initial) transition('signed_in', user) },
+      () => { if (alive && current.current === initial) transition('signed_out') },
+    )
+    return () => { alive = false; unwatch() }
+  }, [expire, transition])
 
-  const value = useMemo(
-    () => ({ status, user, signIn, signOut, setUser, expire }),
-    [status, user, signIn, signOut, setUser, expire],
-  )
+  const signIn = useCallback(async (email: string, password: string) => {
+    if (signingIn.current || current.current.status === 'signed_in') throw new Error('Sign-in already started')
+    const before = current.current
+    signingIn.current = true
+    try {
+      const user = await api.signIn(email, password)
+      if (current.current === before) transition('signed_in', user)
+    } finally {
+      signingIn.current = false
+    }
+  }, [transition])
+
+  const signOut = useCallback(async () => {
+    if (current.current.status !== 'signed_in') return
+    transition('checking')
+    try {
+      await api.signOut()
+    } catch {
+      toast.error('Could not confirm sign-out with the router')
+    } finally {
+      transition('signed_out')
+    }
+  }, [transition])
+
+  const setUser = useCallback((user: DashboardUser) => {
+    if (current.current.status === 'signed_in' && current.current.user?.email === user.email) {
+      transition('signed_in', user)
+    }
+  }, [transition])
+
+  const value = useMemo(() => ({ ...state, signIn, signOut, setUser, expire }), [state, signIn, signOut, setUser, expire])
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>
 }

@@ -1,6 +1,6 @@
 # Agent installation guide
 
-These instructions are for an AI coding agent or an operator installing Routewise. The server is a local OpenAI-compatible Chat Completions endpoint, built as one Rust binary. It exposes **only** the model name `auto`; `auto` is the client-facing alias, not a guarantee of a particular upstream model.
+These instructions are for an AI coding agent or an operator installing Routewise. The server is a local OpenAI-compatible Chat Completions endpoint, built as one Rust binary. Unfiltered model discovery always includes `auto` (the legacy router alias) and may also list eligible direct `provider/model` IDs and enabled `auto-*` profiles. `auto` is not a guarantee of a particular upstream model.
 
 ## 1. Read before changing the machine
 
@@ -81,9 +81,19 @@ It listens on `127.0.0.1:8766`; `scripts/serve.sh --port <PORT>` selects another
 
 For an existing login session on macOS, put the checkout at `~/routewise` (or edit the paths in `deploy/com.local.routewise.plist.template`), then run `deploy/activate-launchagent.sh` from the user's own terminal. On Linux, review `deploy/routewise.service` (user unit) or `deploy/routewise-server.service` (system unit) and adapt paths to the machine before installing it. Every supervisor must start `scripts/serve.sh`. Do not blindly install a second service on a machine where port 8766 is already occupied.
 
+Both model discovery and chat require the Routewise client bearer; an anonymous request to `/v1/models` returns `401`. Supply `ROUTEWISE_API_KEY` through your existing secret environment rather than pasting a real token into a command. This loopback example passes the header via stdin, not process arguments (curl 7.55.0 or later):
+
+```sh
+curl --disable --fail --noproxy '*' --header @- http://127.0.0.1:8766/v1/models <<EOF
+Authorization: Bearer ${ROUTEWISE_API_KEY:?Set the Routewise client bearer}
+EOF
+```
+
+The unfiltered response lists `auto`, enabled profiles, and only direct targets currently eligible under the effective capability matrix, credentials/readiness, and catalog policy. The `?provider=openrouter` filter excludes `auto` and all profiles. Listing a direct model is visibility, not a promise of continuing entitlement. Use an exact advertised `provider/model` ID in a chat request for direct routing; that request uses one provider/attempt and does not fall back. `auto` instead uses legacy automatic routing and may choose a different upstream. See `docs/swarm-catalog.md` for filters and policy details.
+
 Verify separately:
 - `curl --fail http://127.0.0.1:8766/health` — server process is healthy.
-- `curl --fail http://127.0.0.1:8766/v1/models` — model listing is available.
+- authenticated `GET /v1/models` — model listing is available (anonymous access should return `401`).
 - `hermes chat` using `hermes-auto`/`auto`, and an actual completion — end-to-end routing works.
 
 A healthy HTTP endpoint, a `200 /v1/models`, or passing unit tests alone does **not** prove that upstream inference works.

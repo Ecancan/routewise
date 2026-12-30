@@ -1,6 +1,14 @@
 # Swarm model discovery and direct chat
 
-`GET /v1/models` and `POST /v1/chat/completions` require the client bearer, not a dashboard cookie. Model discovery is an OpenAI list response and is not cached by HTTP clients. `auto` is still the legacy router. To run a direct request, copy an advertised `provider/model` ID verbatim into the chat body's `model`; only the first slash separates the provider from the upstream model ID.
+`GET /v1/models` and `POST /v1/chat/completions` require the Routewise client bearer, not a dashboard cookie; an anonymous `GET /v1/models` returns `401`. Supply `ROUTEWISE_API_KEY` through your existing secret environment. This example targets the default loopback address directly and passes the header via stdin, not process arguments (curl 7.55.0 or later):
+
+```sh
+curl --disable --fail --noproxy '*' --header @- http://127.0.0.1:8766/v1/models <<EOF
+Authorization: Bearer ${ROUTEWISE_API_KEY:?Set the Routewise client bearer}
+EOF
+```
+
+Model discovery is an OpenAI list response and is not cached by HTTP clients. The unfiltered list always includes `auto` (the legacy router alias) and may also list enabled `auto-*` profiles and eligible direct `provider/model` IDs. The `?provider=openrouter` filter excludes `auto` and all profiles. The effective capability matrix, provider readiness, and catalog policy determine which direct IDs are visible. Visibility is not a lasting entitlement. To run a direct request, copy an advertised `provider/model` ID verbatim into the chat body's `model`; only the first slash separates the provider from the upstream model ID. Direct requests use one selected transport/attempt and do not fall back. `auto` follows legacy automatic routing and can select another upstream.
 
 See [Swarm client setup](swarm-clients.md) for bearer discovery, config sync, MCP examples and scoped requests.
 

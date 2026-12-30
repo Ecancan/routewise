@@ -6,7 +6,7 @@ import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
-import { Empty } from '@/components/app/Empty'
+import { ConfigLoadState } from '@/components/app/ConfigLoadState'
 import { Field, ToggleRow } from '@/components/app/Field'
 import { NumberInput } from '@/components/app/NumberInput'
 import { PageHeader } from '@/components/app/PageHeader'
@@ -32,7 +32,7 @@ export function WorkerPage() {
       <>
         <PageHeader title="Claude Code worker" />
         <Panel>
-          <Empty>Loading configuration</Empty>
+          <ConfigLoadState />
         </Panel>
       </>
     )

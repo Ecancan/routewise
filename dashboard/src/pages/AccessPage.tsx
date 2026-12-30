@@ -1,8 +1,8 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Plus, X } from 'lucide-react'
-import { toast } from 'sonner'
-import { api, ApiError } from '@/api/client'
+import { notifySaved, notifySaveError } from '@/lib/save-feedback'
+import { api } from '@/api/client'
 import type { DashboardUser, RouterConfig } from '@/api/types'
 import {
   AlertDialog,
@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { ConfigLoadState } from '@/components/app/ConfigLoadState'
 import { Empty } from '@/components/app/Empty'
 import { Field } from '@/components/app/Field'
 import { PageHeader } from '@/components/app/PageHeader'
@@ -51,17 +52,22 @@ function AccountsPanel() {
   const users = usePolling<{ users: DashboardUser[] }>(fetchUsers, 60_000, false, session.expire)
   const [busy, setBusy] = useState(false)
 
-  const act = async (fn: () => Promise<unknown>, done: string) => {
+  const inFlight = useRef(false)
+  const act = async (fn: () => Promise<{ users: DashboardUser[] }>, done: string) => {
+    if (inFlight.current) return false
+    inFlight.current = true
     setBusy(true)
     try {
-      await fn()
-      toast.success(done)
-      await users.refresh()
+      const result = await fn()
+      if (!Array.isArray(result?.users)) throw new Error('Unconfirmed account change')
+      users.replace(result)
+      notifySaved(done)
       return true
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Action failed')
+      notifySaveError(err)
       return false
     } finally {
+      inFlight.current = false
       setBusy(false)
     }
   }
@@ -70,7 +76,7 @@ function AccountsPanel() {
     <Panel
       title="Accounts"
       description="People sign in with e-mail and password. Harnesses keep using the router's API token"
-      actions={<PasswordDialog mode="add" busy={busy} onSubmit={(email, password) => act(() => api.addUser(email, password), `Added ${email}`)} />}
+      actions={<PasswordDialog mode="add" busy={busy} onSubmit={(email, password) => act(() => api.addUser(email, password), 'Account added')} />}
       bodyClassName="p-0 pt-4"
     >
       {!users.data ? (
@@ -113,7 +119,7 @@ function AccountsPanel() {
                           mode="reset"
                           email={user.email}
                           busy={busy}
-                          onSubmit={(email, password) => act(() => api.resetUserPassword(email, password), `New password set for ${email}`)}
+                          onSubmit={(email, password) => act(() => api.resetUserPassword(email, password), 'Temporary password updated')}
                         />
                         <AlertDialog>
                           <AlertDialogTrigger asChild>
@@ -128,7 +134,7 @@ function AccountsPanel() {
                             </AlertDialogHeader>
                             <AlertDialogFooter>
                               <AlertDialogCancel>Cancel</AlertDialogCancel>
-                              <AlertDialogAction onClick={() => void act(() => api.removeUser(user.email), `Removed ${user.email}`)}>Remove</AlertDialogAction>
+                              <AlertDialogAction onClick={() => void act(() => api.removeUser(user.email), 'Account removed')}>Remove</AlertDialogAction>
                             </AlertDialogFooter>
                           </AlertDialogContent>
                         </AlertDialog>
@@ -162,6 +168,7 @@ function PasswordDialog({
   const short = password.length > 0 && password.length < 8
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (busy || password.length < 8 || !email.trim()) return
     if (await onSubmit(email.trim(), password)) {
       setOpen(false)
       setPassword('')
@@ -169,7 +176,7 @@ function PasswordDialog({
     }
   }
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={(next) => { if (!busy) setOpen(next) }}>
       <DialogTrigger asChild>
         {mode === 'add' ? (
           <Button variant="secondary" size="sm">
@@ -189,12 +196,12 @@ function PasswordDialog({
           </DialogHeader>
           {mode === 'add' ? (
             <Field label="E-mail">
-              {(id) => <Input id={id} type="email" autoComplete="off" value={email} onChange={(e) => setEmail(e.target.value)} />}
+              {(id) => <Input id={id} type="email" readOnly={busy} autoComplete="off" value={email} onChange={(e) => setEmail(e.target.value)} />}
             </Field>
           ) : null}
           <Field label="Temporary password" error={short ? 'At least 8 characters' : null}>
             {(id, describedBy) => (
-              <Input id={id} type="password" autoComplete="new-password" aria-describedby={describedBy} value={password} onChange={(e) => setPassword(e.target.value)} />
+              <Input id={id} type="password" readOnly={busy} autoComplete="new-password" aria-describedby={describedBy} value={password} onChange={(e) => setPassword(e.target.value)} />
             )}
           </Field>
           <DialogFooter>
@@ -232,7 +239,7 @@ function HostsPanel() {
       description="DNS names served over HTTPS on 443, such as a Tailscale Serve name. Loopback on this machine always works"
     >
       {!editor.draft ? (
-        <Empty>Loading configuration</Empty>
+        <ConfigLoadState />
       ) : (
         <div className="grid max-w-2xl gap-2">
           {hosts.map((host) => (

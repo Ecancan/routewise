@@ -112,6 +112,15 @@ pub(crate) fn enabled_profile<'a>(cfg: &'a Value, id: &str) -> Option<&'a Value>
     (profile["enabled"] == true).then_some(profile)
 }
 
+pub(super) fn profile_allows(profile: &Value, id: &str) -> bool {
+    match profile.get("active_pool") {
+        None => true,
+        Some(pool) => pool
+            .as_str()
+            .is_some_and(|pool| contains(&profile["pools"][pool]["models"], id)),
+    }
+}
+
 fn contains(list: &Value, id: &str) -> bool {
     list.as_array()
         .is_some_and(|items| items.iter().any(|value| value.as_str() == Some(id)))
@@ -313,39 +322,65 @@ pub(super) fn listing(
     let mut data = Vec::new();
     if accepts("routewise", true, true) {
         data.push(entry("auto", "routewise", true, true, None));
-        if let Some(profiles) = cfg["swarm"]["profiles"].as_object() {
-            let mut ids: Vec<_> = profiles
-                .keys()
-                .filter(|id| enabled_profile(cfg, id).is_some())
-                .collect();
-            ids.sort_unstable();
-            data.extend(
-                ids.into_iter()
-                    .map(|id| entry(id, "routewise", true, true, None)),
-            );
-        }
     }
-    if provider.as_deref() != Some("routewise") {
+    let profiles: BTreeMap<_, _> = cfg["swarm"]["profiles"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|_| provider.as_deref().map_or(true, |p| p == "routewise"))
+        .filter_map(|(id, _)| enabled_profile(cfg, id).map(|profile| (id, profile)))
+        .collect();
+    let show_direct = provider.as_deref() != Some("routewise");
+    if show_direct || !profiles.is_empty() {
         let targets = targets(cfg, key, None);
-        let account = if provider.as_deref().map_or(true, |p| p == "openrouter")
-            && targets.values().any(|m| m.provider == "openrouter")
+        let relevant = |m: &Target| {
+            (show_direct && provider.as_deref().map_or(true, |p| p == m.provider))
+                || profiles.values().any(|p| profile_allows(p, &m.id))
+        };
+        let account = if targets
+            .values()
+            .any(|m| m.provider == "openrouter" && relevant(m))
         {
             openrouter_account(key, req.q1("refresh").as_deref() == Some("1")).ok()
         } else {
             None
         };
-        data.extend(targets.into_values().filter_map(|mut m| {
-            if m.provider == "openrouter" {
-                let row = account
-                    .as_ref()?
-                    .as_array()?
-                    .iter()
-                    .find(|r| openrouter_caps(r, &m))?;
-                narrow_openrouter(row, &mut m);
+        let eligible: Vec<_> = targets
+            .into_values()
+            .filter(relevant)
+            .filter_map(|mut m| {
+                if m.provider == "openrouter" {
+                    let row = account
+                        .as_ref()?
+                        .as_array()?
+                        .iter()
+                        .find(|r| openrouter_caps(r, &m))?;
+                    narrow_openrouter(row, &mut m);
+                }
+                Some(m)
+            })
+            .collect();
+        for (id, profile) in profiles {
+            let mut members = eligible
+                .iter()
+                .filter(|m| {
+                    profile_allows(profile, &m.id) && accepts("routewise", m.tools, m.vision)
+                })
+                .peekable();
+            if members.peek().is_some() {
+                let (tools, vision) =
+                    members.fold((false, false), |(t, v), m| (t || m.tools, v || m.vision));
+                data.push(entry(id, "routewise", tools, vision, None));
             }
-            accepts(&m.provider, m.tools, m.vision)
-                .then(|| entry(&m.id, &m.provider, m.tools, m.vision, m.context))
-        }));
+        }
+        if show_direct {
+            data.extend(
+                eligible
+                    .iter()
+                    .filter(|m| accepts(&m.provider, m.tools, m.vision))
+                    .map(|m| entry(&m.id, &m.provider, m.tools, m.vision, m.context)),
+            );
+        }
     }
     Ok(json!({"object":"list","data":data}))
 }

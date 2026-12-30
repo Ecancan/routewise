@@ -21,7 +21,7 @@ if (!email || !initial || !password || !Number.isInteger(port) || port < 1024 ||
 }
 if (!existsSync(BIN)) throw new Error(`no binary at ${BIN}; run cargo build --locked --offline first`)
 mkdirSync(path.join(REPO_ROOT, 'target'), { recursive: true })
-const home = mkdtempSync(path.join(REPO_ROOT, 'target', 'dashboard-e2e-'))
+const home = mkdtempSync(path.join(REPO_ROOT, 'target', `dashboard-e2e-${port}-`))
 const origin = p => `http://127.0.0.1:${p}`
 const env = {
   HOME: home, HERMES_HOME: home, XDG_CONFIG_HOME: home, ROUTEWISE_ROOT: REPO_ROOT,
@@ -31,13 +31,18 @@ const env = {
 }
 
 let calls = 0
+let lastModel
 const mock = createServer(async (req, res) => {
+  // Do not let idle fixture sockets carry over between desktop and mobile tests.
+  res.setHeader('Connection', 'close')
   if (req.method === 'GET' && req.url === '/calls') return res.end(String(calls))
+  if (req.method === 'GET' && req.url === '/last-model') return res.end(lastModel)
   if (req.method !== 'POST' || req.url !== '/v1/chat/completions') { res.writeHead(404).end(); return }
   calls++
   let text = ''
   for await (const chunk of req) text += chunk
   const { model } = JSON.parse(text)
+  lastModel = model
   res.setHeader('Content-Type', 'application/json')
   res.end(JSON.stringify({ model, choices: [{ message: { role: 'assistant', content: 'loopback DAG result' }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 2, completion_tokens: 3 } }))
@@ -81,10 +86,11 @@ try {
   const cfg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'data', 'routes.example.json'), 'utf8'))
   cfg.matrix_refresh = { max_age_seconds: 0 }
   cfg.fallback_free_only = false
-  cfg.swarm = { catalog: { allow: ['openai-api/e2e-dag'] } }
+  cfg.swarm = { catalog: { allow: ['openai-api/e2e-dag', 'openai-api/e2e-alternate'] } }
   writeFileSync(env.ROUTEWISE_CONFIG, JSON.stringify(cfg))
   writeFileSync(path.join(home, 'capability_matrix.json'), JSON.stringify({ models: [
     { provider: 'openai-api', model: 'e2e-dag', max_usd_per_m: 1, quota_cost: 1 },
+    { provider: 'openai-api', model: 'e2e-alternate', max_usd_per_m: 1, quota_cost: 1 },
   ] }))
 
   start(port + 1)

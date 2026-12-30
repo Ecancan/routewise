@@ -1,8 +1,9 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { RefreshCw } from 'lucide-react'
-import { toast } from 'sonner'
-import { api, ApiError } from '@/api/client'
+
+import { notifySaved, notifySaveError } from '@/lib/save-feedback'
+import { api } from '@/api/client'
 import type { SystemInfo } from '@/api/types'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -23,14 +24,17 @@ export function SystemPage() {
   return (
     <>
       <PageHeader title="System" description="This router instance, its capability matrix and how clients authenticate" />
+      {info && system.error && (
+        <p role="status" className="mb-3 text-sm text-muted-foreground">Could not refresh system details. Reopen System to try again</p>
+      )}
       {!info ? (
         <Panel>
           <Empty>{system.error ?? 'Loading'}</Empty>
         </Panel>
       ) : (
         <div className="grid gap-3 xl:grid-cols-2">
-          <MachinePanel info={info} onSaved={system.refresh} />
-          <MatrixPanel info={info} onChanged={system.refresh} />
+          <MachinePanel info={info} onSaved={system.replace} refresh={system.refresh} />
+          <MatrixPanel info={info} onChanged={(matrix) => system.replace({ ...info, matrix })} />
           <Panel title="Instance" className="xl:col-span-2" bodyClassName="p-0">
             <dl className="grid divide-y">
               <Row label="Host name" value={<span className="font-mono">{info.hostname}</span>} />
@@ -63,21 +67,29 @@ function Row({ label, value }: { label: string; value: ReactNode }) {
   )
 }
 
-function MachinePanel({ info, onSaved }: { info: SystemInfo; onSaved: () => Promise<void> }) {
+function MachinePanel({ info, onSaved, refresh }: { info: SystemInfo; onSaved: (info: SystemInfo) => void; refresh: () => Promise<void> }) {
   const [label, setLabel] = useState(info.machine)
   const [busy, setBusy] = useState(false)
+  const inFlight = useRef(false)
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    const submitted = label.trim()
+    if (inFlight.current || !submitted || submitted === info.machine) return
+    inFlight.current = true
     setBusy(true)
     try {
-      await api.setMachineLabel(label.trim())
-      toast.success('Machine label saved')
-      await onSaved()
+      const result = await api.setMachineLabel(submitted)
+      if (result?.machine !== submitted || !result.matrix) throw new Error('Unconfirmed machine label')
+      onSaved(result)
+      notifySaved('Machine label updated')
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Save failed')
+      notifySaveError(err)
+      return
     } finally {
+      inFlight.current = false
       setBusy(false)
     }
+    void refresh()
   }
   return (
     <Panel title="Machine label" description="Shown on the overview so you can tell routers apart">
@@ -91,18 +103,23 @@ function MachinePanel({ info, onSaved }: { info: SystemInfo; onSaved: () => Prom
   )
 }
 
-function MatrixPanel({ info, onChanged }: { info: SystemInfo; onChanged: () => Promise<void> }) {
+function MatrixPanel({ info, onChanged }: { info: SystemInfo; onChanged: (matrix: SystemInfo['matrix']) => void }) {
   const [busy, setBusy] = useState(false)
+  const inFlight = useRef(false)
   const m = info.matrix
   const rebuild = async () => {
+    if (inFlight.current || m.matrix_refresh_running) return
+    inFlight.current = true
     setBusy(true)
     try {
       const result = await api.refreshMatrix()
-      toast.success(result.started ? 'Rebuild started in the background' : 'A rebuild is already running')
-      await onChanged()
+      if (result?.started !== true) throw new Error('Rebuild was not scheduled')
+      onChanged(result)
+      notifySaved('Capability matrix rebuild scheduled')
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Could not start the rebuild')
+      notifySaveError(err)
     } finally {
+      inFlight.current = false
       setBusy(false)
     }
   }

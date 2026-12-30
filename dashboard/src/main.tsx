@@ -12,12 +12,12 @@ document.documentElement.classList.add('dark')
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <SessionProvider>
-      <ConfigProvider>
-        <TooltipProvider delayDuration={300}>
+      <TooltipProvider delayDuration={300}>
+        <ConfigProvider>
           <App />
-          <Toaster position="bottom-right" />
-        </TooltipProvider>
-      </ConfigProvider>
+        </ConfigProvider>
+        <Toaster position="bottom-right" />
+      </TooltipProvider>
     </SessionProvider>
   </StrictMode>,
 )

@@ -1,0 +1,213 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { toast } from 'sonner'
+import { Toaster } from '@/components/ui/sonner'
+import { ConfigProvider } from '@/state/config'
+import { SessionProvider } from '@/state/session'
+import { useSession } from '@/state/session-context'
+import { AccessPage } from './AccessPage'
+import { AccountPage } from './AccountPage'
+import { IntegrationsPage } from './IntegrationsPage'
+import { PoolPage } from './PoolPage'
+import { RoutingPage } from './RoutingPage'
+import { SystemPage } from './SystemPage'
+import { WorkerPage } from './WorkerPage'
+
+const user = { email: 'operator@example.test', must_change_password: false }
+const config = { routes: {}, decision_model: 'fixture/model', min_confidence: 0.6, allowed_hosts: [], premium_enabled: false, routing_mode: 'subscription_pool' }
+const info = { machine: 'Fixture router', hostname: 'localhost', matrix: {}, session_hours: 8 }
+const integrations = { openrouter: { label: 'OpenRouter', signed_in: true, state: 'key_verified' } }
+const secret = 'fixture-private-message'
+
+function fixture(matrixStarted = true) {
+  let rejectWrite = true
+  let readFails = false
+  const writes: { path: string; body: Record<string, unknown> }[] = []
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    const body = init?.body && JSON.parse(String(init.body))
+    const response = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status })
+    if (body) {
+      writes.push({ path, body })
+      if (rejectWrite) return response({ error: { message: secret } }, 422)
+      if (path === '/api/config') return response({ status: 'updated', config: { ...config, ...body } })
+      if (path === '/api/system') return response({ ...info, machine: body.machine })
+      if (path === '/api/matrix/refresh') return response({ started: matrixStarted, matrix_refresh_running: matrixStarted })
+      if (path === '/api/account/password') return response({ status: 'password_changed', user })
+      if (path === '/api/users') return response({ users: body.action === 'remove' ? [user] : [user, { ...user, email: body.email }] })
+      if (path.endsWith('/verify')) return response({ verified: true })
+      if (path === '/api/integrations/openrouter') return response(body.remove ? { status: 'removed' } : { status: 'saved', verified: true })
+    }
+    if (path === '/api/me') return response(user)
+    if (path === '/api/config') return response(config)
+    if (readFails) return response({ error: { message: secret } }, 503)
+    if (path === '/api/users') return response({ users: [user, { ...user, email: 'other@example.test' }] })
+    if (path === '/api/system') return response(info)
+    if (path === '/api/integrations/status') return response(integrations)
+    return response({}, 404)
+  })
+  vi.stubGlobal('fetch', fetcher)
+  return { writes, allow: () => { rejectWrite = false }, failReads: () => { readFails = true } }
+}
+
+beforeEach(() => {
+  toast.dismiss()
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  window.history.replaceState(null, '', 'http://localhost:3000/')
+})
+afterEach(() => vi.unstubAllGlobals())
+
+function show(Page: React.ComponentType) {
+  function SignedInPage() {
+    return useSession().status === 'signed_in' ? <Page /> : null
+  }
+  render(<SessionProvider><ConfigProvider><SignedInPage /></ConfigProvider><Toaster /></SessionProvider>)
+}
+
+async function outcome(title: string) {
+  const notice = await waitFor(() => {
+    const region = screen.getAllByRole('region', { name: /Notifications/ })
+    expect(region).toHaveLength(1)
+    return within(region[0]).getAllByText(title, { exact: true })
+  })
+  expect(notice).toHaveLength(1)
+  expect(screen.queryByText(secret)).not.toBeInTheDocument()
+}
+
+it.each([
+  { Page: RoutingPage, key: 'premium_enabled', label: 'Premium spending', role: 'switch' },
+  { Page: WorkerPage, key: 'claude_worker', label: 'Worker enabled', role: 'switch' },
+  { Page: PoolPage, key: 'pool', label: 'Matrix file', role: 'textbox' },
+  { Page: AccessPage, key: 'allowed_hosts', label: 'New host name', role: 'textbox' },
+])('$key keeps a failed draft and saves only its section on retry', async ({ Page, key, label, role }) => {
+  const api = fixture()
+  show(Page)
+  const field = await screen.findByRole(role, { name: label })
+  if (role === 'switch') await userEvent.click(field)
+  else await userEvent.type(field, key === 'allowed_hosts' ? 'panel.example.test' : 'fixture.json')
+  if (key === 'allowed_hosts') await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+  const bar = screen.getByRole('region', { name: 'Unsaved changes' })
+  const save = within(bar).getByRole('button', { name: 'Save changes' })
+  await userEvent.click(save)
+  await outcome('Error')
+  expect(bar).toBeInTheDocument()
+  expect(api.writes).toHaveLength(1)
+  expect(api.writes[0].body).toHaveProperty(key)
+  api.allow()
+  await userEvent.click(save)
+  await outcome('Saved')
+  expect(api.writes).toEqual([api.writes[0], api.writes[0]])
+  expect(bar).not.toBeInTheDocument()
+})
+
+it('System confirms one machine label write even when reload fails', async () => {
+  const api = fixture()
+  show(SystemPage)
+  const input = await screen.findByRole('textbox', { name: 'Machine label' })
+  const save = screen.getByRole('button', { name: 'Save' })
+  await userEvent.clear(input)
+  await userEvent.type(input, 'New fixture label')
+  await userEvent.click(save)
+  await outcome('Error')
+  expect(input).toHaveValue('New fixture label')
+  api.allow()
+  api.failReads()
+  const form = input.closest('form')!
+  fireEvent.submit(form)
+  fireEvent.submit(form)
+  await outcome('Saved')
+  expect(await screen.findByText(/could not refresh/i)).toBeInTheDocument()
+  expect(save).toBeDisabled()
+  expect(api.writes).toHaveLength(2)
+})
+
+it('Account retains the password draft on failure and clears it only after confirmation', async () => {
+  const api = fixture()
+  show(AccountPage)
+  const current = await screen.findByLabelText('Current password')
+  const next = screen.getByLabelText('New password', { exact: true })
+  await userEvent.type(current, 'fixture-old')
+  await userEvent.type(next, 'fixture-new')
+  await userEvent.type(screen.getByLabelText('Repeat new password'), 'fixture-new')
+  const save = screen.getByRole('button', { name: 'Change password' })
+  await userEvent.click(save)
+  await outcome('Error')
+  expect(next).toHaveValue('fixture-new')
+  api.allow()
+  await userEvent.click(save)
+  await outcome('Saved')
+  expect(screen.getByLabelText('New password', { exact: true })).toHaveValue('')
+  expect(api.writes).toHaveLength(2)
+})
+
+it('Integrations retains a rejected key and clears it after confirmed retry', async () => {
+  const api = fixture()
+  show(IntegrationsPage)
+  const input = await screen.findByLabelText('Replace API key')
+  await userEvent.type(input, 'fixture-only')
+  const save = screen.getByRole('button', { name: 'Verify and save' })
+  await userEvent.click(save)
+  await outcome('Error')
+  expect(input).toHaveValue('fixture-only')
+  api.allow()
+  api.failReads()
+  await userEvent.click(save)
+  await outcome('Saved')
+  expect(input).toHaveValue('')
+  expect(await screen.findByText(/could not refresh/i)).toBeInTheDocument()
+  expect(api.writes).toHaveLength(2)
+})
+
+it('Access account writes apply the confirmed list and keep a failed dialog draft', async () => {
+  const api = fixture()
+  show(AccessPage)
+  await userEvent.click(await screen.findByRole('button', { name: 'Add account' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await userEvent.type(dialog.getByLabelText('E-mail'), 'new@example.test')
+  await userEvent.type(dialog.getByLabelText('Temporary password'), 'fixture-draft')
+  await userEvent.click(dialog.getByRole('button', { name: 'Add account' }))
+  await outcome('Error')
+  expect(dialog.getByLabelText('Temporary password')).toHaveValue('fixture-draft')
+  api.allow()
+  api.failReads()
+  await userEvent.click(dialog.getByRole('button', { name: 'Add account' }))
+  await outcome('Saved')
+  expect(await screen.findByText('new@example.test')).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Set password' }))
+  const reset = within(screen.getByRole('dialog'))
+  await userEvent.type(reset.getByLabelText('Temporary password'), 'fixture-reset')
+  await userEvent.click(reset.getByRole('button', { name: 'Set password' }))
+  await screen.findByText('Temporary password updated')
+  await userEvent.click(screen.getByRole('button', { name: 'Remove' }))
+  await userEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove' }))
+  await screen.findByText('Account removed')
+  expect(screen.queryByText('new@example.test')).not.toBeInTheDocument()
+  expect(api.writes.map(({ body }) => body.action)).toEqual(['add', 'add', 'reset_password', 'remove'])
+})
+
+it.each([true, false])('System matrix: only a confirmed schedule is Saved (started=%s)', async (started) => {
+  const api = fixture(started)
+  show(SystemPage)
+  api.allow()
+  const button = await screen.findByRole('button', { name: 'Rebuild now' })
+  await userEvent.click(button)
+  await outcome(started ? 'Saved' : 'Error')
+  expect(api.writes).toEqual([{ path: '/api/matrix/refresh', body: {} }])
+  if (started) expect(button).toBeDisabled()
+  else expect(screen.queryByText('Saved')).not.toBeInTheDocument()
+})
+
+it('Integrations verification is not Saved; confirmed removal uses the shared toast', async () => {
+  const api = fixture()
+  show(IntegrationsPage)
+  api.allow()
+  await userEvent.click(await screen.findByRole('button', { name: 'Verify current key' }))
+  await screen.findByText('OpenRouter accepted the key')
+  expect(screen.queryByText('Saved')).not.toBeInTheDocument()
+  api.failReads()
+  await userEvent.click(screen.getByRole('button', { name: 'Remove key' }))
+  await userEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove' }))
+  await outcome('Saved')
+  expect(screen.queryByRole('button', { name: 'Remove key' })).not.toBeInTheDocument()
+  expect(api.writes).toHaveLength(2)
+})

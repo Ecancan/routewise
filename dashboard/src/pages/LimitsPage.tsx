@@ -1,3 +1,4 @@
+import { useSession } from '@/state/session-context'
 import { useCallback } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { api } from '@/api/client'
@@ -13,6 +14,7 @@ import { cn } from '@/lib/utils'
 import { usePolling } from '@/state/usePolling'
 
 export function LimitsPage() {
+  const { user } = useSession()
   const fetchLimits = useCallback(() => api.limits(), [])
   const limits = usePolling<LimitsResponse>(fetchLimits, 300_000, false)
   const entries = Object.entries(limits.data ?? {}).filter(([, windows]) => windows && windows.length > 0)
@@ -22,11 +24,11 @@ export function LimitsPage() {
       <PageHeader
         title="Limits"
         description="Usage windows each subscription reports right now. The pool steers away from a plan as it nears its limit"
-        actions={
+        actions={user?.must_change_password === false ? (
           <Button variant="secondary" size="sm" onClick={() => void api.limits({ refresh: true }).then(() => limits.refresh()).catch(() => limits.refresh())}>
-            <RefreshCw className="mr-1 h-3 w-3" /> Yenile
+            <RefreshCw className="mr-1 h-3 w-3" /> Refresh
           </Button>
-        }
+        ) : undefined}
       />
       {limits.loading ? (
         <Panel>

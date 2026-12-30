@@ -7,7 +7,9 @@ keywords: [self-hosted llm router, openai compatible proxy, codex subscription, 
 # Self-Hosted LLM Router Setup: Codex, Claude Code and OpenCode Go Subscriptions Behind One Endpoint
 
 **Routewise** is a self-hosted, OpenAI-compatible LLM router. Your coding agents (Hermes Agent, OpenCode, or any
-OpenAI-compatible client) see a single model called `auto`. For every new prompt, Routewise classifies the
+OpenAI-compatible client) can use the legacy `auto` model. Authenticated model discovery may also list
+enabled profiles and eligible direct `provider/model` targets; see [model discovery and direct chat](../swarm-catalog.md).
+For every new prompt sent to `auto`, Routewise classifies the
 task and sends it to the best available **subscription** you already pay for — ChatGPT **Codex**,
 **Claude Code** or **OpenCode Go** — and falls back to **OpenRouter** (including free models) when a
 subscription is rate-limited or unavailable.
@@ -470,8 +472,13 @@ Also confirm from Hermes: `hermes chat -m routewise -q 'Reply exactly OK' -Q`.
 ## FAQ
 
 **Is this an OpenAI-compatible proxy?**
-Yes. Routewise serves `/v1/chat/completions` (streaming and tool calls) and `/v1/models` with a single
-model, `auto`. Any OpenAI-compatible client can use it.
+Yes. Routewise serves `/v1/chat/completions` (streaming and tool calls) and authenticated `/v1/models`.
+Send the Routewise client bearer; anonymous model discovery returns `401`. The unfiltered list always includes
+legacy `auto` and may include enabled `auto-*` profiles and eligible direct `provider/model` IDs,
+subject to the effective capability matrix, readiness and catalog policy. The `?provider=openrouter`
+filter excludes `auto` and all profiles. Visibility is not a lasting
+entitlement. `auto` uses legacy automatic routing; an exact advertised direct ID selects that
+provider/model for one attempt and does not fall back. See [model discovery and direct chat](../swarm-catalog.md).
 
 **Can I use my Claude subscription as a normal model through the router?**
 No. Routewise does not reuse Claude subscription credentials as an API. It runs the official Claude Code

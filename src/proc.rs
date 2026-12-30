@@ -171,6 +171,15 @@ fn deadline_bounds_slow_callback() {
 /// `stdin` is written as in `run`.
 pub fn run_live(
     spec: Spec<'_>,
+    on_line: impl FnMut(&str, Instant) + Send + 'static,
+) -> Result<Output, RunError> {
+    run_live_with_deadline(spec, None, on_line)
+}
+
+/// Also cap the subprocess by a caller's already-running time budget.
+pub fn run_live_with_deadline(
+    spec: Spec<'_>,
+    latest: Option<Instant>,
     mut on_line: impl FnMut(&str, Instant) + Send + 'static,
 ) -> Result<Output, RunError> {
     let mut cmd = Command::new(spec.program);
@@ -190,7 +199,14 @@ pub fn run_live(
         cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
     cmd.process_group(0);
-    let deadline = Instant::now() + spec.timeout;
+    let now = Instant::now();
+    let mut deadline = now + spec.timeout;
+    if let Some(latest) = latest {
+        deadline = deadline.min(latest);
+        if now >= deadline {
+            return Err(RunError::Timeout);
+        }
+    }
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
     if let (Some(input), Some(mut pipe)) = (spec.stdin, child.stdin.take()) {
         thread::spawn(move || {

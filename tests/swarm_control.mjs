@@ -43,32 +43,37 @@ test('signed-in Swarm browser flow persists edits and purges private content', {
   await signIn()
   const button = name => page.getByRole('button', { name, exact: true })
   await page.getByLabel('Enable direct catalog').check()
-  await button('Save catalog').click()
-  await expect(page.getByRole('status')).toHaveText('Saved')
-  await page.getByLabel('auto-fast', { exact: true }).check()
-  await button('Save profiles').click()
-  await expect(page.getByRole('status')).toHaveText('Saved')
+  async function save(label) {
+    const written = page.waitForResponse(r => r.url().includes('/api/swarm/') && r.request().method() === 'PUT')
+    await button(label).click()
+    assert.equal((await written).ok(), true)
+    await expect(page.getByRole('region', { name: /Notifications/ }).getByText('Saved', { exact: true }).last()).toBeVisible()
+  }
+  await save('Save catalog')
+  await page.getByLabel('Enable auto-fast', { exact: true }).check()
+  await save('Save profiles')
   await page.getByRole('button', { name: 'Agents', exact: true }).click()
   await page.getByLabel('Agent ID').fill('helper')
-  await page.getByLabel('Requested model').fill('auto-fast')
-  await page.getByLabel('Rule text').fill('synthetic-private-rule')
+  await page.getByLabel('Assigned model').fill('auto-fast')
+  await page.getByRole('textbox', { name: 'Rule text' }).fill('synthetic-private-rule')
   await page.getByRole('button', { name: 'Save agent' }).click()
-  await expect(page.getByText('Version 1', { exact: true })).toBeVisible()
+  await page.getByText(/^Rule history/).click()
+  await expect(page.getByText('Version 1 · Current', { exact: true })).toBeVisible()
   await restart()
   await page.reload()
   await signIn()
   await page.getByRole('button', { name: 'Agents', exact: true }).click()
   await page.getByRole('button', { name: 'helper', exact: true }).click()
-  await expect(page.getByLabel('Rule text')).toHaveValue('synthetic-private-rule')
-  await page.getByLabel('Rule text').fill('synthetic-private-rule-2')
+  await expect(page.getByRole('textbox', { name: 'Rule text' })).toHaveValue('synthetic-private-rule')
+  await page.getByRole('textbox', { name: 'Rule text' }).fill('synthetic-private-rule-2')
   await page.getByRole('button', { name: 'Save agent' }).click()
-  await expect(page.getByText('Version 2', { exact: true })).toBeVisible()
+  await page.getByText(/^Rule history/).click()
+  await expect(page.getByText('Version 2 · Current', { exact: true })).toBeVisible()
   await button('Models').click()
   await expect(page.getByText('helper (worker)', { exact: true })).toBeVisible()
   await button('Scheduler').click()
   await page.getByLabel('Maximum queue length').fill('9')
-  await button('Save scheduler').click()
-  await expect(page.getByRole('status')).toHaveText('Saved')
+  await save('Save scheduler')
   await button('Orchestrations').click()
   await page.getByLabel('Orchestration ID').fill('job')
   await button('Add node').click()
@@ -78,17 +83,17 @@ test('signed-in Swarm browser flow persists edits and purges private content', {
   await expect(button('Start run')).toBeVisible()
   await button('Clients').click()
   await page.getByLabel('Client ID').fill('fixture-runner')
-  await page.getByLabel('Client integration').selectOption('opencode')
+  await page.getByRole('combobox', { name: 'Client integration' }).selectOption('opencode')
   await page.getByLabel('Client enabled').check()
   await page.getByLabel('helper', { exact: true }).check()
   await page.getByLabel('job', { exact: true }).check()
-  await button('Save client').click()
-  await expect(page.getByRole('status')).toHaveText('Saved')
+  await save('Save client')
   await page.reload()
   await button('Clients').click()
   await button('fixture-runner').click()
-  await expect(page.getByLabel('Client integration')).toHaveValue('opencode')
-  await expect(page.getByText('node integrations/swarm/client.mjs sync opencode', { exact: true })).toBeVisible()
+  await expect(page.getByRole('combobox', { name: 'Client integration' })).toHaveValue('opencode')
+  await page.getByText('Client setup instructions').filter({ visible: true }).click()
+  await expect(page.getByText('node integrations/swarm/client.mjs sync opencode', { exact: true }).filter({ visible: true })).toBeVisible()
   await button('Orchestrations').click()
   await button('job').click()
   await expect(page.getByRole('combobox', { name: 'Dependent', exact: true })).toHaveValue('node-2')
@@ -99,6 +104,7 @@ test('signed-in Swarm browser flow persists edits and purges private content', {
   await expect(first.getByRole('heading')).toHaveText('node-1 · running', { timeout: 10000 })
   await second.getByLabel('Priority for node-2').fill('80')
   await second.getByRole('button', { name: 'Set priority' }).click()
+  await second.getByText('Task details', { exact: true }).click()
   await expect(second.getByText(/Priority 80/)).toBeVisible()
   await until(() => calls.length === 1)
   calls[0].finish('first result')
@@ -106,15 +112,16 @@ test('signed-in Swarm browser flow persists edits and purges private content', {
   assert.deepEqual(JSON.parse(calls[1].body.messages[1].content).dependencies, { 'node-1': 'first result' })
   calls[1].finish('last result')
   await expect(page.getByRole('heading', { name: 'job · complete' })).toBeVisible()
-  await expect(second.getByText(/Requested: auto-fast · Actual: .+/)).toBeVisible()
+  await expect(second.locator('dd').first()).toHaveText('auto-fast')
+  await expect(second.locator('dd').last()).toHaveText(calls[1].body.model)
   await expect(second.getByText(/5 tokens/)).toBeVisible()
-  await expect(page.getByText(/Requested: auto-fast · worker/).first()).toBeAttached()
+  await expect(page.getByText(/worker · Rule v.* · Depth .* · Client/).first()).toBeAttached()
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.getByRole('button', { name: email }).click()
   await page.getByRole('menuitem', { name: 'Sign out' }).click()
   await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible()
-  await expect(page.getByLabel('Rule text')).toHaveCount(0)
+  await expect(page.getByRole('textbox', { name: 'Rule text' })).toHaveCount(0)
   await expect(page.getByText('last result')).toHaveCount(0)
   assert.equal(await page.evaluate(async () => (await fetch('/api/swarm')).status), 401)
   assert.equal(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('synthetic-private-rule')), false)
@@ -190,6 +197,10 @@ case "$1" in
   -p) ;;
   *) exit 1 ;;
 esac
+if [ "$2" = 'Reply OK' ]; then
+  echo '{"type":"result","is_error":false,"result":"OK"}'
+  exit 0
+fi
 /bin/cat >/dev/null
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Read","input":{"path":"fixture-private-arg"}}]}}'
 for i in $(/usr/bin/seq 1 200); do
@@ -425,13 +436,54 @@ test('owned CRUD, version history, DAG checks and atomic persistent config', asy
     { catalog: {}, profiles: {}, agents: {}, orchestrations: {}, scheduler: {}, clients: {} })
 })
 
+test('only the administrator can persist named profile pools', async t => {
+  const { req, login, change, bearer, path, restart } = await fixture(t)
+  let headers = await login(email)
+  await change(headers)
+  const profiles = {
+    'auto-fast': { enabled: true, active_pool: 'focus', pools: {
+      focus: { name: 'Private fixture pool', models: ['openrouter/vendor/model:free'] },
+    } },
+    'auto-quality': { enabled: true },
+  }
+  const route = '/api/swarm/profiles'
+  const put = (headers, status) => req(route, status, { method: 'PUT', headers, body: profiles })
+  await put(bearer, 401)
+  await put(headers, 200)
+  await req('/api/users', 200, { method: 'POST', headers, body: { action: 'add', email: other, password } })
+  const foreign = await login(other)
+  await change(foreign)
+  await put(foreign, 403)
+  for (const invalid of [
+    { active_pool: 'absent' }, { active_pool: null }, { active_pool: 'default' },
+    { active_pool: undefined, pools: { default: profiles['auto-fast'].pools.focus } },
+    ...[
+      { name: ' ', models: ['openai-api/a'] }, { name: 'a'.repeat(121), models: ['openai-api/a'] },
+      { name: 'Empty', models: [] }, { name: 'Broken', models: ['auto'] },
+      { name: 'Duplicate', models: ['openai-api/a', 'openai-api/a'] },
+      { name: 'Unknown field', models: ['openai-api/a'], private: true },
+    ].map(focus => ({ pools: { focus } })),
+    ...['bad slug', 'ç', 'a'.repeat(49)].map(id => ({ active_pool: id, pools: { [id]: profiles['auto-fast'].pools.focus } })),
+    { pools: Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`p${i}`, profiles['auto-fast'].pools.focus])) },
+    { pools: { focus: { name: 'Too many', models: Array.from({ length: 2049 }, (_, i) => `openai-api/m${i}`) } } },
+  ]) await req(route, 400, { method: 'PUT', headers, body: { ...profiles, 'auto-fast': { ...profiles['auto-fast'], ...invalid } } })
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).swarm.profiles, profiles)
+  assert.equal((await req('/api/config', 200, { headers })).data.config?.swarm, undefined)
+  for (const path of ['/api/stats', '/api/activity/summary', '/api/limits']) {
+    assert.doesNotMatch(JSON.stringify((await req(path, 200)).data), /Private fixture pool|vendor\/model:free/)
+  }
+  await restart()
+  headers = await login(email, changed)
+  assert.deepEqual((await req(route, 200, { headers })).data, profiles)
+})
+
 async function dagUpstream(t) {
   const calls = []
   const server = upstream(async (req, res) => {
     let text = ''
     for await (const chunk of req) text += chunk
     const body = JSON.parse(text)
-    calls.push({ body, finish(content) {
+    calls.push({ body, fail() { res.writeHead(429).end('{}') }, finish(content) {
       res.setHeader('Content-Type', 'application/json')
       res.end(JSON.stringify({ model: body.model, choices: [{message: {role:'assistant', content}, finish_reason:'stop'}], usage:{prompt_tokens:2,completion_tokens:3} }))
     } })
@@ -466,6 +518,29 @@ async function until(predicate) {
   }
   assert.fail('DAG transition timed out')
 }
+test('DAG profile failures never fall back outside the active pool', async t => {
+  const { put, get, start, calls } = await dag(t)
+  const model = 'auto-fast'
+  const pools = { preferred: { name: 'Private DAG pool', models: ['openai-api/b'] } }
+  await put('profiles', { [model]: { enabled: true, pools, active_pool: 'preferred' } })
+  await put('agents/profile', { role: 'worker', model, rule: 'Private DAG rule' }, 201)
+  await put('orchestrations/job', { nodes: { only: 'profile' }, edges: [] })
+  await put('runs/demo', start, 201)
+  await until(() => calls.length === 1)
+  assert.equal(calls[0].body.model, 'b')
+  calls[0].fail()
+  await until(async () => (await get()).status === 'failed')
+  assert.deepEqual(calls.map(c => c.body.model), ['b'])
+
+  await put('catalog', { allow: ['openai-api/a', 'openai-api/b'], deny: ['openai-api/b'] })
+  await put('runs/empty', start, 201)
+  await until(async () => (await get('runs/empty')).status === 'failed')
+  const node = (await get('runs/empty')).nodes.only
+  assert.equal(node.error, 'No eligible models in active profile pool')
+  assert.equal(node.event_id, null)
+  assert.equal(calls.length, 1)
+})
+
 test('DAG runs real isolated children, pins rules and aggregates only terminal outputs', async t => {
   const {put,get,req,bearer,start,calls,reboot} = await dag(t)
   await req('/api/swarm/runs',401,{headers:bearer})

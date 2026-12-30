@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { Activity, useEffect, useRef, useState } from 'react'
 import { ApiError } from '@/api/client'
 import { swarmApi } from '@/api/swarm'
 import type { Options, Swarm } from '@/api/swarm'
 import { Button } from '@/components/ui/button'
 import { PageHeader } from '@/components/app/PageHeader'
+import { notifySaved, notifySaveError } from '@/lib/save-feedback'
 import { useSession } from '@/state/session-context'
 import { AgentEditor, ClientEditor, GraphEditor, ModelEditor, SchedulerEditor } from './swarm/Editors'
 import { LiveRuns } from './swarm/LiveRuns'
@@ -30,9 +31,19 @@ function Workspace() {
   const [selectedRun, setSelectedRun] = useState('')
   const scope = useRef<AbortController>(null)
   const locked = useRef(false)
+  const ready = useRef(false)
   async function load(signal: AbortSignal) {
-    const [next, opts] = await Promise.all([swarmApi.get<Swarm>('', signal), swarmApi.get<Options>('options', signal)])
-    if (!signal.aborted) { setSwarm(next); setOptions(opts) }
+    try {
+      const [next, opts] = await Promise.all([swarmApi.get<Swarm>('', signal), swarmApi.get<Options>('options', signal)])
+      if (!signal.aborted) { ready.current = true; setSwarm(next); setOptions(opts) }
+    } catch (err) {
+      if (signal.aborted) return
+      // Drop locally initialized drafts as well as the stale snapshot.
+      ready.current = false
+      setSwarm(undefined); setOptions(undefined)
+      if (err instanceof ApiError && err.status === 401) throw err
+      throw new Error(`Could not refresh Swarm: ${err instanceof Error ? err.message : 'Request failed'}`, { cause: err })
+    }
   }
   useEffect(() => {
     const controller = new AbortController()
@@ -44,11 +55,12 @@ function Workspace() {
     })
     return () => controller.abort()
   }, [expire])
-  const act: Act = async (operation, success) => {
+  const run = async (operation: Operation, success?: string) => {
     const signal = scope.current?.signal
     if (!signal || signal.aborted || locked.current) return
     locked.current = true
-    setBusy(true); setError(''); setStatus('')
+    setBusy(true); setError('')
+    setStatus('')
     try {
       await operation(signal)
       if (!signal.aborted && success) setStatus(success)
@@ -61,32 +73,45 @@ function Workspace() {
       if (!signal.aborted) setBusy(false)
     }
   }
-  const save = (path: string, body: unknown, after?: () => void) => act(async signal => {
-    await swarmApi.put(path, body, signal)
+  const act: Act = async (operation, success) => {
+    if (ready.current) await run(operation, success)
+  }
+  const mutate = (write: Operation, description?: string, after?: () => void) => act(async signal => {
+    try {
+      await write(signal)
+    } catch (err) {
+      if (signal.aborted) return
+      notifySaveError(err)
+      if (err instanceof ApiError && err.status === 401) expire()
+      return
+    }
+    if (signal.aborted) return
+    notifySaved(description)
     await load(signal)
     if (!signal.aborted) after?.()
-  }, 'Saved')
-  const remove = (path: string, after?: () => void) => act(async signal => {
-    await swarmApi.remove(path, signal)
-    await load(signal)
-    if (!signal.aborted) after?.()
-  }, 'Removed or reset')
+  })
+  const save = (path: string, body: unknown, after?: () => void) =>
+    mutate(async signal => { await swarmApi.put(path, body, signal) }, undefined, after)
+  const remove = (path: string, after?: () => void) =>
+    mutate(async signal => { await swarmApi.remove(path, signal) }, 'Removed or reset', after)
   const editor = { save, remove, busy }
 
-  return <div className="min-w-0 space-y-5">
-    <PageHeader title="Swarm" description="Manage model visibility, agent rules and orchestration. Track actual execution separately from configured assignments." />
-    {swarm && options && <nav aria-label="Swarm sections" className="flex flex-wrap gap-2">
-      {views.map(name => <Button key={name} size="sm" variant={view === name ? 'secondary' : 'ghost'} aria-pressed={view === name} disabled={busy} onClick={() => { setView(name); setError(''); setStatus('') }}>{name}</Button>)}
+  return <div className="min-w-0 space-y-4">
+    <PageHeader title="Swarm" description="Choose which models clients can request, assign agents to tasks, and see what actually ran." />
+    {swarm && options && <nav aria-label="Swarm sections" className="flex flex-wrap gap-1 border-b pb-2">
+      {views.map(name => <Button key={name} size="sm" className="h-10 sm:h-8" variant={view === name ? 'secondary' : 'ghost'} aria-pressed={view === name} disabled={busy} onClick={() => { setView(name); setError(''); setStatus('') }}>{name}</Button>)}
     </nav>}
     {error && <p role="alert" className="rounded-md border p-3 text-sm text-destructive">{error}</p>}
     {status && <p role="status" className="text-sm text-muted-foreground">{status}</p>}
-    {!swarm || !options ? (error ? <Button disabled={busy} onClick={() => void act(load)}>Reload Swarm</Button> : <p role="status">Loading Swarm…</p>) : <>
-      {view === 'Models' && <ModelEditor {...editor} swarm={swarm} options={options} />}
-      {view === 'Agents' && <AgentEditor {...editor} swarm={swarm} models={options.models} />}
-      {view === 'Clients' && <ClientEditor {...editor} swarm={swarm} />}
-      {view === 'Orchestrations' && <GraphEditor {...editor} swarm={swarm} act={act} onRun={id => { setSelectedRun(id); setView('Live runs') }} />}
+    {!swarm || !options ? (error || busy ? <Button disabled={busy} onClick={() => void run(load)}>Reload Swarm</Button> : <div className="space-y-3 rounded-lg border bg-card p-4 sm:p-5"><p role="status" className="text-sm text-muted-foreground">Loading Swarm…</p><div aria-hidden="true" className="h-9 max-w-md rounded-md bg-muted" /></div>) : <>
+      {/* Keep editor drafts in memory while another section is visible. Live polling still unmounts. */}
+      <Activity mode={view === 'Models' ? 'visible' : 'hidden'}><ModelEditor {...editor} swarm={swarm} options={options} /></Activity>
+      <Activity mode={view === 'Agents' ? 'visible' : 'hidden'}><AgentEditor {...editor} swarm={swarm} models={options.models} /></Activity>
+      <Activity mode={view === 'Clients' ? 'visible' : 'hidden'}><ClientEditor {...editor} swarm={swarm} /></Activity>
+      <Activity mode={view === 'Orchestrations' ? 'visible' : 'hidden'}><GraphEditor {...editor} swarm={swarm} act={act} onRun={id => { setSelectedRun(id); setView('Live runs') }} /></Activity>
+
       {view === 'Live runs' && <LiveRuns agents={swarm.agents} selected={selectedRun} select={setSelectedRun} act={act} busy={busy} />}
-      {view === 'Scheduler' && <SchedulerEditor {...editor} value={swarm.scheduler} administrator={options.administrator} />}
+      <Activity mode={view === 'Scheduler' ? 'visible' : 'hidden'}><SchedulerEditor {...editor} value={swarm.scheduler} administrator={options.administrator} /></Activity>
     </>}
   </div>
 }

@@ -59,7 +59,7 @@ export function MatrixPage() {
       if (sort.key === 'model') return m.model.toLowerCase()
       if (sort.key === 'cost') return m.blended_usd_per_m ?? Number.POSITIVE_INFINITY
       if (sort.key === 'burn') return m.quota_cost ?? Number.POSITIVE_INFINITY
-      return m.quality[sort.key] ?? -1
+      return m.quality?.[sort.key] ?? -1
     }
     return models
       .filter((m) => provider === 'all' || m.provider === provider)
@@ -153,7 +153,7 @@ export function MatrixPage() {
                         <div className="text-[12px] text-muted-foreground">{label(m.provider)}</div>
                       </TableCell>
                       {workloads.map((w) => (
-                        <ScoreCell key={w} value={m.quality[w]} estimated={m.imputed?.includes(w) ?? false} active={sort.key === w} />
+                        <ScoreCell key={w} value={m.quality?.[w]} estimated={m.imputed?.includes(w) ?? false} active={sort.key === w} />
                       ))}
                       <TableCell className="text-right font-mono text-[13px] tabular">
                         <Price model={m} />
@@ -207,7 +207,7 @@ export function MatrixPage() {
                 </TableHeader>
                 <TableBody>
                   {workloads.map((w) => {
-                    const b = data?.benchmarks[w]
+                    const b = data?.benchmarks?.[w]
                     const src = b ? parseSource(b.source) : null
                     return (
                       <TableRow key={w}>

@@ -4,12 +4,13 @@ import type { DashboardUser } from '@/api/types'
 export type AuthStatus = 'checking' | 'signed_out' | 'signed_in'
 
 interface SessionValue {
+  generation: number
   status: AuthStatus
   user: DashboardUser | null
   signIn: (email: string, password: string) => Promise<void>
   signOut: () => Promise<void>
   setUser: (user: DashboardUser) => void
-  /** Called by any request that got a 401 so the UI falls back to the sign-in screen. */
+  /** Fallback for existing account-only request handlers. */
   expire: () => void
 }
 

@@ -3,11 +3,18 @@
 Open **Routing → Swarm** (`/dashboard#/swarm`) with a signed-in account that has changed its initial password. The panel uses the account session cookie, not an inference bearer. Catalog, profiles, and scheduler policy are readable by signed-in accounts and editable by the instance administrator. Agents, client grants, graphs, run snapshots, and events are account-scoped.
 
 - **Models:** Set direct catalog visibility, an optional allowlist, a denylist, and the seven Auto profiles. The reverse assignment list shows which agent templates request each ID. Matrix suggestions are not live entitlements. Legacy `auto` remains separately available; a scoped agent requesting `auto` uses its role policy.
+
 - **Agents:** Set role and requested model; edit plain text or Markdown source. A changed rule appends a version. Load an older version as draft and save to restore it as a new version. No HTML from a rule is rendered.
 - **Clients:** Enable a registered client, change its agent and orchestration grants, and choose an optional integration type to see the matching setup command. This does not create or reveal credentials, sync or install software, or authorize panel run control. See [client setup](swarm-clients.md) and [Swarm control API](swarm-control-api.md).
 - **Orchestrations:** Create or edit nodes and prerequisite edges. Save before starting a run; the launch form uses the saved definition. If start is uncertain, retry the identical request or check its run ID before starting again. Do not put secrets in inputs or rules.
 - **Live runs:** See the execution tree with every dependency listed, selected versus actual model, pinned rule, admission timing, and recorded usage/cost. Change priority or reassign only queued nodes. Cancellation does not recall dispatched requests. DAG nodes use a single attempt with no automatic retry; a restart interrupts unfinished runs rather than replaying them. See [Panel DAG runs](swarm-runs.md).
 - **Scheduler:** Set queue, concurrency, budget and provider limits. Changes take effect on router restart. The administrator sees aggregate live admission counters and cooldowns. These are not vendor subscription balances; missing costs are unreported, not zero.
+
+## Manage an Auto profile pool
+
+In **Swarm → Models → Auto profiles**, select a profile. **New pool** starts an empty draft; **Customize default** copies the panel's current model suggestions into a new draft without changing the active pool. Name the pool and search for full model IDs to add or remove. Select it under **Draft active pool**, enable the profile if clients should be able to request it, then select **Save profiles**. **Saved active pool** shows the persisted name and member count after saving. Each of the seven profiles has its own pools and active selection.
+
+Use **Use dynamic default** and save to return to all models eligible at request time. Deleting the active pool and saving does the same. Membership never grants provider access or overrides visibility or request requirements. If no member is eligible, the request fails rather than selecting a model outside the pool. Signed-in non-admin accounts can inspect policy but cannot save changes.
 
 ## Isolated verification
 
@@ -20,3 +27,10 @@ ROUTEWISE_BROWSER=/path/to/chromium node --test tests/swarm_control.mjs tests/st
 ```
 
 The browser test boots the real dashboard and Rust server against a disposable config, synthetic account, and loopback-only mock upstream. Without `ROUTEWISE_BROWSER` the browser test is skipped; the same command still runs the API tests. It does not use production accounts, credentials, or providers.
+
+With Node 26, the built Rust binary and local Chrome, verify the dashboard build, persisted pool, and selected upstream on both viewports:
+
+```sh
+export ROUTEWISE_BIN="$PWD/target/debug/routewise"
+(cd dashboard && E2E_BROWSER_CHANNEL=chrome node node_modules/@playwright/test/cli.js test swarm-profile-runtime)
+```
