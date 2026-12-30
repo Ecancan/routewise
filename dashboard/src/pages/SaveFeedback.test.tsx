@@ -148,6 +148,21 @@ it('Account retains the password draft on failure and clears it only after confi
   expect(api.writes).toHaveLength(2)
 })
 
+it('edits the stored key mode without re-entering or returning the secret', async () => {
+  const api = fixture()
+  api.allow()
+  show(IntegrationsPage)
+  const table = await screen.findByRole('table', { name: 'Provider API keys' })
+  await userEvent.click(within(table).getByRole('button', { name: 'Edit' }))
+  expect(screen.getByLabelText('Replace API key')).toHaveValue('')
+  await userEvent.click(screen.getByLabelText('Use this key for usage only'))
+  api.failReads()
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await outcome('Saved')
+  expect(api.writes).toEqual([{ path: '/api/integrations/openrouter', body: { usage_only: true } }])
+  expect(within(table).getByText('Usage only')).toBeVisible()
+})
+
 it.each(['save', 'remove'])('preserves a newer Claude disconnect during provider %s when refresh fails', async (action) => {
   const api = fixture()
   api.allow()
@@ -168,6 +183,7 @@ it.each(['save', 'remove'])('preserves a newer Claude disconnect during provider
   await screen.findByText('Claude Code')
   expect(screen.queryByText('Set up a Claude subscription')).not.toBeInTheDocument()
   if (action === 'save') {
+    await userEvent.click(screen.getByRole('button', { name: 'Edit' }))
     await userEvent.type(screen.getByLabelText('Replace API key'), 'fixture-only')
     await userEvent.click(screen.getByRole('button', { name: 'Verify and save' }))
   } else {
@@ -187,6 +203,7 @@ it.each(['save', 'remove'])('preserves a newer Claude disconnect during provider
 it('Integrations retains a rejected key and clears it after confirmed retry', async () => {
   const api = fixture()
   show(IntegrationsPage)
+  await userEvent.click(await screen.findByRole('button', { name: 'Edit' }))
   const input = await screen.findByLabelText('Replace API key')
   await userEvent.type(input, 'fixture-only')
   const save = screen.getByRole('button', { name: 'Verify and save' })
@@ -197,7 +214,7 @@ it('Integrations retains a rejected key and clears it after confirmed retry', as
   api.failReads()
   await userEvent.click(save)
   await outcome('Saved')
-  expect(input).toHaveValue('')
+  expect(screen.queryByLabelText('Replace API key')).not.toBeInTheDocument()
   expect(await screen.findByText(/could not refresh/i)).toBeInTheDocument()
   expect(api.writes).toHaveLength(2)
 })

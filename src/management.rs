@@ -184,7 +184,7 @@ fn re(p: &str) -> Regex {
 
 /// Per-provider sign-in state. CLI text, account identifiers and tokens never leave here.
 pub fn status(app: &App) -> Value {
-    let key = app.key();
+    let key = credentials::snapshot(Api::OpenRouter).key;
     let verified_at = if key.is_empty() {
         0.0
     } else {
@@ -230,7 +230,7 @@ pub fn status(app: &App) -> Value {
 
 /// Dashboard card for a key-based provider; the key itself never leaves `credentials`.
 fn api_entry(api: Api, note: &str) -> Value {
-    let (key, source) = credentials::resolve(api);
+    let credentials::Snapshot { key, source, .. } = credentials::snapshot(api);
     json!({"label": api.label(), "access_mode": "api",
            "state": if key.is_empty() { "missing" } else { "configured" },
            "signed_in": !key.is_empty(), "source": source.label(), "note": note})
@@ -344,6 +344,13 @@ pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
             "/api/system" => sink.send_json(200, &system_info(app)),
             "/api/integrations/status" => {
                 let mut data = status(app);
+                for api in Api::ALL {
+                    let state = credentials::snapshot(api);
+                    let entry = &mut data[api.provider()];
+                    entry["key_present"] = json!(!state.key.is_empty());
+                    entry["usage_only"] = json!(state.usage_only);
+                    entry["key_revision"] = json!(state.revision);
+                }
                 data["opencode-go"]["manage_key"] = json!(session_user(app, req).is_some_and(|user| user == users::administrator_email() && ready_account(&user)));
                 if data["opencode-go"]["manage_key"] == true {
                     let (key, revision) = go::key_snapshot();
@@ -722,59 +729,53 @@ pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Fai
             clear_cache(app);
             sink.send_json(200, &json!({"status": if key.is_some() { "saved" } else { "removed" }}));
         }
-        "/api/integrations/openrouter" => {
-            if util::get(body, "remove") == &Value::Bool(true) {
-                let _g = app.lock.lock();
-                credentials::remove(Api::OpenRouter).map_err(io_failure)?;
-                if let Ok(mut k) = app.key.write() {
-                    k.clear();
-                }
-                clear_cache(app);
-                sink.send_json(200, &json!({"status": "removed", "note": "Runtime key disabled; external environment unchanged."}));
-                return Ok(true);
-            }
-            let key = util::get_str(body, "api_key").filter(|k| Api::OpenRouter.format_ok(k));
-            let Some(key) = key else {
-                return Err(Failure::value("invalid OpenRouter key format"));
-            };
-            verify_key(app, key)?;
-            let _g = app.lock.lock();
-            credentials::save(Api::OpenRouter, key).map_err(io_failure)?;
-            if let Ok(mut k) = app.key.write() {
-                *k = key.to_string();
-            }
-            clear_cache(app);
-            sink.send_json(200, &json!({"status": "saved", "verified": true}));
-        }
         "/api/custom-providers" => custom_providers_post(app, body, sink)?,
-        "/api/integrations/openrouter/verify" => {
-            verify_key(app, &app.key())?;
-            sink.send_json(200, &json!({"verified": true}));
-        }
-        "/api/integrations/openai-api" | "/api/integrations/anthropic-api" => {
-            let api = key_api(path).ok_or_else(|| Failure::value("unknown provider"))?;
-            if util::get(body, "remove") == &Value::Bool(true) {
-                let _g = app.lock.lock();
-                credentials::remove(api).map_err(io_failure)?;
-                clear_cache(app);
-                sink.send_json(200, &json!({"status": "removed", "note": "Stored key disabled; external environment unchanged."}));
-                return Ok(true);
-            }
-            let key = util::get_str(body, "api_key").filter(|k| api.format_ok(k));
-            let Some(key) = key else {
-                return Err(Failure::value(format!("invalid {} key format", api.label())));
-            };
-            apikey::verify(api, key)?;
-            let _g = app.lock.lock();
-            credentials::save(api, key).map_err(io_failure)?;
-            clear_cache(app);
-            sink.send_json(200, &json!({"status": "saved", "verified": true}));
-        }
-        "/api/integrations/openai-api/verify" | "/api/integrations/anthropic-api/verify" => {
+        "/api/integrations/openrouter" | "/api/integrations/openai-api" | "/api/integrations/anthropic-api"
+        | "/api/integrations/openrouter/verify" | "/api/integrations/openai-api/verify"
+        | "/api/integrations/anthropic-api/verify" => {
             let api = key_api(path.trim_end_matches("/verify"))
                 .ok_or_else(|| Failure::value("unknown provider"))?;
-            apikey::verify(api, &credentials::key(api))?;
-            sink.send_json(200, &json!({"verified": true}));
+            let state = credentials::snapshot(api);
+            if body.get("key_revision").is_some_and(|v| v.as_str() != Some(&state.revision)) {
+                sink.error(409, "Key changed. Reload before editing.");
+                return Ok(true);
+            }
+            let verify = path.ends_with("/verify");
+            let remove = !verify && body["remove"] == true;
+            let usage_only = !remove && match body.get("usage_only") {
+                Some(v) if !verify => v.as_bool().ok_or_else(|| Failure::value("usage_only must be boolean"))?,
+                _ => state.usage_only,
+            };
+            let key = if remove {
+                ""
+            } else if verify || (body.get("api_key").is_none() && body.get("usage_only").is_some()) {
+                if state.key.is_empty() { return Err(Failure::value("No key configured")); }
+                &state.key
+            } else {
+                util::get_str(body, "api_key").map(str::trim).filter(|k| api.format_ok(k))
+                    .ok_or_else(|| Failure::value(format!("invalid {} key format", api.label())))?
+            };
+            let mut result = json!({"verified": !remove, "usage_only": usage_only});
+            if !remove {
+                if api == Api::OpenRouter {
+                    verify_key(app, key)?;
+                } else if usage_only {
+                    result["usage_summary"] = json!(apikey::usage_summary(api, key)?);
+                } else {
+                    apikey::verify(api, key)?;
+                }
+            }
+            if !verify {
+                let _guard = app.lock.lock().map_err(|_| Failure::runtime("Settings unavailable"))?;
+                if credentials::snapshot(api).revision != state.revision {
+                    sink.error(409, "Key changed. Reload before editing.");
+                    return Ok(true);
+                }
+                credentials::save(api, key, usage_only).map_err(io_failure)?;
+                clear_cache(app);
+                result["status"] = json!(if remove { "removed" } else { "saved" });
+            }
+            sink.send_json(200, &result);
         }
 
         "/api/integrations/openai-codex/connect"
@@ -1041,9 +1042,11 @@ pub fn verify_key(app: &App, key: &str) -> Result<(), Failure> {
     if key.is_empty() {
         return Err(Failure::value("No OpenRouter key configured"));
     }
-    let payload = Request::new("https://openrouter.ai/api/v1/key", 10.0)
+    let url = format!("{}/key", credentials::base_url(Api::OpenRouter));
+    let payload = Request::new(&url, 10.0)
         .bearer(key)
-        .get_json()?;
+        .no_redirects()
+        .get_json().map_err(|_| Failure::value("OpenRouter key verification failed"))?;
     if !util::get(&payload, "data").is_object() {
         return Err(Failure::value("Invalid provider verification response"));
     }

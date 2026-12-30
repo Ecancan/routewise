@@ -51,13 +51,19 @@ test('worker visibility follows Claude Code only', async ({ page }) => {
   await expect(page.getByText('claude auth status', { exact: true })).toBeVisible()
   for (const [id, prefix] of [['openai-api', 'sk-'], ['anthropic-api', 'sk-ant-']]) {
     await page.route(`**/api/integrations/${id}`, route => route.fulfill({ json: { status: 'saved', verified: true } }))
+    if (id === 'openai-api') {
+      await page.getByRole('button', { name: 'Add API key' }).click()
+      await page.getByRole('combobox', { name: 'Provider', exact: true }).selectOption(id)
+    } else {
+      await page.getByRole('row').filter({ hasText: 'Anthropic API' }).getByText('Edit').click()
+    }
     const form = page.locator(`form[data-provider="${id}"]`)
     const input = form.locator('input[type=password]')
     await input.fill(prefix + 'fixture')
     const request = page.waitForRequest(`**/api/integrations/${id}`)
     await form.getByText('Verify and save').click()
-    expect((await request).postDataJSON()).toEqual({ api_key: prefix + 'fixture' })
-    await expect(input).toHaveValue('')
+    expect((await request).postDataJSON()).toEqual({ api_key: prefix + 'fixture', usage_only: id === 'openai-api' })
+    await expect(input).toHaveCount(0)
   }
   connected = true
   await page.getByText('Check again', { exact: true }).first().click()

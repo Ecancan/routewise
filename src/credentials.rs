@@ -163,11 +163,27 @@ fn read_store() -> Option<Value> {
     )
 }
 
-/// The key in effect for `api` and where it came from.
-pub fn resolve(api: Api) -> (String, Source) {
+pub struct Snapshot {
+    pub key: String,
+    pub source: Source,
+    pub usage_only: bool,
+    pub revision: String,
+}
+
+pub fn snapshot(api: Api) -> Snapshot {
     let store = read_store();
     let file = std::fs::read_to_string(crate::paths::env_file()).unwrap_or_default();
-    resolve_with(api, store.as_ref(), &|n| std::env::var(n).ok(), &file)
+    let (key, source) = resolve_with(api, store.as_ref(), &|n| std::env::var(n).ok(), &file);
+    let mode = &store.as_ref().unwrap_or(&Value::Null)["provider_modes"][api.field()];
+    let usage_only = mode["usage_only"].as_bool().unwrap_or(false);
+    let revision = mode["revision"].as_str().unwrap_or(source.label()).to_owned();
+    Snapshot { key, source, usage_only, revision }
+}
+
+pub fn resolve(api: Api) -> (String, Source) {
+    let state = snapshot(api);
+    // Model execution, catalog discovery and fallback must never resolve a monitoring key.
+    if state.usage_only { (String::new(), Source::None) } else { (state.key, state.source) }
 }
 
 pub fn key(api: Api) -> String {
@@ -179,8 +195,11 @@ pub fn has(api: Api) -> bool {
 }
 
 /// Persist `key` (empty string = explicit disconnect), keeping the other entries.
-pub fn save(api: Api, key: &str) -> std::io::Result<()> {
-    let store = updated_store(read_store(), api, key);
+pub fn save(api: Api, key: &str, usage_only: bool) -> std::io::Result<()> {
+    let mut store = updated_store(read_store(), api, key);
+    store["provider_modes"][api.field()] = json!({
+        "usage_only": usage_only, "revision": util::hex(&util::random_bytes(16))
+    });
     util::atomic_json(&crate::paths::credentials_store(), &store)
 }
 
@@ -197,9 +216,7 @@ fn updated_store(store: Option<Value>, api: Api, key: &str) -> Value {
     store
 }
 
-pub fn remove(api: Api) -> std::io::Result<()> {
-    save(api, "")
-}
+
 
 /// API key of a dashboard-defined custom provider (`custom.<id>` in the store); empty when
 /// none is saved (keyless local servers are allowed).

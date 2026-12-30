@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { notifySaved, notifySaveError } from '@/lib/save-feedback'
@@ -20,15 +20,13 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Empty } from '@/components/app/Empty'
-import { Field } from '@/components/app/Field'
 import { PageHeader } from '@/components/app/PageHeader'
 import { Panel } from '@/components/app/Panel'
 import { StatusDot } from '@/components/app/StatusDot'
-import { formatRelative } from '@/lib/format'
 import { useSession } from '@/state/session-context'
 import { useIntegrationStatus } from '@/state/useIntegrationStatus'
 
-const ORDER: (IntegrationId | KeyProvider)[] = ['openai-codex', 'openai-api', 'claude-code', 'anthropic-api', 'opencode-go', 'openrouter']
+const ORDER: IntegrationId[] = ['openai-codex', 'claude-code', 'opencode-go']
 
 const HOST_COMMAND: Partial<Record<IntegrationId, string>> = {
   'openai-codex': 'codex login --device-auth',
@@ -113,17 +111,11 @@ export function IntegrationSettings({ status }: { status: ReturnType<typeof useI
           <Empty>{status.error ?? 'Status unavailable'}</Empty>
         </Panel>
       ) : (
-        <div className="grid gap-3 lg:grid-cols-2">
-          {ORDER.map((id) => {
+        <div className="grid gap-3">
+          <ProviderKeys status={status} />
+          {ORDER.map(id => {
             const info = status.data?.[id]
-            if (!info) return null
-            return id === 'openrouter' || id === 'openai-api' || id === 'anthropic-api' ? (
-              <ProviderKeyCard provider={id} key={id} info={info} refresh={status.refresh} onSaved={(next) =>
-                status.replace((current) => current && { ...current, [id]: next })
-              } />
-            ) : (
-              <SubscriptionCard key={id} id={id} info={info} refresh={status.refresh} onSignIn={() => setDevice(id)} />
-            )
+            return info ? <SubscriptionCard key={id} id={id} info={info} onSignIn={() => setDevice(id)} /> : null
           })}
         </div>
       )}
@@ -144,7 +136,7 @@ function Head({ info }: { info: IntegrationState }) {
   return <StatusDot tone={ok ? 'live' : 'off'} label={STATE_LABEL[info.state] ?? info.state} />
 }
 
-function SubscriptionCard({ id, info, onSignIn, refresh }: { refresh: () => Promise<void>; id: IntegrationId; info: IntegrationState; onSignIn: () => void }) {
+function SubscriptionCard({ id, info, onSignIn }: { id: IntegrationId; info: IntegrationState; onSignIn: () => void }) {
   return (
     <Panel title={info.label} description={info.note} actions={<Head info={info} />}>
       <div className="flex flex-wrap items-center gap-3">
@@ -203,156 +195,125 @@ function SubscriptionCard({ id, info, onSignIn, refresh }: { refresh: () => Prom
           </details>
         </div>
       )}
-      {id === 'opencode-go' && info.manage_key && (
-        <GoKeyForm key={info.key_revision} info={info} refresh={refresh} />
-      )}
+
     </Panel>
   )
 }
 
-function GoKeyForm({ info, refresh }: { info: IntegrationState; refresh: () => Promise<void> }) {
-  const [key, setKey] = useState('')
-  const [usageOnly, setUsageOnly] = useState(info.usage_only ?? true)
+type Provider = KeyProvider | 'opencode-go'
+const PROVIDERS: Provider[] = ['openai-api', 'anthropic-api', 'openrouter', 'opencode-go']
+const hasKey = (id: Provider, info: IntegrationState) => info.key_present ?? (id !== 'opencode-go' && info.signed_in)
+
+type Draft = { id: Provider; editing: boolean; revision?: string; key: string; usage: boolean }
+function ProviderKeys({ status }: { status: ReturnType<typeof useIntegrationStatus> }) {
+  const [draft, setDraft] = useState<Draft | null>(null)
   const [busy, setBusy] = useState(false)
-  const [saved, setSaved] = useState(false)
-  const update = async (remove: boolean) => {
-    if (busy || (saved && !remove)) return
+  const flight = useRef(false)
+  const data = status.data!
+  const providers = PROVIDERS.filter(id => data[id] && (id !== 'opencode-go' || data[id].manage_key))
+  const rows = providers.filter(id => hasKey(id, data[id]))
+  const available = providers.filter(id => !rows.includes(id))
+  const open = (id: Provider, editing: boolean) => {
+    const info = data[id]
+    setDraft({ id, editing, revision: info.key_revision, key: '', usage: editing ? !!info.usage_only : true })
+  }
+  const stale = draft && (!providers.includes(draft.id) || draft.revision !== data[draft.id].key_revision || draft.editing !== rows.includes(draft.id))
+  async function update(id: Provider, action: 'save' | 'remove' | 'verify') {
+    if (flight.current || status.error || (action === 'save' && (!draft || stale || draft.id !== id))) return
+    flight.current = true
     setBusy(true)
+    const info = data[id]
+    const go = id === 'opencode-go'
+    const path = `/api/integrations/${id}${go ? '/key' : ''}`
     try {
-      const body = remove ? { remove: true } : { api_key: key.trim() || undefined, usage_only: usageOnly }
-      const result = await call<{ status: string }>('/api/integrations/opencode-go/key', { ...body, key_revision: info.key_revision })
-      if (result.status !== (remove ? 'removed' : 'saved')) throw new Error('Unconfirmed key update')
-      setKey('')
-      setSaved(true)
-      notifySaved(remove ? 'Go key removed from Routewise' : 'OpenCode Go settings saved')
-      await refresh()
+      if (action === 'verify') {
+        const result = await call<{ verified: boolean; usage_summary?: string }>(`${path}/verify`, {})
+        if (!result?.verified) throw new Error('Unconfirmed verification')
+        toast.success(result.usage_summary || `${info.label} accepted the key`)
+      } else {
+        const remove = action === 'remove'
+        const usage = !remove && !!draft?.usage
+        const body = remove ? { remove: true } : { api_key: draft?.key.trim() || undefined, usage_only: usage }
+        const result = await call<{ status: string; usage_summary?: string }>(path, { ...body, key_revision: info.key_revision })
+        if (result?.status !== (remove ? 'removed' : 'saved')) throw new Error('Unconfirmed key update')
+        status.replace(current => {
+          if (!current || current[id]?.key_revision !== info.key_revision) return current
+          const next = { ...current[id], key_present: !remove, usage_only: usage, usage_summary: result.usage_summary }
+          if (!go) Object.assign(next, { signed_in: !remove, state: remove ? 'missing' : 'configured', verified_at: null })
+          return { ...current, [id]: next }
+        })
+        setDraft(null)
+        notifySaved(`${info.label} key ${remove ? 'removed' : 'saved'}`)
+      }
+      await status.refresh()
     } catch (error) {
-      notifySaveError(error)
+      if (action === 'verify') toast.error(error instanceof ApiError ? error.message : 'Verification failed')
+      else notifySaveError(error)
     } finally {
+      flight.current = false
       setBusy(false)
     }
   }
-  return <form className="mt-4 grid gap-3 border-t pt-4" onSubmit={e => { e.preventDefault(); void update(false) }}>
-    <label className="grid gap-2 text-sm">OpenCode Go API key
-      <Input type="password" autoComplete="new-password" value={key} disabled={busy}
-        placeholder={info.key_present ? 'Saved · leave blank to keep' : 'Optional'}
-        onChange={e => {
-          const next = e.target.value
-          if (next.trim() !== key.trim()) setUsageOnly(next.trim() ? true : (info.usage_only ?? true))
-          setKey(next)
-          setSaved(false)
-        }} />
-    </label>
-    <label className="flex items-center gap-2 text-sm">
-      <input type="checkbox" checked={usageOnly} disabled={busy}
-        onChange={e => { setUsageOnly(e.target.checked); setSaved(false) }} />
-      Use this key for usage only
-    </label>
-    <p className="text-xs text-muted-foreground">{usageOnly
-      ? 'Only read quota with this key. Model requests require Console sign-in.'
-      : 'Try this key for models first. On 401 or 403, retry with Console if signed in.'}
-      {' '}Without a key, Console handles both. Saving a new key checks quota access only.</p>
-    <div className="flex flex-wrap gap-2">
-      <Button size="sm" disabled={busy || saved || (!key.trim() && (!info.key_present || usageOnly === info.usage_only))}>Save Go key</Button>
-      {info.key_present && <Button type="button" size="sm" variant="outline" disabled={busy}
-        onClick={() => { if (window.confirm('Remove the Go key from Routewise? Console sign-in will stay connected.')) { void update(true) } }}>Remove key</Button>}
-    </div>
-  </form>
-}
-
-function ProviderKeyCard({ provider, info, refresh, onSaved }: { provider: KeyProvider; info: IntegrationState; refresh: () => Promise<void>; onSaved: (next: IntegrationState) => void }) {
-  const [key, setKey] = useState('')
-  const [busy, setBusy] = useState(false)
-  const inFlight = useRef(false)
-  const run = async (action: () => Promise<void>, isSave = true) => {
-    if (inFlight.current) return
-    inFlight.current = true
-    setBusy(true)
-    try {
-      await action()
-    } catch (err) {
-      if (isSave) notifySaveError(err)
-      else toast.error(err instanceof ApiError ? err.message : 'Action failed')
-      return
-    } finally {
-      inFlight.current = false
-      setBusy(false)
-    }
-    void refresh()
-  }
-  const save = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (!key) return
-    void run(async () => {
-      const result = await call<{ status: string; verified: boolean }>(`/api/integrations/${provider}`, { api_key: key })
-      if (result?.status !== 'saved' || result.verified !== true) throw new Error('Unconfirmed key save')
-      setKey('')
-      onSaved({ ...info, signed_in: true, verified: true, state: 'key_verified', verified_at: null })
-      notifySaved(`${info.label} key verified and saved`)
-    })
-  }
-  const remove = () => void run(async () => {
-    const result = await call<{ status: string }>(`/api/integrations/${provider}`, { remove: true })
-    if (result?.status !== 'removed') throw new Error('Unconfirmed key removal')
-    onSaved({ ...info, signed_in: false, verified: false, state: 'missing', verified_at: null })
-    notifySaved(`${info.label} key removed`)
-  })
-  const verify = () => void run(async () => {
-    if (!(await call<{ verified: boolean }>(`/api/integrations/${provider}/verify`, {}))?.verified) throw new Error('Unconfirmed verification')
-    toast.success(`${info.label} accepted the key`)
-  }, false)
-  return (
-    <Panel title={info.label} description={info.note} actions={<Head info={info} />}>
-      <form data-provider={provider} onSubmit={save} className="grid gap-3">
-        <Field label={info.signed_in ? 'Replace API key' : 'API key'} hint={info.verified_at ? `Last verified ${formatRelative(info.verified_at)}` : undefined}>
-          {(id, describedBy) => (
-            <div className="flex gap-2">
-              <Input
-                id={id}
-                type="password"
-                autoComplete="off"
-                placeholder={provider === 'openrouter' ? 'sk-or-' : provider === 'anthropic-api' ? 'sk-ant-' : 'sk-'}
-                className="font-mono"
-                aria-describedby={describedBy}
-                value={key}
-                readOnly={busy}
-                onChange={(e) => setKey(e.target.value.trim())}
-              />
-              <Button type="submit" disabled={busy || !key}>
-                Verify and save
-              </Button>
-            </div>
-          )}
-        </Field>
-        {info.signed_in ? (
-          <div className="flex gap-2">
-            <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={verify}>
-              Verify current key
-            </Button>
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button type="button" variant="ghost" size="sm" disabled={busy}>
-                  Remove key
-                </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Remove the {info.label} key</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    {provider === 'openrouter' ? 'Jev decisions, the budget route and free models stop until a key is saved again' : 'This API connection will stop. Subscription sign-ins are unaffected.'}
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction onClick={remove}>Remove</AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          </div>
-        ) : null}
-      </form>
-    </Panel>
-  )
+  const locked = busy || !!status.error
+  return <Panel title="Provider API keys" description="One key per provider. Edit a row to change access or replace its key."
+    actions={!draft && available.length > 0 && <Button size="sm" disabled={locked} onClick={() => open(available[0], false)}>Add API key</Button>}>
+    {draft && <form data-provider={draft.id} className="mb-4 grid gap-3 border-b pb-4" onSubmit={e => { e.preventDefault(); void update(draft.id, 'save') }}>
+      <div className="grid gap-3 sm:grid-cols-[minmax(10rem,1fr)_2fr]">
+        <label className="grid gap-2 text-sm">Provider
+          <select className="h-9 rounded-md border bg-background px-3" value={draft.id} disabled={busy || draft.editing || !!stale}
+            onChange={e => open(e.target.value as Provider, false)}>
+            {(draft.editing || stale ? [draft.id] : available).map(id => <option key={id} value={id}>{data[id]?.label ?? id}</option>)}
+          </select>
+        </label>
+        <label className="grid gap-2 text-sm">{draft.editing ? 'Replace API key' : 'API key'}
+          <Input type="password" autoComplete="new-password" disabled={busy} value={draft.key} required={!draft.editing}
+            placeholder={draft.editing ? 'Saved · leave blank to keep' : 'Paste API key'}
+            onChange={e => {
+              const key = e.target.value
+              const reset = draft.editing && draft.id === 'opencode-go' && key.trim() !== draft.key.trim()
+              setDraft({ ...draft, key, usage: reset ? !!key.trim() || !!data[draft.id]?.usage_only : draft.usage })
+            }} />
+        </label>
+      </div>
+      <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.usage} disabled={busy}
+        onChange={e => setDraft({ ...draft, usage: e.target.checked })} />Use this key for usage only</label>
+      <p className="text-xs text-muted-foreground">{draft.usage ? 'Read usage or quota only. Routewise will not send model requests with this key.' : 'Allow model requests with this key. Provider charges may apply.'}
+        {draft.usage && (draft.id === 'openai-api' || draft.id === 'anthropic-api') && ' Use a key with organization usage permissions.'}</p>
+      {stale && <p role="alert">This key changed. Cancel and reopen the editor.</p>}
+      <div className="flex gap-2">
+        <Button size="sm" disabled={locked || !!stale || (!draft.key.trim() && (!draft.editing || draft.usage === !!data[draft.id]?.usage_only))}>{draft.key.trim() || !draft.editing ? 'Verify and save' : 'Save changes'}</Button>
+        <Button size="sm" type="button" variant="outline" disabled={busy} onClick={() => setDraft(null)}>Cancel</Button>
+      </div>
+    </form>}
+    <Table aria-label="Provider API keys">
+      <TableHeader><TableRow><TableHead>Provider</TableHead><TableHead>Access</TableHead><TableHead className="text-right">Actions</TableHead></TableRow></TableHeader>
+      <TableBody>
+        {!rows.length && <TableRow><TableCell colSpan={3} className="py-5 text-center text-muted-foreground">No provider keys added</TableCell></TableRow>}
+        {rows.map(id => {
+          const info = data[id]
+          return <TableRow key={id}>
+            <TableCell className="whitespace-normal font-medium">{info.label}
+              {info.usage_summary && <div className="text-xs font-normal text-muted-foreground">{info.usage_summary}</div>}
+            </TableCell>
+            <TableCell className="whitespace-normal">{info.usage_only ? 'Usage only' : 'Model requests'}</TableCell>
+            <TableCell><div className="flex flex-wrap justify-end gap-1">
+              <Button size="sm" variant="outline" disabled={locked || !!draft} onClick={() => open(id, true)}>Edit</Button>
+              {id !== 'opencode-go' && <Button size="sm" variant="ghost" aria-label="Verify current key" disabled={locked || !!draft} onClick={() => void update(id, 'verify')}>Verify</Button>}
+              <AlertDialog>
+                <AlertDialogTrigger asChild><Button size="sm" variant="ghost" aria-label="Remove key" disabled={locked || !!draft}>Remove</Button></AlertDialogTrigger>
+                <AlertDialogContent><AlertDialogHeader>
+                  <AlertDialogTitle>Remove the {info.label} key?</AlertDialogTitle>
+                  <AlertDialogDescription>Routewise will stop using this saved key. Subscription sign-ins are unaffected.</AlertDialogDescription>
+                </AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel>
+                  <AlertDialogAction onClick={() => void update(id, 'remove')}>Remove</AlertDialogAction>
+                </AlertDialogFooter></AlertDialogContent>
+              </AlertDialog>
+            </div></TableCell>
+          </TableRow>
+        })}
+      </TableBody>
+    </Table>
+  </Panel>
 }
 
 function DeviceLoginDialog({ provider, label, onClose }: { provider: IntegrationId | null; label: string; onClose: () => void }) {
