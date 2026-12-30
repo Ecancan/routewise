@@ -344,10 +344,14 @@ pub fn resolve(
     credits: CreditsFn<'_>,
     sink: UsageSink<'_>,
     chat: Option<ChatFn<'_>>,
+    flow: Option<&crate::flow::Flow>,
 ) -> Result<Value, Failure> {
     let previous = state.get(session).cloned();
     let (judgment, mut reason) = decide(prompt, previous.as_ref(), cfg, key, sink, chat);
     let threshold = util::num(util::get(cfg, "min_confidence")).unwrap_or(0.65);
+    if let (Some(flow), Some(answers)) = (flow, judgment.as_ref()) {
+        flow.classification(answers, threshold);
+    }
     let j = |name: &str| judgment.as_ref().and_then(|j| j.get(name)).cloned();
     let sticky = previous.is_some()
         && j("task_relation")
@@ -474,6 +478,7 @@ pub fn select_candidate(
     fallback: &str,
     sink: UsageSink<'_>,
     instructions: &str,
+    flow: Option<&crate::flow::Flow>,
 ) -> (String, String) {
     if choices.is_empty() {
         return (fallback.into(), "catalog_empty".into());
@@ -510,7 +515,11 @@ pub fn select_candidate(
         {
             return Err(Failure::value("Invalid model choice"));
         }
-        if confidence < util::num(util::get(cfg, "min_confidence")).unwrap_or(0.65) {
+        let threshold = util::num(util::get(cfg, "min_confidence")).unwrap_or(0.65);
+        if let Some(flow) = flow {
+            flow.pick(choices, &selected, confidence, threshold);
+        }
+        if confidence < threshold {
             return Ok((fallback.clone(), "model_low_confidence".into()));
         }
         Ok((selected, "jev_model".into()))
@@ -535,6 +544,7 @@ pub fn select_candidate_via_chat(
     fallback: &str,
     sink: UsageSink<'_>,
     instructions: &str,
+    flow: Option<&crate::flow::Flow>,
 ) -> (String, String) {
     let Some(chat) = chat.filter(|_| choices.len() > 1) else {
         return (fallback.into(), "no_model_decision".into());
@@ -571,7 +581,11 @@ pub fn select_candidate_via_chat(
             if !has_choice(choices, &selected) || !(0.0..=1.0).contains(&confidence) {
                 return Err(Failure::value("Invalid model choice"));
             }
-            if confidence < util::num(util::get(cfg, "min_confidence")).unwrap_or(0.65) {
+            let threshold = util::num(util::get(cfg, "min_confidence")).unwrap_or(0.65);
+        if let Some(flow) = flow {
+            flow.pick(choices, &selected, confidence, threshold);
+        }
+        if confidence < threshold {
                 return Ok((fallback.into(), "model_low_confidence".into()));
             }
             Ok((selected, "jev_model_chat".into()))
@@ -736,6 +750,7 @@ pub fn main(argv: &[String]) -> i32 {
         Some(credits),
         &mut |_| {},
         None,
+        None,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -808,7 +823,7 @@ mod tests {
             "budget": {"provider": "openrouter", "model": "a/b"},
             "premium": {"provider": "openrouter", "model": "a/c"}}});
         let mut state = Map::new();
-        let r = resolve("hello", "s", &cfg, &mut state, "", None, &mut |_| {}, None).unwrap();
+        let r = resolve("hello", "s", &cfg, &mut state, "", None, &mut |_| {}, None, None).unwrap();
         assert_eq!(r["route"], "subscription");
         assert_eq!(r["reason"], "missing_openrouter_key");
         assert_eq!(state["s"]["task"], "hello");
