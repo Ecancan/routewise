@@ -119,6 +119,25 @@ test('reverse-order loopback completions fit the viewport, stay pinned and omit 
   }
 })
 
+test('decision explains an economy pick outside the shortlist', async ({page}, info) => {
+  const row = {id:'economy',started:10,finished:11,status:'complete',requested:'auto',decisions:['jev'],attempts:[],
+    selected:'gpt-6.1-terra',actual:'gpt-6.1-terra',threshold:0.65,
+    economy:{id:'openai-codex::gpt-6.1-terra',floor:0.757,count:8,quality:0.81,quota:0.21},
+    ranking:[{id:'astra',score:0.549,quality:0.957,quota:0.959},{id:'deepseek',score:0.449,quality:0.663,quota:0.02}],
+    events:[{kind:'decision',at:10.2,status:'complete',pick:{choice:'deepseek',confidence:0.47,threshold:0.65,options:['astra','deepseek'],total:2}}]}
+  await page.route('**/api/activity/flow', route => route.fulfill({json:[row]}))
+  await page.goto('/dashboard#/live-routing')
+  await page.getByRole('button',{name:'Inspect Decision'}).click()
+  const dialog = page.getByRole('dialog')
+  for (const value of ['Outside the shortlist','8 eligible models','0.757','0.663','lowest quota cost','openai-codex::gpt-6.1-terra']) await expect(dialog).toContainText(value)
+  await expect(dialog).not.toContainText('used a default')
+  for (const dark of [true,false]) {
+    await page.evaluate(mode=>document.documentElement.classList.toggle('dark', mode),dark)
+    expect(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true)
+    await dialog.screenshot({path:`${ARTIFACTS_DIR}/screenshots/${info.project.name}-economy-${dark}.png`})
+  }
+})
+
 test('decision details distinguish confidence, shortlist scores and execution', async ({page}, info) => {
   const row = {id:'trace-inspect',started:10,finished:11,status:'complete',requested:'auto',decisions:['jev'],attempts:[],
     selected:'alpha',actual:'served',threshold:0.65,classification:{workload:{choice:'coding',confidence:0.92}},

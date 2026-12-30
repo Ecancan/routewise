@@ -827,7 +827,7 @@ fn pool_select(
             if cfg["simple_economy"] != false && selected.1 == "model_low_confidence"
                 && decision["difficulty"] == "simple" && wl == "general" && !images.required()
                 && affinity.0 != Affinity::Avoid {
-                economical(&open).map(|c| (c, "simple_low_confidence".into())).unwrap_or(selected)
+                economical(&open, flow).map(|c| (c, "simple_low_confidence".into())).unwrap_or(selected)
             } else { selected }
         }
     };
@@ -870,11 +870,13 @@ fn routine_reply(prompt: &str, cfg: &Value) -> bool {
         | "reply only test" | "just say test" | "reply with test")
 }
 
-fn economical(ranked: &[pool::Candidate]) -> Option<pool::Candidate> {
+fn economical(ranked: &[pool::Candidate], flow: Option<&crate::flow::Flow>) -> Option<pool::Candidate> {
     // Keep the pool's ranking for equal costs and avoid large quality drops.
     let floor = ranked.first()?.quality - 0.2;
-    ranked.iter().filter(|c| c.quality >= floor && c.quota_cost >= 0.0)
-        .min_by(|a, b| a.quota_cost.total_cmp(&b.quota_cost)).cloned()
+    let pick = ranked.iter().filter(|c| c.quality >= floor && c.quota_cost >= 0.0)
+        .min_by(|a, b| a.quota_cost.total_cmp(&b.quota_cost))?;
+    if let Some(flow) = flow { flow.economy(pick, floor, ranked.len()); }
+    Some(pick.clone())
 }
 
 /// Let Jev pick from the diverse shortlist of `ranked` (non-empty).
@@ -890,7 +892,7 @@ fn shortlist_pick(
     routine: bool,
 ) -> (pool::Candidate, String) {
     if routine {
-        if let Some(pick) = economical(ranked) {
+        if let Some(pick) = economical(ranked, flow) {
             return (pick, "simple_economy".into());
         }
     }
