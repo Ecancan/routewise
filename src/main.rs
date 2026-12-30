@@ -69,7 +69,7 @@ const COMMANDS: [(&str, &str); 9] = [
         "List dashboard accounts or set a password",
     ),
     ("build-matrix", "Rebuild the capability matrix"),
-    ("setup-token", "Create or reuse the local proxy token"),
+    ("setup-token", "Initialize the private server file (not a client key)"),
     ("doctor", "Show which providers can serve requests here (no secrets)"),
     ("import-outcomes", "Offline import of Hermes sessions into outcomes"),
     ("version", "Print the version"),

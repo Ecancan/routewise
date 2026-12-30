@@ -9,50 +9,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub const PORT: u16 = 8766;
 
-fn env_value(text: &str, prefix: &str) -> String {
-    text.lines()
-        .find_map(|l| l.strip_prefix(prefix))
-        .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
-        .unwrap_or_default()
-}
-
-/// Mirror of `setup_token.main`: one token shared by the Hermes .env and the token file.
+/// Keep the private installation file separate from panel-issued client keys.
 pub fn setup_token() -> Result<(), String> {
-    let env_file = paths::env_file();
     let token_file = paths::token_file();
     let io = |e: std::io::Error| e.to_string();
-    if let Some(parent) = env_file.parent() {
-        fs::create_dir_all(parent).map_err(io)?;
-    }
-    let old = fs::read_to_string(&env_file).unwrap_or_default();
-    let existing = env_value(&old, "ROUTEWISE_API_KEY=");
-    let legacy = env_value(&old, "JEV_AUTO_API_KEY=");
-    let token = if !existing.is_empty() {
-        existing.clone()
-    } else if !legacy.is_empty() {
-        legacy
-    } else if token_file.exists() {
-        fs::read_to_string(&token_file)
-            .map_err(io)?
-            .trim()
-            .to_string()
-    } else {
-        util::token_urlsafe(36)
-    };
-    if existing.is_empty() {
-        let mut f = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&env_file)
-            .map_err(io)?;
-        let sep = if old.is_empty() || old.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        writeln!(f, "{}ROUTEWISE_API_KEY={}", sep, token).map_err(io)?;
-    }
     if !token_file.exists() {
         if let Some(parent) = token_file.parent() {
             fs::create_dir_all(parent).map_err(io)?;
@@ -64,12 +24,12 @@ pub fn setup_token() -> Result<(), String> {
             .mode(0o600)
             .open(&token_file)
             .map_err(io)?;
-        writeln!(f, "{}", token).map_err(io)?;
-    } else if fs::read_to_string(&token_file).map_err(io)?.trim() != token {
-        return Err("Proxy token mismatch between config env and token file".into());
+        writeln!(f, "{}", util::token_urlsafe(36)).map_err(io)?;
+    } else if fs::read_to_string(&token_file).map_err(io)?.trim().is_empty() {
+        return Err("Empty installation token".into());
     }
     fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).map_err(io)?;
-    println!("Local token installed; value withheld");
+    println!("Private installation file ready; use dashboard API Keys for client access");
     Ok(())
 }
 
@@ -145,7 +105,7 @@ fn run(hermes: bool, opencode: bool) -> Result<(), String> {
             json!({
                 "name": "Routewise", "package": "@opencode/ai/providers/openai-compatible",
                 "settings": {"baseURL": format!("http://127.0.0.1:{}/v1", PORT),
-                             "apiKey": format!("{{file:{}}}", paths::token_file().display())},
+                             "apiKey": "{env:ROUTEWISE_API_KEY}"},
                 "models": {"auto": {"modelID": "auto", "name": "Auto",
                                     "attachment": true,
                                     "modalities": {"input": ["text", "image"], "output": ["text"]},

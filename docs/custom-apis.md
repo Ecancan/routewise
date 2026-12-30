@@ -57,7 +57,7 @@ via Anthropic" rule does not apply to it. Custom APIs are not used as Jev decisi
 
 ## API
 
-All calls require a signed-in dashboard session or the local bearer token.
+All calls require a signed-in dashboard session.
 
 | Call | Body | Result |
 |---|---|---|

@@ -57,7 +57,7 @@ installed, its `hermes auth list` view is merged in as an extra source; it is ne
 ```sh
 routewise doctor          # table: provider, access, ready, via (cli | api_key), detail
 routewise doctor --json
-routewise setup-token     # create the local bearer token
+routewise setup-token     # initialize private server file; issue client keys in API Keys
 routewise serve
 ```
 

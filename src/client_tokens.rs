@@ -34,6 +34,10 @@ pub struct Client {
     revoked: bool,
 }
 impl Client {
+    pub fn unrestricted_models(&self) -> bool {
+        !self.revoked && self.models.is_none()
+    }
+
     pub fn allows(&self, id: &str) -> bool {
         !self.revoked
             && self

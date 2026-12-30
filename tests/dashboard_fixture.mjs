@@ -40,3 +40,12 @@ export async function dashboardSession(origin) {
   await post('/api/account/password', { current_password: password, new_password: 'smoke-ready-fixture-password' }, cookie)
   return { cookie }
 }
+
+export async function managedKey(origin, session, permissions = {}) {
+  const response = await fetch(origin + '/api/clients', {
+    method: 'POST', headers: { ...session, origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'create', scope: 'shared', label: 'Smoke', models: null, ...permissions }),
+  })
+  if (!response.ok) throw new Error(`fixture key: ${response.status}`)
+  return (await response.json()).token
+}

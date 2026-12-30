@@ -13,8 +13,6 @@ test('saved profiles still select their actual pool upstream with Direct Catalog
   const homes = readdirSync(fixtureDir).filter(name => name.startsWith(`dashboard-e2e-${PORT}-`))
   expect(homes).toHaveLength(1)
   const home = path.join(fixtureDir, homes[0])
-  const token = readFileSync(path.join(home, 'routewise-token'), 'utf8').trim()
-  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
   const alias = 'auto-fast'
   const assetDir = path.join(root, 'data/dashboard')
   const index = readFileSync(path.join(assetDir, 'index.html'), 'utf8')
@@ -32,6 +30,11 @@ test('saved profiles still select their actual pool upstream with Direct Catalog
   const session = page.waitForResponse(r => r.url() === `${BASE_URL}/api/session` && r.request().method() === 'POST')
   await page.getByRole('button', { name: 'Sign in' }).click()
   expect((await session).status()).toBe(200)
+  const issued = await page.request.post('/api/clients', { headers: { Origin: BASE_URL },
+    data: { action: 'create', scope: 'shared', label: 'Profiles', models: null } })
+  expect(issued.status()).toBe(200)
+  const { token } = await issued.json()
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
   const panel = page.getByRole('form', { name: 'Profile model pools' })
   const saved = panel.getByRole('status', { name: 'Saved active pool' })
   const route = `${BASE_URL}/api/orchestration/profiles`

@@ -1,7 +1,7 @@
 //! Server-only authority and lifetime of a run. The registry never stores prompts.
 use crate::{
-    custom, dashboard_users, ledger, management,
-    server::{App, Req, Sink},
+    custom, dashboard_users, ledger,
+    server::{App, Sink},
     orchestration_scheduler::{Agent, Scheduler, SchedulerConfig},
     util,
 };
@@ -10,7 +10,6 @@ use std::{collections::HashMap, sync::Mutex, time::Instant};
 
 pub struct Runtime {
     pub scheduler: Scheduler,
-    bindings: Value,
     runs: Mutex<HashMap<(String, String), Run>>,
 }
 struct Run {
@@ -39,16 +38,6 @@ pub struct Scope {
 fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v[k].as_str().filter(|s| !s.is_empty())
 }
-fn granted<'a>(cfg: &'a Value, b: &Value, id: &str) -> Option<&'a Value> {
-    let owner = text(b, "owner")?;
-    let client = &cfg["orchestration"]["clients"][text(b, "client")?];
-    let a = &cfg["orchestration"]["agents"][id];
-    (client["enabled"] == true
-        && client["owner"] == owner
-        && a["owner"] == owner
-        && client["agents"].as_array()?.iter().any(|v| v == id))
-    .then_some(a)
-}
 pub fn providers(cfg: &Value) -> Vec<String> {
     let mut p = [
         "openai-api",
@@ -69,7 +58,7 @@ pub fn providers(cfg: &Value) -> Vec<String> {
     p
 }
 impl Runtime {
-    pub fn new(cfg: &Value, shared: &str) -> Result<Self, String> {
+    pub fn new(cfg: &Value) -> Result<Self, String> {
         let policy = cfg["orchestration"]
             .get("scheduler")
             .map(SchedulerConfig::parse)
@@ -77,43 +66,14 @@ impl Runtime {
             .unwrap_or_default();
         let scheduler =
             Scheduler::new(policy, providers(cfg)).map_err(|_| "Unknown scheduler provider")?;
-        let bindings: Value = serde_json::from_str(
-            &crate::orchestration_compat::bindings()?,
-        )
-        .map_err(|_| "Invalid Orchestration bindings")?;
-        for (digest, b) in bindings.as_object().ok_or("Invalid Orchestration bindings")? {
-            if digest.len() != 64
-                || !digest.bytes().all(|v| v.is_ascii_hexdigit())
-                || digest.eq_ignore_ascii_case(&util::sha256_hex(shared.as_bytes()))
-                || text(b, "owner").is_none()
-                || text(b, "client").is_none()
-            {
-                return Err("Invalid Orchestration binding".into());
-            }
-        }
         Ok(Self {
             scheduler,
-            bindings,
             runs: Mutex::default(),
         })
     }
-    pub fn binding(&self, req: &Req) -> Option<&Value> {
-        if req.headers.get_all("authorization").iter().count() != 1 {
-            return None;
-        }
-        let token = req.header("Authorization").strip_prefix("Bearer ")?;
-        if token.len() < 32 {
-            return None;
-        }
-        self.bindings.get(util::sha256_hex(token.as_bytes()))
-    }
-    pub fn scope(&self, req: &Req, cfg: &Value, body: &mut Value) -> Option<Scope> {
-        let b = self.binding(req)?;
-        self.scope_with(b,cfg,body,None)
-    }
-    fn scope_with(&self, b: &Value, cfg: &Value, body: &mut Value, managed: Option<&crate::client_tokens::Client>) -> Option<Scope> {
-        let owner = text(b, "owner")?;
-        let client = text(b, "client")?;
+    fn scope_with(&self, cfg: &Value, body: &mut Value, key: &crate::client_tokens::Client) -> Option<Scope> {
+        let owner = key.owner.as_str();
+        let client = key.principal.as_str();
         dashboard_users::public_view(owner)?;
         // Scoped callers cannot supersede the server's system rule.
         let messages = body["messages"].as_array()?;
@@ -130,10 +90,9 @@ impl Runtime {
         let m = &body["metadata"];
         let id = text(m, "agent_id")?.to_owned();
         let grant = |id: &str| {
-            if let Some(key) = managed {
-                let a = &cfg["orchestration"]["agents"][id];
-                (key.agents.iter().any(|v|v==id) && a["owner"] == key.owner && a["model"].as_str().is_some_and(|m|key.allows(m))).then_some(a)
-            } else { granted(cfg,b,id) }
+            let a = &cfg["orchestration"]["agents"][id];
+            (key.agents.iter().any(|v| v == id) && a["owner"] == key.owner
+                && a["model"].as_str().is_some_and(|m| key.allows(m))).then_some(a)
         };
         let a = grant(&id)?;
         let role = text(a, "role")?;
@@ -259,7 +218,7 @@ impl Runtime {
 }
 
 // Accept one spelling per restriction; never forward routing metadata upstream.
-pub fn prepare(app: &App, req: &Req, cfg: &Value, body: &mut Value, scoped_client: Option<&crate::client_tokens::Client>) -> Result<Option<Scope>, ()> {
+pub fn prepare(app: &App, cfg: &Value, body: &mut Value, key: &crate::client_tokens::Client) -> Result<Option<Scope>, ()> {
     let mut meta = body.get("metadata").cloned().unwrap_or(json!({}));
     if !meta.is_object() {
         return Err(());
@@ -292,29 +251,15 @@ pub fn prepare(app: &App, req: &Req, cfg: &Value, body: &mut Value, scoped_clien
             return Err(());
         }
     }
-    if let Some(key) = scoped_client.filter(|_| meta.get("agent_id").is_some()) {
+    if meta.get("agent_id").is_some() {
         body["metadata"] = meta;
-        return app.runtime.scope_with(&json!({"owner":key.owner,"client":key.principal}),cfg,body,Some(key)).map(Some).ok_or(());
+        return app.runtime.scope_with(cfg, body, key).map(Some).ok_or(());
     }
-    if management::bearer(app, req) || scoped_client.is_some() {
-        if [
-            "agent_id",
-            "parent_agent_id",
-            "role",
-            "orchestration_id",
-            "depth",
-            "rule_version",
-        ]
-        .iter()
-        .any(|k| meta.get(k).is_some())
-            || meta["independent_review"] == true
-            || (scoped_client.is_some() && ["owner", "client_id", "client"].iter().any(|k| meta.get(k).is_some()))
-        {
-            return Err(());
-        }
-        body["metadata"] = meta;
-        return Ok(None);
+    if ["parent_agent_id", "role", "orchestration_id", "depth", "rule_version", "owner", "client_id", "client"]
+        .iter().any(|k| meta.get(k).is_some()) || meta["independent_review"] == true
+    {
+        return Err(());
     }
     body["metadata"] = meta;
-    app.runtime.scope(req, cfg, body).map(Some).ok_or(())
+    Ok(None)
 }

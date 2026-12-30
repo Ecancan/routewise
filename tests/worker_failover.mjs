@@ -8,7 +8,7 @@ import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { dashboardEnv, dashboardSession, waitForRoutewise } from './dashboard_fixture.mjs'
+import { managedKey, dashboardEnv, dashboardSession, waitForRoutewise } from './dashboard_fixture.mjs'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -105,7 +105,6 @@ async function exercise(t, mode, stream, cut) {
     CUT: cut, REPORT_MODEL: stream ? 'yes' : 'no', ROUTEWISE_ROOT: root, ROUTEWISE_VAR_DIR: file('var'), ROUTEWISE_OPENAI_API_KEY: 'fixture-only',
     ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${upstream}/v1` }
   assert.equal(spawnSync(bin, ['setup-token'], { env }).status, 0)
-  const token = readFileSync(file('xdg/routewise/routewise-token'), 'utf8').trim()
   const probe = http.createServer()
   const port = await listen(probe)
   await new Promise(resolve => probe.close(resolve))
@@ -113,6 +112,8 @@ async function exercise(t, mode, stream, cut) {
   const child = spawn(bin, ['serve', '--port', String(port)], { env, stdio: ['ignore', 'ignore', 'pipe'] })
   try {
     await waitForRoutewise(child, url)
+    const session = await dashboardSession(url)
+    const token = await managedKey(url, session)
     const response = await fetch(url + '/v1/chat/completions', {
       method: 'POST', signal: AbortSignal.timeout(45000),
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -120,7 +121,6 @@ async function exercise(t, mode, stream, cut) {
         messages: [{ role: 'user', content: 'Increment once' }] }),
     })
     const raw = await response.text()
-    const session = await dashboardSession(url)
     const activity = await fetch(url + '/api/activity', { headers: session })
     assert.equal(activity.status, 200)
     const { events } = await activity.json()

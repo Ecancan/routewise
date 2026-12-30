@@ -1,5 +1,7 @@
 # Orchestration model discovery and direct chat
 
+Use an active Client or Shared key from **API Keys**, with explicit model access. Never use the server `routewise-token` file, even on loopback.
+
 `GET /v1/models` and `POST /v1/chat/completions` require the Routewise client bearer, not a dashboard cookie; an anonymous `GET /v1/models` returns `401`. Supply `ROUTEWISE_API_KEY` through your existing secret environment. This example targets the default loopback address directly and passes the header via stdin, not process arguments (curl 7.55.0 or later):
 
 ```sh

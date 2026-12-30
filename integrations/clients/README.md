@@ -1,8 +1,11 @@
 # Routewise client setup
 
+Use an active Client or Shared key from **API Keys**, with explicit model access. Never use the server `routewise-token` file, even on loopback.
+
 On the **client machine** (macOS or Linux, curl and Node.js 22+), open **API Keys → Set up a client** and copy the install or device test command into a terminal in any folder. No checkout is needed. Both commands download `/install-client.sh` from the selected Routewise origin and execute it locally. Only run code from a trusted server. The installer unpacks the bundled modules in a private temporary directory and removes them on exit. It does not install Node.js.
 
 For development, the equivalent commands below run from a trusted Routewise checkout. The client uses an existing Routewise proxy: either `http://127.0.0.1:8766` on this machine, or a trusted remote HTTPS origin. Do not append `/v1` to `--url`. The installer does not start a server or require SSH, a VM, npm, or a Hermes installation.
+
 
 ```sh
 node integrations/clients/setup.mjs --client openidea --url https://routewise.example --dry-run

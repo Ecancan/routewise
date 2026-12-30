@@ -170,7 +170,7 @@ Edit `var/routes.json`. The settings that matter for a server install:
   OpenRouter models, never a paid one".
 - `allowed_hosts` is filled in at [Step 9](#step-9--publish-privately-with-tailscale).
 
-Create the bearer token that clients will use (stored with mode `0600`, value never printed):
+Initialize the private server file (mode `0600`). Keep it on upgrades. It is not a client key and grants no HTTP access:
 
 ```bash
 bin/routewise setup-token
@@ -341,8 +341,7 @@ completion **without** the bearer token returns `401`.
 
 ## Step 10 — Connect Hermes Agent and OpenCode
 
-Copy the token to each client privately (for example `scp`), save it as a file with mode `0600` and **no
-trailing newline**, and point the client at the router. The model is always `auto`.
+Sign in to **API Keys** (`/dashboard#/api-keys`) as administrator. Issue a Client key per installation (or an intentional Shared key), set model permissions and save the one-time value privately. For `auto`, grant the alias and allowed concrete targets, or explicitly inherit router access. Keep file-based keys at mode `0600` without a trailing newline. Never distribute `routewise-token`.
 
 ### Hermes Agent
 
@@ -424,9 +423,8 @@ Run `opencode models | grep routewise` and select `routewise/auto`.
 A healthy `/health` proves nothing about inference. Verify each route with a real request:
 
 ```bash
-TOKEN=$(cat ~/.config/routewise/remote-token)
-URL=https://<router-host>.<tailnet>.ts.net/v1/chat/completions
-curl -s "$URL" -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+URL='https://<router-host>.<tailnet>.ts.net/v1/chat/completions'
+printf 'Authorization: Bearer %s\n' "$(cat ~/.config/routewise/remote-token)" | curl -s "$URL" -H @- -H 'content-type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"Write a Python one-liner that reverses a string s."}]}'
 ```
 
@@ -473,7 +471,7 @@ Also confirm from Hermes: `hermes chat -m routewise -q 'Reply exactly OK' -Q`.
 
 **Is this an OpenAI-compatible proxy?**
 Yes. Routewise serves `/v1/chat/completions` (streaming and tool calls) and authenticated `/v1/models`.
-Send the Routewise client bearer; anonymous model discovery returns `401`. The unfiltered list always includes
+Send the Routewise client bearer; anonymous model discovery returns `401`. With inherited access the unfiltered list includes
 legacy `auto` and may include enabled `auto-*` profiles and eligible direct `provider/model` IDs,
 subject to the effective capability matrix, readiness and catalog policy. The `?provider=openrouter`
 filter excludes `auto` and all profiles. Visibility is not a lasting

@@ -88,27 +88,6 @@ pub(crate) fn metadata(body: &mut Value, meta: &mut Value) -> Result<(), &'stati
     rename(meta, "swarm_id", "orchestration_id")
 }
 
-pub(crate) fn bindings() -> Result<String, &'static str> {
-    fn read(name: &str) -> Result<Option<String>, &'static str> {
-        match std::env::var(name) {
-            Ok(v) => Ok(Some(v)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(_) => Err("Invalid Orchestration bindings"),
-        }
-    }
-    let canonical = read("ROUTEWISE_ORCHESTRATION_BINDINGS")?;
-    let legacy = read("ROUTEWISE_SWARM_BINDINGS")?;
-    if let (Some(a), Some(b)) = (&canonical, &legacy) {
-        if a != b {
-            let parsed = serde_json::from_str::<Value>(a).ok();
-            if parsed.is_none() || parsed != serde_json::from_str::<Value>(b).ok() {
-                return Err("Conflicting Orchestration binding variables");
-            }
-        }
-    }
-    Ok(canonical.or(legacy).unwrap_or_else(|| "{}".into()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

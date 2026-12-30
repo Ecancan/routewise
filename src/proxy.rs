@@ -2253,19 +2253,17 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                 sink.send_json(200, &out);
             }
             _ if route == "/v1/models" => {
-                let master = req.headers.get_all("authorization").iter().count() == 1 && management::bearer(app, req);
-                let scoped = if master { None } else { crate::client_tokens::authenticate(req) };
-                if !master && scoped.is_none() {
-                    sink.error(401, "invalid local bearer token");
+                let Some(scoped) = crate::client_tokens::authenticate(req) else {
+                    sink.error(401, "Invalid client key");
                     return Ok(());
-                }
+                };
                 let key = app.key();
                 // Profiles still use the matrix when direct IDs are hidden.
                 if !key.is_empty() && std::env::var_os("ROUTEWISE_MATRIX").is_none()
                     && matrix_path(&cfg) == paths::matrix_json() {
                     matrix::maybe_refresh(&cfg, &key);
                 }
-                match orchestration_catalog::listing(&cfg, &key, Some(req), scoped.as_ref()) {
+                match orchestration_catalog::listing(&cfg, &key, Some(req), Some(&scoped)) {
                     Ok(data) => sink.send_json(200, &data),
                     Err(reason) => sink.error(400, reason),
                 }
@@ -2343,20 +2341,17 @@ const ROLES: [&str; 6] = [
 ];
 
 /// POST /v1/chat/completions.
-pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: Option<&crate::client_tokens::Client>) -> Result<(), Failure> {
+pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: &crate::client_tokens::Client) -> Result<(), Failure> {
     let mut cfg = app.cfg();
     if let Err(e)=admission::cap(&mut body){sink.error(400,&e.message);return Ok(())}
-    if let Some(client) = scoped {
-        let requested = s(&body,"model");
-        if !client.allows(requested) { sink.error(403,"Model is not allowed for this client"); return Ok(()); }
+    if !scoped.allows(s(&body, "model")) {
+        sink.error(403, "Model is not allowed for this client");
+        return Ok(());
     }
-    let Ok(scope)=crate::orchestration_runtime::prepare(app,req,&cfg,&mut body,scoped) else{sink.error(403,"Agent scope denied");return Ok(())};
+    let Ok(scope)=crate::orchestration_runtime::prepare(app,&cfg,&mut body,scoped) else{sink.error(403,"Agent scope denied");return Ok(())};
     let subscription=scope.as_ref().is_some_and(|r|r.subscription)||body["metadata"]["subscription_only"]==true;
     body.as_object_mut().unwrap().remove("metadata");
-    let client = match scoped {
-        Some(client) => client.identity(&req.peer),
-        None => clients::identify(&req.headers, &req.peer),
-    };
+    let client = scoped.identity(&req.peer);
     let msgs = messages(&body);
     let requested = s(&body, "model");
     if requested.is_empty() || msgs.is_empty() {
@@ -2365,18 +2360,10 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: Option<&
     }
 
     let session = session_key(&body, &req.headers);
-    let session = scoped.map(|client| format!("{}:{session}", client.id)).unwrap_or(session);
+    let session = format!("{}:{session}", scoped.id);
     let sid = util::sha256_hex(session.as_bytes())[..12].to_string();
     // Opaque per-turn correlation id for the evolution/linkage feature.
-    let explicit_turn = match req.header("X-Routewise-Turn") {
-        "" => req.header("X-Jev-Turn"),
-        v => v,
-    };
-    let turn_id = if explicit_turn.is_empty() || scoped.is_some() {
-        util::uuid_hex()
-    } else {
-        util::take_chars(explicit_turn, 200)
-    };
+    let turn_id = util::uuid_hex();
     if msgs
         .iter()
         .any(|m| !m.is_object() || !ROLES.contains(&util::str_or(m, "role", "\u{0}")))
@@ -2393,9 +2380,11 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: Option<&
     };
     let flow = crate::flow::Flow::start(&client, requested, scope.as_ref());
     flow.request(messages(&body).len(), body["tools"].as_array().map_or(0, Vec::len), body["stream"] == true);
-    if requested != "auto" || scope.is_some() || subscription || scoped.is_some() {
-        let turn = if scope.is_some() && scoped.is_none(){Turn{flow,sid:util::uuid_hex(),turn_id:util::uuid_hex(),client:Value::Null,eval_ctx:None}}else{Turn { flow, sid, turn_id, client, eval_ctx: None }};
-        let result = orchestration_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None,scoped.map(|c| (c,Some(req))),None);
+    // Only unrestricted, ordinary Auto may use the full decision and retry chain.
+    // Explicit model lists must constrain every executable target before ranking.
+    if requested != "auto" || scope.is_some() || subscription || !scoped.unrestricted_models() {
+        let turn = Turn { flow, sid, turn_id, client, eval_ctx: None };
+        let result = orchestration_direct::chat(app, &cfg, &turn, &body, requested, client_only, sink,scope.as_ref(),subscription,None,Some((scoped, Some(req))),None);
         if result.is_err() { turn.flow.end(if sink.disconnected() { "stopped" } else { "error" }); }
         return result;
     }
@@ -2452,6 +2441,13 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: Option<&
         client,
         eval_ctx,
     };
+    if !crate::client_tokens::authenticate(req).is_some_and(|current| {
+        current.principal == scoped.principal && current.unrestricted_models()
+    }) {
+        sink.error(403, "Client access changed");
+        turn.flow.end("error");
+        return Ok(());
+    }
     let result = execute_auto(app, &cfg, &key, &body, &turn, sink, decision, client_only);
     if result.is_err() { turn.flow.end(if sink.disconnected() { "stopped" } else { "error" }); }
     result

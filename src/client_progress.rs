@@ -1,6 +1,5 @@
 //! Opt-in request-local progress, independent of the dashboard journal and SSE.
 use crate::{
-    management,
     server::{App, Req, Sink},
     util,
 };
@@ -135,17 +134,7 @@ pub fn run(
 }
 
 pub fn get(app: &App, req: &Req, sink: &Sink) {
-    let allowed = req.headers.get_all("authorization").iter().count() == 1
-        && (management::bearer(app, req)
-            || app.runtime.binding(req).is_some_and(|binding| {
-                let Some(id) = binding["client"].as_str() else {
-                    return false;
-                };
-                let cfg = app.cfg.read().unwrap_or_else(|e| e.into_inner());
-                let client = &cfg["orchestration"]["clients"][id];
-                client["enabled"] == true && client["owner"] == binding["owner"]
-            }));
-    if !allowed {
+    if crate::client_tokens::authenticate(req).is_none() {
         return sink.error(401, "Invalid inference bearer");
     }
     let query = req.query();

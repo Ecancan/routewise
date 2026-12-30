@@ -536,14 +536,13 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
         sink.error(403, "same-origin loopback required");
         return Ok(());
     }
-    let master = req.headers.get_all("authorization").iter().count() == 1 && management::bearer(app, req);
-    let scoped_client = if req.path == "/v1/chat/completions" && !master {
+    let scoped_client = if req.path == "/v1/chat/completions" {
         crate::client_tokens::authenticate(req)
     } else {
         None
     };
     let authenticated = if req.route().starts_with("/v1/") {
-        master || scoped_client.is_some() || (req.route()=="/v1/chat/completions" && app.runtime.binding(req).is_some())
+        scoped_client.is_some()
     } else if management::session_only(req.route()) {
         management::session_user(app, req).is_some_and(|u| management::ready_account(&u))
     } else {
@@ -553,7 +552,7 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
         let message = if management::session_only(req.route()) {
             "Sign in to continue"
         } else {
-            "invalid local bearer token"
+            "Invalid client key"
         };
         sink.error(401, message);
         return Ok(());
@@ -596,10 +595,11 @@ fn handle_post(app: &App, req: &Req, sink: &Sink) -> Result<(), crate::http::Fai
             sink.error(400, reason);
             return Ok(());
         }
-        if let Some(client) = scoped_client.as_ref() {
-            return proxy::chat(app, req, body, sink, Some(client));
-        }
-        return crate::client_progress::run(app, req, sink, || proxy::chat(app, req, body, sink, None));
+        let Some(client) = scoped_client.as_ref() else {
+            sink.error(401, "Invalid client key");
+            return Ok(());
+        };
+        return crate::client_progress::run(app, req, sink, || proxy::chat(app, req, body, sink, client));
     }
     sink.error(404, "not found");
     Ok(())
@@ -648,7 +648,7 @@ pub fn build_app(port: u16) -> Result<App, String> {
     Ok(App {
         progress: Default::default(),
         dag: Default::default(),
-        runtime: crate::orchestration_runtime::Runtime::new(&cfg,&token)?,
+        runtime: crate::orchestration_runtime::Runtime::new(&cfg)?,
         cfg: RwLock::new(cfg),
         local_token: token,
         config_path,

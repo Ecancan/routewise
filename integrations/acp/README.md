@@ -1,5 +1,7 @@
 # Routewise as an ACP v1 agent
 
+Use an active Client or Shared key from **API Keys**, with explicit model access. Never use the server `routewise-token` file, even on loopback.
+
 Enable ACP in Dashboard → Integrations. Run the standalone adapter **on the IDE machine**. In an ACP stdio editor use command `node` (22+) and argument `/absolute/path/to/routewise-acp.mjs`. No SSH, VM, Hermes or OpenCode is required.
 
 - `ROUTEWISE_URL`: the local proxy origin (e.g. `http://127.0.0.1:8766`) or the existing remote HTTPS origin, without `/v1`. Redirects are not followed.
