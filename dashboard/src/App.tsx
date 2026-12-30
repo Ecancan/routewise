@@ -67,7 +67,8 @@ import { RoutingPage } from '@/pages/RoutingPage'
 import { PoolPage } from '@/pages/PoolPage'
 import { MatrixPage } from '@/pages/MatrixPage'
 import { WorkerPage } from '@/pages/WorkerPage'
-import { IntegrationsPage } from '@/pages/IntegrationsPage'
+import { useIntegrationStatus } from '@/state/useIntegrationStatus'
+import { IntegrationSettings } from '@/pages/IntegrationsPage'
 import { CustomApisPage } from '@/pages/CustomApisPage'
 import { AccessPage } from '@/pages/AccessPage'
 import { SystemPage } from '@/pages/SystemPage'
@@ -118,6 +119,11 @@ const NAV: { label: string; items: NavItem[] }[] = [
 const STATS_INTERVAL_MS = 30_000
 
 export default function App() {
+  const signedIn = useSession().status === 'signed_in'
+  return <SessionDashboard key={signedIn ? 'signed-in' : 'public'} />
+}
+
+function SessionDashboard() {
   const session = useSession()
   const [page, go] = useRoute()
   const [refreshedAt, setRefreshedAt] = useState<Date | null>(null)
@@ -131,6 +137,12 @@ export default function App() {
   const signedIn = session.status === 'signed_in'
 
   const needsPassword = signedIn && session.user?.must_change_password === true
+  const integrations = useIntegrationStatus(signedIn && !needsPassword)
+  const workerVisible = signedIn && !needsPassword && integrations.data?.['claude-code']?.signed_in === true
+  const redirectWorker = page === 'worker' && signedIn && !needsPassword && integrations.data !== null && !workerVisible
+  useEffect(() => {
+    if (redirectWorker) go('integrations', true)
+  }, [redirectWorker, go])
   const current = page === 'login' ? (needsPassword ? 'account' : 'overview')
     : needsPassword && requiresAccount(page) ? 'account' : page
 
@@ -148,12 +160,14 @@ export default function App() {
 
   return (
     <SidebarProvider>
-      <DashboardShell current={current} go={go} stats={stats} live={live} refreshedAt={refreshedAt} />
+      <DashboardShell integrations={integrations} workerVisible={workerVisible} current={current} go={go} stats={stats} live={live} refreshedAt={refreshedAt} />
     </SidebarProvider>
   )
 }
 
-function DashboardShell({ current, go, stats, live, refreshedAt }: {
+function DashboardShell({ current, go, stats, live, refreshedAt, integrations, workerVisible }: {
+  integrations: ReturnType<typeof useIntegrationStatus>
+  workerVisible: boolean
   current: PageId
   go: (page: PageId) => void
   stats: ReturnType<typeof usePolling<StatsResponse>>
@@ -185,6 +199,7 @@ function DashboardShell({ current, go, stats, live, refreshedAt }: {
               <SidebarGroupContent>
                 <SidebarMenu className="gap-0.5">
                   {group.items.map((item) => {
+                    if (item.id === 'worker' && !workerVisible) return null
                     const label = ROUTES[item.id].label
                     const locked = requiresAccount(item.id) && (!signedIn || needsPassword)
                     const lockReason = needsPassword ? 'password change required' : 'sign-in required'
@@ -251,7 +266,14 @@ function DashboardShell({ current, go, stats, live, refreshedAt }: {
             </Alert>
           ) : null}
           <div key={current} className="enter">
-            <Page id={current} stats={stats} />
+            {current === 'integrations' ? <IntegrationSettings status={integrations} />
+              : current === 'worker' && !integrations.data && integrations.error ? (
+                <Alert>
+                  <AlertDescription>Could not check Claude Code connection.</AlertDescription>
+                  <Button disabled={integrations.pending} onClick={() => void integrations.refresh()}>Retry</Button>
+                </Alert>
+              ) : current === 'worker' && !workerVisible ? <span role="status">Checking Claude Code connection</span>
+              : <Page id={current} stats={stats} />}
           </div>
         </main>
       </SidebarInset>
@@ -281,8 +303,6 @@ function Page({ id, stats }: { id: PageId; stats: ReturnType<typeof usePolling<S
       return <MatrixPage />
     case 'worker':
       return <WorkerPage />
-    case 'integrations':
-      return <IntegrationsPage />
     case 'api-keys':
       return <ApiKeysPage />
     case 'custom':

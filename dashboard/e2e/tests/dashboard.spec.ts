@@ -212,6 +212,7 @@ test.describe('dashboard', () => {
 
   test('signed-in routing edit persists', async ({ page }, info) => {
     const problems = trackPageHealth(page)
+    await page.route('**/api/integrations/status', route => route.fulfill({ json: { 'claude-code': { label: 'Claude Code', signed_in: true, state: 'signed_in' } } }))
     await signIn(page)
     await page.goto('/dashboard#/routing')
     const first = page.getByLabel('First output (seconds)')
@@ -245,6 +246,7 @@ test.describe('dashboard', () => {
 
   test('Claude access toggles save from the worker page', async ({ page }, info) => {
     const problems = trackPageHealth(page)
+    await page.route('**/api/integrations/status', route => route.fulfill({ json: { 'claude-code': { label: 'Claude Code', signed_in: true, state: 'signed_in' } } }))
     await signIn(page)
     await page.goto('/dashboard#/worker')
     const names = ['Worker enabled', 'Claude picks run on Claude Code', 'Anthropic direct']

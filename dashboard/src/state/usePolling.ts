@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+type PollUpdate<T> = T | ((current: T | null) => T | null)
+
 export interface PollResult<T> {
   data: T | null
   error: string | null
   loading: boolean
   pending: boolean
   refresh: () => Promise<void>
-  replace: (data: T) => void
+  replace: (data: PollUpdate<T>) => void
 }
 
 /**
@@ -31,7 +33,11 @@ export function usePolling<T>(
   }, [fetcher, onUnauthorized])
 
   const generation = useRef(0)
-  const replace = useCallback((result: T) => {
+  useEffect(() => () => {
+    // Late responses, including 401s, belong to the unmounted session.
+    generation.current += 1
+  }, [])
+  const replace = useCallback((result: PollUpdate<T>) => {
     generation.current += 1
     setData(result)
     setError(null)

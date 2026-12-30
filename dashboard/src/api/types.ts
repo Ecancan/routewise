@@ -302,7 +302,8 @@ export interface IntegrationState {
 }
 
 export type IntegrationId = 'openrouter' | 'openai-codex' | 'opencode-go' | 'claude-code'
-export type IntegrationsStatus = Record<IntegrationId, IntegrationState>
+export type KeyProvider = 'openrouter' | 'openai-api' | 'anthropic-api'
+export type IntegrationsStatus = Record<IntegrationId | KeyProvider, IntegrationState>
 
 export interface DeviceLogin {
   state: 'idle' | 'starting' | 'waiting' | 'complete' | 'failed' | 'cancelled'

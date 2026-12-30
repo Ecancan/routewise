@@ -1,7 +1,8 @@
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, render, renderHook, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from './App'
+import { usePolling } from '@/state/usePolling'
 import { api } from '@/api/client'
 import { ConfigProvider } from '@/state/config'
 import { SessionProvider } from '@/state/session'
@@ -12,6 +13,7 @@ const response = (body: unknown, status = 200) => Response.json(body, { status }
 function mount(hash: string, signedIn = false, intercept?: (path: string) => Promise<Response> | Response | undefined) {
   window.history.replaceState(null, '', hash)
   const fetcher = vi.fn(async (url: string) => intercept?.(url) ?? (
+    url === '/api/integrations/status' ? response({}) :
     url === '/api/session' || (url === '/api/me' && signedIn) ? response(user) : response({}, 401)
   ))
   vi.stubGlobal('fetch', fetcher)
@@ -21,6 +23,66 @@ function mount(hash: string, signedIn = false, intercept?: (path: string) => Pro
 
 beforeEach(() => vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} }))))
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+function mountWorker(status: () => Response | Promise<Response>) {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  mount('#/worker', true, path => {
+    if (path === '/api/config') return response({})
+    if (path === '/api/integrations/status') return status()
+  })
+}
+
+afterEach(() => vi.useRealTimers())
+
+const connected = () => response({ 'claude-code': { signed_in: true } })
+
+it('keeps the worker draft through a transient poll failure', async () => {
+  const status = vi.fn(connected).mockImplementationOnce(connected).mockImplementationOnce(() => response({}, 503))
+  mountWorker(status)
+  const model = await screen.findByPlaceholderText('claude-sonnet-5-5')
+  await userEvent.type(model, 'draft')
+  await act(() => vi.advanceTimersByTimeAsync(60_000))
+  expect(status).toHaveBeenCalledTimes(2)
+  expect(screen.queryByDisplayValue('draft')).toBe(model)
+  await act(() => vi.advanceTimersByTimeAsync(60_000))
+  expect(screen.queryByDisplayValue('draft')).toBe(model)
+})
+
+it('retries an initial worker status error without leaving the route', async () => {
+  mountWorker(vi.fn(connected).mockImplementationOnce(() => response({}, 503)))
+  await userEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+  await screen.findByPlaceholderText('claude-sonnet-5-5')
+})
+
+it('waits for changed worker status after reauthentication', async () => {
+  let resolveStatus!: (value: Response) => void
+  const next = new Promise<Response>(resolve => { resolveStatus = resolve })
+  mountWorker(vi.fn<() => Response | Promise<Response>>(() => next)
+    .mockImplementationOnce(connected).mockImplementationOnce(() => response({}, 401)))
+  await screen.findByPlaceholderText('claude-sonnet-5-5')
+  await act(() => vi.advanceTimersByTimeAsync(60_000))
+  await userEvent.type(await screen.findByLabelText('E-mail'), user.email)
+  await userEvent.type(screen.getByLabelText('Password'), 'fixture-only')
+  await userEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+  expect(screen.queryByPlaceholderText('claude-sonnet-5-5')).toBeNull()
+  expect(screen.getByText('Checking Claude Code connection')).toBeTruthy()
+  expect(screen.queryByRole('link', { name: /worker/i })).toBeNull()
+  await act(async () => resolveStatus(response({ 'claude-code': { signed_in: false } })))
+  expect(window.location.hash).toBe('#/integrations')
+})
+
+it('ignores a pending worker status 401 after unmount', async () => {
+  let finish!: (value: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const expire = vi.fn()
+  const { unmount } = renderHook(() => usePolling(() => pending.then(async res => {
+    if (!res.ok) throw { status: res.status }
+    return res.json()
+  }), 60_000, false, expire))
+  unmount()
+  await act(async () => finish(response({}, 401)))
+  expect(expire).not.toHaveBeenCalled()
+})
 
 it.each(['#/limits', '#/models'])('protects Models from %s and resumes after sign-in', async hash => {
   const requests = mount(hash, false, path => {

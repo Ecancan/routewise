@@ -36,6 +36,39 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/*', (r) => new URL(r.request().url()).origin === BASE_URL ? r.continue() : r.abort())
 })
 
+test('worker visibility follows Claude Code only', async ({ page }) => {
+  let connected = false
+  await page.route('**/api/integrations/status', route => route.fulfill({ json: {
+    'claude-code': { label: 'Claude Code', signed_in: connected, state: connected ? 'signed_in' : 'cli_missing' },
+    'anthropic-api': { label: 'Anthropic API', signed_in: true, state: 'configured' },
+    'openai-api': { label: 'OpenAI API', signed_in: false, state: 'missing' },
+  } }))
+  await page.goto(route('worker'))
+  await login(page)
+  await expect(title(page, 'Integrations')).toBeVisible()
+  await expect(page.locator('a[href="#/worker"]')).toHaveCount(0)
+  await page.getByText('Set up a Claude subscription').click()
+  await expect(page.getByText('claude auth status', { exact: true })).toBeVisible()
+  for (const [id, prefix] of [['openai-api', 'sk-'], ['anthropic-api', 'sk-ant-']]) {
+    await page.route(`**/api/integrations/${id}`, route => route.fulfill({ json: { status: 'saved', verified: true } }))
+    const form = page.locator(`form[data-provider="${id}"]`)
+    const input = form.locator('input[type=password]')
+    await input.fill(prefix + 'fixture')
+    const request = page.waitForRequest(`**/api/integrations/${id}`)
+    await form.getByText('Verify and save').click()
+    expect((await request).postDataJSON()).toEqual({ api_key: prefix + 'fixture' })
+    await expect(input).toHaveValue('')
+  }
+  connected = true
+  await page.getByText('Check again', { exact: true }).first().click()
+  if (await toggle(page).isVisible()) await toggle(page).click()
+  await page.getByRole('link', { name: 'Claude Code worker', exact: true }).click()
+  await expect(title(page, 'Claude Code worker')).toBeVisible()
+  connected = false
+  await page.reload()
+  await expect(title(page, 'Integrations')).toBeVisible()
+})
+
 test('all dashboard routes obey the same access policy', async ({ page }, info) => {
   test.setTimeout(90_000)
   const screenshots = path.join(ARTIFACTS_DIR, 'screenshots')
@@ -52,7 +85,8 @@ test('all dashboard routes obey the same access policy', async ({ page }, info) 
   }
   await page.goto(route('overview'))
   if (await toggle(page).isVisible()) await toggle(page).click()
-  for (const [id, label] of protectedRoutes.filter(([id]) => id !== 'account')) {
+  await expect(page.locator('a[href="#/worker"]')).toHaveCount(0)
+  for (const [id, label] of protectedRoutes.filter(([id]) => id !== 'account' && id !== 'worker')) {
     const link = page.getByRole('link', { name: `${label}, sign-in required`, exact: true })
     await expect(link).toHaveAttribute('href', `#/${id}`)
   }
@@ -80,6 +114,7 @@ test('all dashboard routes obey the same access policy', async ({ page }, info) 
     '/api/me', '/api/stats', '/api/limits', '/api/activity/summary',
   ].includes(url))).toEqual([])
 
+  await page.route('**/api/integrations/status', route => route.fulfill({ json: { 'claude-code': { label: 'Claude Code', signed_in: true, state: 'signed_in' } } }))
   await page.goto(route('orchestration'))
   await login(page)
   await expect(title(page, 'Orchestration')).toBeVisible()

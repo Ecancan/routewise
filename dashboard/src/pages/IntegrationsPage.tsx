@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { notifySaved, notifySaveError } from '@/lib/save-feedback'
 import { api, ApiError, call } from '@/api/client'
-import type { DeviceLogin, IntegrationId, IntegrationState, IntegrationsStatus } from '@/api/types'
+import type { DeviceLogin, IntegrationId, IntegrationState, KeyProvider } from '@/api/types'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -26,9 +26,9 @@ import { Panel } from '@/components/app/Panel'
 import { StatusDot } from '@/components/app/StatusDot'
 import { formatRelative } from '@/lib/format'
 import { useSession } from '@/state/session-context'
-import { usePolling } from '@/state/usePolling'
+import { useIntegrationStatus } from '@/state/useIntegrationStatus'
 
-const ORDER: IntegrationId[] = ['openai-codex', 'claude-code', 'opencode-go', 'openrouter']
+const ORDER: (IntegrationId | KeyProvider)[] = ['openai-codex', 'openai-api', 'claude-code', 'anthropic-api', 'opencode-go', 'openrouter']
 
 const HOST_COMMAND: Partial<Record<IntegrationId, string>> = {
   'openai-codex': 'codex login --device-auth',
@@ -82,9 +82,11 @@ function TransportPanel() {
 }
 
 export function IntegrationsPage() {
-  const session = useSession()
-  const fetchStatus = useCallback(() => api.integrationsStatus(), [])
-  const status = usePolling<IntegrationsStatus>(fetchStatus, 60_000, false, session.expire)
+  const status = useIntegrationStatus()
+  return <IntegrationSettings status={status} />
+}
+
+export function IntegrationSettings({ status }: { status: ReturnType<typeof useIntegrationStatus> }) {
   const [device, setDevice] = useState<IntegrationId | null>(null)
 
   return (
@@ -115,8 +117,10 @@ export function IntegrationsPage() {
           {ORDER.map((id) => {
             const info = status.data?.[id]
             if (!info) return null
-            return id === 'openrouter' ? (
-              <OpenRouterCard key={id} info={info} refresh={status.refresh} onSaved={(next) => { if (status.data) status.replace({ ...status.data, openrouter: next }) }} />
+            return id === 'openrouter' || id === 'openai-api' || id === 'anthropic-api' ? (
+              <ProviderKeyCard provider={id} key={id} info={info} refresh={status.refresh} onSaved={(next) =>
+                status.replace((current) => current && { ...current, [id]: next })
+              } />
             ) : (
               <SubscriptionCard key={id} id={id} info={info} refresh={status.refresh} onSignIn={() => setDevice(id)} />
             )
@@ -183,6 +187,22 @@ function SubscriptionCard({ id, info, onSignIn, refresh }: { refresh: () => Prom
           )}
         </div>
       </div>
+      {id === 'claude-code' && !info.signed_in && (
+        <div className="mt-3 space-y-2 text-sm">
+          <p>Subscriptions require the Claude Code worker. For pay-per-token access, use Anthropic API instead. No worker is needed.</p>
+          <details>
+            <summary className="cursor-pointer font-medium">Set up a Claude subscription</summary>
+            <ol className="mt-2 list-decimal space-y-2 pl-5 text-muted-foreground [overflow-wrap:anywhere]">
+              <li>Open a terminal on the router host as the user running Routewise.</li>
+              {info.state === 'cli_missing' && <li>Install or update Claude Code on macOS, Linux or WSL: <code>curl -fsSL https://claude.ai/install.sh | bash</code>. On Windows use <a className="underline" href="https://code.claude.com/docs/en/setup">the Windows installer</a>.</li>}
+              <li>Run <code>claude --version</code>. Make sure the Routewise service can find <code>claude</code> on its PATH.</li>
+              <li>Run <code>claude auth login</code> and select your Claude subscription in the browser, not Console billing.</li>
+              <li>Run <code>claude auth status</code> to confirm the sign-in. Allow up to a minute, then select Check again above.</li>
+              <li>Open Claude Code worker in the sidebar. Turn on Worker enabled and Claude picks run on Claude Code, review permissions and select Save changes.</li>
+            </ol>
+          </details>
+        </div>
+      )}
       {id === 'opencode-go' && info.manage_key && (
         <GoKeyForm key={info.key_revision} info={info} refresh={refresh} />
       )}
@@ -240,7 +260,7 @@ function GoKeyForm({ info, refresh }: { info: IntegrationState; refresh: () => P
   </form>
 }
 
-function OpenRouterCard({ info, refresh, onSaved }: { info: IntegrationState; refresh: () => Promise<void>; onSaved: (next: IntegrationState) => void }) {
+function ProviderKeyCard({ provider, info, refresh, onSaved }: { provider: KeyProvider; info: IntegrationState; refresh: () => Promise<void>; onSaved: (next: IntegrationState) => void }) {
   const [key, setKey] = useState('')
   const [busy, setBusy] = useState(false)
   const inFlight = useRef(false)
@@ -264,26 +284,26 @@ function OpenRouterCard({ info, refresh, onSaved }: { info: IntegrationState; re
     event.preventDefault()
     if (!key) return
     void run(async () => {
-      const result = await api.setOpenRouterKey(key)
+      const result = await call<{ status: string; verified: boolean }>(`/api/integrations/${provider}`, { api_key: key })
       if (result?.status !== 'saved' || result.verified !== true) throw new Error('Unconfirmed key save')
       setKey('')
       onSaved({ ...info, signed_in: true, verified: true, state: 'key_verified', verified_at: null })
-      notifySaved('OpenRouter key verified and saved')
+      notifySaved(`${info.label} key verified and saved`)
     })
   }
   const remove = () => void run(async () => {
-    const result = await api.removeOpenRouterKey()
+    const result = await call<{ status: string }>(`/api/integrations/${provider}`, { remove: true })
     if (result?.status !== 'removed') throw new Error('Unconfirmed key removal')
     onSaved({ ...info, signed_in: false, verified: false, state: 'missing', verified_at: null })
-    notifySaved('OpenRouter key removed')
+    notifySaved(`${info.label} key removed`)
   })
   const verify = () => void run(async () => {
-    if (!(await api.verifyOpenRouterKey())?.verified) throw new Error('Unconfirmed verification')
-    toast.success('OpenRouter accepted the key')
+    if (!(await call<{ verified: boolean }>(`/api/integrations/${provider}/verify`, {}))?.verified) throw new Error('Unconfirmed verification')
+    toast.success(`${info.label} accepted the key`)
   }, false)
   return (
     <Panel title={info.label} description={info.note} actions={<Head info={info} />}>
-      <form onSubmit={save} className="grid gap-3">
+      <form data-provider={provider} onSubmit={save} className="grid gap-3">
         <Field label={info.signed_in ? 'Replace API key' : 'API key'} hint={info.verified_at ? `Last verified ${formatRelative(info.verified_at)}` : undefined}>
           {(id, describedBy) => (
             <div className="flex gap-2">
@@ -291,7 +311,7 @@ function OpenRouterCard({ info, refresh, onSaved }: { info: IntegrationState; re
                 id={id}
                 type="password"
                 autoComplete="off"
-                placeholder="sk-or-"
+                placeholder={provider === 'openrouter' ? 'sk-or-' : provider === 'anthropic-api' ? 'sk-ant-' : 'sk-'}
                 className="font-mono"
                 aria-describedby={describedBy}
                 value={key}
@@ -317,9 +337,9 @@ function OpenRouterCard({ info, refresh, onSaved }: { info: IntegrationState; re
               </AlertDialogTrigger>
               <AlertDialogContent>
                 <AlertDialogHeader>
-                  <AlertDialogTitle>Remove the OpenRouter key</AlertDialogTitle>
+                  <AlertDialogTitle>Remove the {info.label} key</AlertDialogTitle>
                   <AlertDialogDescription>
-                    Jev decisions, the budget route and free models stop until a key is saved again
+                    {provider === 'openrouter' ? 'Jev decisions, the budget route and free models stop until a key is saved again' : 'This API connection will stop. Subscription sign-ins are unaffected.'}
                   </AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
