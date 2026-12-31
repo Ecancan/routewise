@@ -629,6 +629,7 @@ pub(crate) fn chat(
         (None, serde_json::Map::new(), None, util::now())
     };
     let mut choices = Vec::new();
+    let mut ranked_choices: Vec<(f64, Target, String)> = Vec::new();
     let mut high = f64::NEG_INFINITY;
     for (mut t, credential) in candidates {
         let id = &t.id;
@@ -697,12 +698,22 @@ pub(crate) fn chat(
             }
         } else {
             let rank = score(profile, &t);
-            if rank > high {
+            if ranked {
+                ranked_choices.push((rank, t, credential));
+            } else if rank > high {
                 high = rank;
                 choices.clear();
                 choices.push((t, credential));
             }
         }
+    }
+    // A ranked profile keeps every eligible pool member in score order so a rate-limited
+    // or quota-failed pick can fail over to the next one (e.g. a busy free model).
+    if ranked {
+        ranked_choices.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        choices.extend(ranked_choices.into_iter().map(|(_, t, c)| (t, c)));
     }
     let budget_allowed = fixed
         && requested == "auto"
@@ -916,11 +927,11 @@ pub(crate) fn chat(
                 }
             }
         }
-        let retry = fixed
+        let retry = (fixed || ranked)
             && !sink.disconnected()
             && !sink.sse_open()
             && failure.is_some_and(admission::safe)
-            && (choices.peek().is_some() || budget_allowed);
+            && (choices.peek().is_some() || (fixed && budget_allowed));
         send.finish(usage.as_ref(), failure, retry)?;
         let basis = if matches!(target.transport, Transport::OpenRouter) {
             super::cost_basis(usage.as_ref())
