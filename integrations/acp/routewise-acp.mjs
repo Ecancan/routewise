@@ -47,6 +47,11 @@ async function discover(auth, signal = AbortSignal.timeout(10000)) {
   return [...new Set(data.map(row => row.id))]
 }
 
+function normalizeAcpModel(model) {
+  if (model === 'fast') return 'auto-fast'
+  return model
+}
+
 function configOptions(ids, model) {
   return [{id:'model',name:'Model',category:'model',type:'select',currentValue:model,
     options:ids.map(value=>({value,name:value}))}]
@@ -73,7 +78,8 @@ async function handle(line) {
     try {
       const ids = await discover(await headers())
       if (!ids.length) return fail(-32000,'No Routewise models are available to this client')
-      const model = ROUTEWISE_MODEL ?? (ids.includes('auto') ? 'auto' : ids[0])
+      const rawModel = ROUTEWISE_MODEL ?? (ids.includes('auto') ? 'auto' : ids[0])
+      const model = normalizeAcpModel(rawModel)
       if (!ids.includes(model)) return fail(-32000,'ROUTEWISE_MODEL is not available to this client')
       const key = randomUUID()
       sessions.set(key,{messages:[],model})
@@ -86,7 +92,8 @@ async function handle(line) {
   const selection = method === 'session/set_model' || method === 'session/set_config_option'
   if (!selection && method !== 'session/prompt') return fail(-32601,'Method not found')
   if (!session) return fail(-32602,'Unknown session')
-  const model = selection ? (method === 'session/set_model' ? params.modelId : params.value) : session.model
+  const selectedModel = selection ? (method === 'session/set_model' ? params.modelId : params.value) : session.model
+  const model = normalizeAcpModel(selectedModel)
   if (selection && (typeof model !== 'string' || !model || (method === 'session/set_config_option' && params.configId !== 'model'))) {
     return fail(-32602,'Invalid model selection')
   }
