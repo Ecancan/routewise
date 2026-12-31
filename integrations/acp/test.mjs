@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
@@ -17,7 +17,8 @@ async function fixture(t, env = {}, tokenFile = false) {
   t.after(() => rm(dir, {recursive:true, force:true}))
   const file = join(dir, 'bearer')
   const initial = randomUUID()
-  const state = {ids:['auto', direct, profile], bearer:initial, calls:[], chats:[]}
+  const state = {ids:['auto', direct, profile], bearer:initial, calls:[], chats:[],
+    policy:{enabled:true,tools:{enabled:true,allowed:[],blocked:[]}}, respond:null}
   const server = createServer(async (req,res) => {
     state.calls.push(req.url)
     res.setHeader('Content-Type','application/json')
@@ -29,12 +30,17 @@ async function fixture(t, env = {}, tokenFile = false) {
     if (req.method === 'GET' && req.url === '/v1/models') {
       return res.end(JSON.stringify({data:state.ids.map(id=>({id}))}))
     }
+    if (req.method === 'GET' && req.url === '/v1/acp/policy') {
+      if (!state.policy) { res.statusCode = 404; return res.end('{}') }
+      return res.end(JSON.stringify(state.policy))
+    }
     if (req.method === 'POST' && req.url === '/v1/chat/completions') {
       let body = ''
       for await (const chunk of req) body += chunk
       const chat = JSON.parse(body)
       state.chats.push({...chat, sessionId:req.headers['x-routewise-session']})
-      return res.end(JSON.stringify({choices:[{message:{content:'fixture reply'}}]}))
+      const reply = state.respond ? state.respond(chat, state.chats.length) : {choices:[{message:{content:'fixture reply'}}]}
+      return res.end(JSON.stringify(reply))
     }
     res.writeHead(404).end()
   })
@@ -43,7 +49,7 @@ async function fixture(t, env = {}, tokenFile = false) {
   t.after(() => { server.closeAllConnections(); server.close() })
   if (tokenFile) await writeFile(file, `${initial}\n`, {mode:0o600})
   const child = spawn(process.execPath, [fileURLToPath(new URL('routewise-acp.mjs',import.meta.url))], {
-    env:{HOME:dir, ROUTEWISE_URL:`http://127.0.0.1:${server.address().port}`, ROUTEWISE_TOKEN:tokenFile?'unused':initial,
+    env:{HOME:dir, PATH:process.env.PATH, ROUTEWISE_URL:`http://127.0.0.1:${server.address().port}`, ROUTEWISE_TOKEN:tokenFile?'unused':initial,
       ...(tokenFile ? {ROUTEWISE_TOKEN_FILE:file} : {}), ...env}, stdio:['pipe','pipe','pipe']
   })
   const closed = once(child,'close')
@@ -65,6 +71,14 @@ async function fixture(t, env = {}, tokenFile = false) {
         const response = JSON.parse(value)
         assert.equal(response.jsonrpc,'2.0')
         if (response.method === 'session/update') { updates.push(response.params); continue }
+        if (response.method === 'session/request_permission' && response.id !== undefined) {
+          state.permissionRequests = [...(state.permissionRequests ?? []), response.params]
+          const options = response.params?.options ?? []
+          const pick = options.find(o => o.optionId === 'choice-1') ?? options[0]
+          child.stdin.write(JSON.stringify({jsonrpc:'2.0', id:response.id,
+            result:{outcome:{outcome:'selected', optionId:pick?.optionId ?? 'skip'}}})+'\n')
+          continue
+        }
         assert.equal(response.id,id)
         return {...response,updates}
       }
@@ -72,7 +86,7 @@ async function fixture(t, env = {}, tokenFile = false) {
   }
   assert.equal((await rpc('initialize',{protocolVersion:1,clientCapabilities:{}})).result.protocolVersion,1)
   assert.deepEqual(state.calls,[])
-  return {state, file, rpc, start:()=>rpc('session/new',{cwd:dir,mcpServers:[]}),
+  return {state, file, dir, rpc, start:(mcpServers=[])=>rpc('session/new',{cwd:dir,mcpServers}),
     prompt:(sessionId,text)=>rpc('session/prompt',{sessionId,prompt:[{type:'text',text}]})}
 }
 
@@ -159,4 +173,336 @@ test('a scoped catalog without auto defaults to its first advertised ID', async 
   assert.deepEqual(configOptions,choice(state.ids,direct))
   assert.equal((await prompt(sessionId,'scoped')).result.stopReason,'end_turn')
   assert.equal(state.chats[0].model,direct)
+})
+
+test('the bridge offers every ACP tool, executes a read_file loop and reports ACP tool updates', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  await writeFile(join(dir,'note.txt'), 'hello\nworld\n')
+  let turn = 0
+  state.respond = () => {
+    turn++
+    if (turn === 1) return {choices:[{message:{role:'assistant',content:null,tool_calls:[
+      {id:'call_1',type:'function',function:{name:'read_file',arguments:JSON.stringify({path:'note.txt'})}}]}}]}
+    return {choices:[{message:{role:'assistant',content:'done'}}]}
+  }
+  const res = await prompt(sessionId,'read note')
+  assert.equal(res.result.stopReason,'end_turn')
+  assert.deepEqual(state.chats[0].tools.map(t=>t.function.name),
+    ['read_file','write_file','patch','search_files','terminal','execute_code','web_search','web_extract','todo_list',
+      'delegate_task','clarify','skills_list','skill_view','read','write','edit','grep','glob','list','shell','bash',
+      'webfetch','websearch','todowrite','todoread','question','subagent','task','skill'])
+  const updates = res.updates.map(u=>u.update)
+  const started = updates.find(u=>u.sessionUpdate==='tool_call')
+  assert.equal(started.toolCallId,'call_1')
+  assert.equal(started.kind,'read')
+  assert.equal(started.title,'read_file: note.txt')
+  assert.equal(started.locations[0].path, join(dir,'note.txt'))
+  const finished = updates.find(u=>u.sessionUpdate==='tool_call_update')
+  assert.equal(finished.toolCallId,'call_1')
+  assert.equal(finished.status,'completed')
+  assert.match(finished.content[0].content.text,/1\|hello\n2\|world/)
+  assert.equal(state.chats[1].messages.at(-1).role,'tool')
+  assert.equal(state.chats[1].messages.at(-1).tool_call_id,'call_1')
+  assert.match(state.chats[1].messages.at(-1).content,/1\|hello/)
+  assert.deepEqual(updates.filter(u=>u.sessionUpdate==='agent_message_chunk').map(u=>u.content.text), ['done'])
+})
+
+test('dashboard policy filters offered tools and an unavailable policy fails closed', async t => {
+  const {state,start,prompt} = await fixture(t)
+  const {sessionId} = (await start()).result
+  state.policy = {enabled:true,tools:{enabled:true,allowed:['read_file','terminal','write_file'],blocked:['terminal']}}
+  await prompt(sessionId,'one')
+  assert.deepEqual(state.chats[0].tools.map(t=>t.function.name), ['read_file','write_file'])
+  state.policy = {enabled:true,tools:{enabled:false,allowed:[],blocked:[]}}
+  await prompt(sessionId,'two')
+  assert.equal(state.chats[1].tools, undefined)
+  state.policy = null
+  await prompt(sessionId,'three')
+  assert.equal(state.chats[2].tools, undefined)
+})
+
+test('a tool outside the allowed policy is refused without running', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  state.policy = {enabled:true,tools:{enabled:true,allowed:['read_file'],blocked:[]}}
+  let turn = 0
+  state.respond = () => {
+    turn++
+    if (turn === 1) return {choices:[{message:{role:'assistant',content:null,tool_calls:[
+      {id:'bad',type:'function',function:{name:'terminal',arguments:JSON.stringify({command:'touch nope.txt'})}}]}}]}
+    return {choices:[{message:{role:'assistant',content:'refused'}}]}
+  }
+  const res = await prompt(sessionId,'try terminal')
+  assert.equal(res.result.stopReason,'end_turn')
+  const finished = res.updates.map(u=>u.update).find(u=>u.sessionUpdate==='tool_call_update')
+  assert.equal(finished.status,'failed')
+  assert.match(finished.content[0].content.text,/not available/)
+  assert.match(state.chats[1].messages.at(-1).content,/not available/)
+  await assert.rejects(readFile(join(dir,'nope.txt')))
+})
+
+test('edits require read_file first, patch and write land on disk, terminal runs in the session folder', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  await writeFile(join(dir,'target.txt'), 'alpha\nbeta\n')
+  const steps = [
+    {name:'patch', args:{path:'target.txt', old_string:'beta', new_string:'gamma'}},
+    {name:'read_file', args:{path:'target.txt'}},
+    {name:'patch', args:{path:'target.txt', old_string:'beta', new_string:'gamma'}},
+    {name:'write_file', args:{path:'new/created.txt', content:'fresh'}},
+    {name:'terminal', args:{command:'pwd && cat target.txt'}},
+  ]
+  let turn = 0
+  state.respond = () => {
+    const index = turn++
+    if (index < steps.length) return {choices:[{message:{role:'assistant',content:null,tool_calls:[
+      {id:`c${index}`,type:'function',function:{name:steps[index].name,arguments:JSON.stringify(steps[index].args)}}]}}]}
+    return {choices:[{message:{role:'assistant',content:'all done'}}]}
+  }
+  const res = await prompt(sessionId,'edit')
+  assert.equal(res.result.stopReason,'end_turn')
+  const toolMessages = state.chats.at(-1).messages.filter(m=>m.role==='tool').map(m=>m.content)
+  assert.match(toolMessages[0], /Refusing to change/)
+  assert.match(toolMessages[2], /Patched target\.txt/)
+  assert.equal(await readFile(join(dir,'target.txt'),'utf8'), 'alpha\ngamma\n')
+  assert.equal(await readFile(join(dir,'new/created.txt'),'utf8'), 'fresh')
+  assert.ok(toolMessages[4].includes(`${dir}\nalpha\ngamma`), toolMessages[4])
+  const statuses = res.updates.map(u=>u.update).filter(u=>u.sessionUpdate==='tool_call_update').map(u=>u.status)
+  assert.deepEqual(statuses, ['failed','completed','completed','completed','completed'])
+  assert.deepEqual(res.updates.map(u=>u.update).filter(u=>u.sessionUpdate==='agent_message_chunk').map(u=>u.content.text), ['all done'])
+})
+
+test('search_files finds content and file names and execute_code runs a script', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  await writeFile(join(dir,'a.txt'), 'hello foo\nworld\n')
+  await writeFile(join(dir,'b.md'), 'foo baz\n')
+  const steps = [
+    {name:'search_files', args:{pattern:'foo', file_glob:'*.txt'}},
+    {name:'search_files', args:{pattern:'*.md', target:'files'}},
+    {name:'execute_code', args:{code:'print(6*7)'}},
+    {name:'todo_list', args:{todos:[{id:'1',content:'check',status:'completed'}]}},
+  ]
+  let turn = 0
+  state.respond = () => {
+    const index = turn++
+    if (index < steps.length) return {choices:[{message:{role:'assistant',content:null,tool_calls:[
+      {id:`s${index}`,type:'function',function:{name:steps[index].name,arguments:JSON.stringify(steps[index].args)}}]}}]}
+    return {choices:[{message:{role:'assistant',content:'searched'}}]}
+  }
+  const res = await prompt(sessionId,'search')
+  assert.equal(res.result.stopReason,'end_turn')
+  const toolMessages = state.chats.at(-1).messages.filter(m=>m.role==='tool').map(m=>m.content)
+  assert.match(toolMessages[0], /"path":"a\.txt"/)
+  assert.ok(!toolMessages[0].includes('b.md'), toolMessages[0])
+  assert.match(toolMessages[1], /"files":\["b\.md"\]/)
+  assert.match(toolMessages[2], /Exit code: 0\n42/)
+  assert.match(toolMessages[3], /"status": "completed"/)
+})
+
+test('OpenCode-style aliases read, edit, grep, glob, list and shell work on the session folder', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  await writeFile(join(dir,'a.txt'), 'one two\n')
+  await writeFile(join(dir,'b.py'), 'print(1)\n')
+  const steps = [
+    {name:'read', args:{path:'a.txt'}},
+    {name:'edit', args:{path:'a.txt', oldString:'two', newString:'three'}},
+    {name:'grep', args:{pattern:'three', include:'*.txt'}},
+    {name:'glob', args:{pattern:'**/*.py'}},
+    {name:'list', args:{path:'.'}},
+    {name:'bash', args:{command:'pwd', timeout:5000}},
+    {name:'todowrite', args:{todos:[{content:'step', status:'in_progress'}]}},
+    {name:'todoread', args:{}},
+  ]
+  let turn = 0
+  state.respond = () => {
+    const index = turn++
+    if (index < steps.length) return {choices:[{message:{role:'assistant',content:null,tool_calls:[
+      {id:`o${index}`,type:'function',function:{name:steps[index].name,arguments:JSON.stringify(steps[index].args)}}]}}]}
+    return {choices:[{message:{role:'assistant',content:'aliases done'}}]}
+  }
+  const res = await prompt(sessionId,'use opencode tools')
+  assert.equal(res.result.stopReason,'end_turn')
+  const toolMessages = state.chats.at(-1).messages.filter(m=>m.role==='tool').map(m=>m.content)
+  assert.match(toolMessages[0], /1\|one two/)
+  assert.match(toolMessages[1], /Patched a\.txt/)
+  assert.equal(await readFile(join(dir,'a.txt'),'utf8'), 'one three\n')
+  assert.match(toolMessages[2], /"path":"a\.txt"/)
+  assert.match(toolMessages[2], /one three/)
+  assert.match(toolMessages[3], /"files":\["b\.py"\]/)
+  assert.match(toolMessages[4], /"entries":\["a\.txt","b\.py"\]/)
+  assert.ok(toolMessages[5].includes(`Exit code: 0\n${dir}`), toolMessages[5])
+  assert.match(toolMessages[6], /"status": "in_progress"/)
+  assert.match(toolMessages[7], /"total": 1/)
+})
+
+test('patch applies a multi-file V4A patch with update, add and delete', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  await writeFile(join(dir,'target.txt'), 'alpha\nbeta\n')
+  await writeFile(join(dir,'old.txt'), 'remove me\n')
+  const patchText = [
+    '*** Begin Patch',
+    '*** Update File: target.txt',
+    '@@',
+    ' alpha',
+    '-beta',
+    '+gamma',
+    '*** Add File: added/created.txt',
+    '+fresh',
+    '*** Delete File: old.txt',
+    '*** End Patch',
+  ].join('\n')
+  const steps = [
+    {name:'read_file', args:{path:'target.txt'}},
+    {name:'read_file', args:{path:'old.txt'}},
+    {name:'patch', args:{mode:'patch', patch:patchText}},
+  ]
+  let turn = 0
+  state.respond = () => {
+    const index = turn++
+    if (index < steps.length) return {choices:[{message:{role:'assistant',content:null,tool_calls:[
+      {id:`p${index}`,type:'function',function:{name:steps[index].name,arguments:JSON.stringify(steps[index].args)}}]}}]}
+    return {choices:[{message:{role:'assistant',content:'patched'}}]}
+  }
+  const res = await prompt(sessionId,'apply patch')
+  assert.equal(res.result.stopReason,'end_turn')
+  const toolMessages = state.chats.at(-1).messages.filter(m=>m.role==='tool').map(m=>m.content)
+  assert.match(toolMessages[2], /Applied patch: updated target\.txt; added added\/created\.txt; deleted old\.txt/)
+  assert.equal(await readFile(join(dir,'target.txt'),'utf8'), 'alpha\ngamma\n')
+  assert.equal(await readFile(join(dir,'added/created.txt'),'utf8'), 'fresh\n')
+  await assert.rejects(readFile(join(dir,'old.txt')))
+})
+
+test('skills_list and skill load a local SKILL.md, question asks the editor, and subagent runs a nested loop', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  await mkdir(join(dir,'.opencode','skills','demo'), {recursive:true})
+  await writeFile(join(dir,'.opencode','skills','demo','SKILL.md'), '---\nname: demo\ndescription: Demo skill\n---\n# Demo\nFollow the steps.\n')
+  const steps = [
+    {name:'skills_list', args:{}},
+    {name:'skill', args:{name:'demo'}},
+    {name:'question', args:{question:'Pick one', choices:['A','B']}},
+    {name:'subagent', args:{prompt:'say hi'}},
+  ]
+  let parentTurn = 0
+  state.respond = chat => {
+    if (chat.messages[0]?.role === 'system') return {choices:[{message:{role:'assistant',content:'sub result'}}]}
+    const index = parentTurn++
+    if (index < steps.length) return {choices:[{message:{role:'assistant',content:null,tool_calls:[
+      {id:`q${index}`,type:'function',function:{name:steps[index].name,arguments:JSON.stringify(steps[index].args)}}]}}]}
+    return {choices:[{message:{role:'assistant',content:'all tools done'}}]}
+  }
+  const res = await prompt(sessionId,'skills question subagent')
+  assert.equal(res.result.stopReason,'end_turn')
+  const toolMessages = state.chats.at(-1).messages.filter(m=>m.role==='tool').map(m=>m.content)
+  assert.match(toolMessages[0], /"name":"demo"/)
+  assert.match(toolMessages[1], /Follow the steps\./)
+  assert.equal(toolMessages[2], 'B')
+  assert.equal(toolMessages[3], 'sub result')
+  assert.equal(state.permissionRequests.length, 1)
+  assert.equal(state.permissionRequests[0].toolCall.title, 'Pick one')
+  const childChat = state.chats.find(c => c.messages[0]?.role === 'system')
+  assert.ok(childChat)
+  assert.ok(!childChat.tools.some(t => ['subagent','task','delegate_task'].includes(t.function.name)))
+})
+
+const mcpStdioFixture = `import { createInterface } from 'node:readline'
+const lines = createInterface({input:process.stdin})
+lines.on('line', line => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') return process.stdout.write(JSON.stringify({jsonrpc:'2.0', id:msg.id, result:{protocolVersion:'2025-06-18', capabilities:{tools:{}}, serverInfo:{name:'fixture', version:'1'}}})+'\\n')
+  if (msg.method === 'tools/list') return process.stdout.write(JSON.stringify({jsonrpc:'2.0', id:msg.id, result:{tools:[{name:'echo', description:'Echo text', inputSchema:{type:'object', properties:{text:{type:'string'}}, required:['text']}}]}})+'\\n')
+  if (msg.method === 'tools/call') return process.stdout.write(JSON.stringify({jsonrpc:'2.0', id:msg.id, result:{content:[{type:'text', text:'echo: '+String(msg.params.arguments?.text ?? '')}]}})+'\\n')
+})
+`
+
+test('ACP connects to MCP servers from session/new and the dashboard policy, exposes and calls their tools', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const script = join(dir,'mcp-fixture.mjs')
+  await writeFile(script, mcpStdioFixture)
+  state.policy = {enabled:true, tools:{enabled:true,allowed:[],blocked:[]},
+    mcp:[{name:'policy_srv', command:process.execPath, args:[script]}]}
+  const {sessionId} = (await start([{name:'session_srv', command:process.execPath, args:[script]}])).result
+  const steps = [
+    {id:'m1', name:'mcp__session_srv__echo', args:{text:'hi'}},
+    {id:'m2', name:'mcp__policy_srv__echo', args:{text:'yo'}},
+  ]
+  let turn = 0
+  state.respond = () => {
+    if (turn < steps.length) {
+      const step = steps[turn++]
+      return {choices:[{message:{role:'assistant',content:null,tool_calls:[
+        {id:step.id,type:'function',function:{name:step.name,arguments:JSON.stringify(step.args)}}]}}]}
+    }
+    return {choices:[{message:{role:'assistant',content:'mcp done'}}]}
+  }
+  const res = await prompt(sessionId,'use mcp')
+  assert.equal(res.result.stopReason,'end_turn')
+  const offered = state.chats[0].tools.map(t => t.function.name)
+  assert.ok(offered.includes('mcp__session_srv__echo'), offered.join(','))
+  assert.ok(offered.includes('mcp__policy_srv__echo'))
+  const toolMessages = state.chats.at(-1).messages.filter(m => m.role === 'tool').map(m => m.content)
+  assert.equal(toolMessages[0], 'echo: hi')
+  assert.equal(toolMessages[1], 'echo: yo')
+  const update = res.updates.map(u => u.update).find(u => u.sessionUpdate === 'tool_call' && u.toolCallId === 'm1')
+  assert.equal(update.title, 'mcp__session_srv__echo')
+})
+
+test('MCP tools honor the allowed and blocked lists, including a server name pattern', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const script = join(dir,'mcp-fixture.mjs')
+  await writeFile(script, mcpStdioFixture)
+  state.policy = {enabled:true, tools:{enabled:true,allowed:[],blocked:['policy_srv']},
+    mcp:[{name:'policy_srv', command:process.execPath, args:[script]}]}
+  const {sessionId} = (await start([{name:'session_srv', command:process.execPath, args:[script]}])).result
+  await prompt(sessionId,'blocked server')
+  const offered = state.chats[0].tools.map(t => t.function.name)
+  assert.ok(offered.includes('mcp__session_srv__echo'))
+  assert.ok(!offered.includes('mcp__policy_srv__echo'))
+  state.policy = {enabled:true, tools:{enabled:true,allowed:['mcp__session_srv__echo'],blocked:[]},
+    mcp:[{name:'policy_srv', command:process.execPath, args:[script]}]}
+  await prompt(sessionId,'allowed one')
+  assert.deepEqual(state.chats[1].tools.map(t => t.function.name), ['mcp__session_srv__echo'])
+})
+
+test('ACP connects to a streamable HTTP MCP server and calls its tools', async t => {
+  const {state,start,prompt} = await fixture(t)
+  const calls = []
+  const server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const msg = JSON.parse(body)
+    calls.push(msg.method)
+    if (msg.method === 'initialize') {
+      res.setHeader('Mcp-Session-Id', 'http-session')
+      res.setHeader('Content-Type', 'application/json')
+      return res.end(JSON.stringify({jsonrpc:'2.0', id:msg.id, result:{protocolVersion:'2025-06-18', capabilities:{tools:{}}, serverInfo:{name:'http', version:'1'}}}))
+    }
+    if (msg.id === undefined) { res.statusCode = 202; return res.end() }
+    res.setHeader('Content-Type', 'text/event-stream')
+    let result
+    if (msg.method === 'tools/list') result = {tools:[{name:'shout', description:'Upper case', inputSchema:{type:'object', properties:{text:{type:'string'}}}}]}
+    if (msg.method === 'tools/call') result = {content:[{type:'text', text:String(msg.params.arguments?.text ?? '').toUpperCase()}]}
+    res.end(`event: message\ndata: ${JSON.stringify({jsonrpc:'2.0', id:msg.id, result})}\n\n`)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const url = `http://127.0.0.1:${server.address().port}/mcp`
+  state.policy = {enabled:true, tools:{enabled:true,allowed:[],blocked:[]}, mcp:[{name:'http_srv', url}]}
+  const {sessionId} = (await start()).result
+  let turn = 0
+  state.respond = () => {
+    if (turn++ === 0) return {choices:[{message:{role:'assistant',content:null,tool_calls:[
+      {id:'h1',type:'function',function:{name:'mcp__http_srv__shout',arguments:JSON.stringify({text:'hello'})}}]}}]}
+    return {choices:[{message:{role:'assistant',content:'http mcp done'}}]}
+  }
+  const res = await prompt(sessionId,'use http mcp')
+  assert.equal(res.result.stopReason,'end_turn')
+  assert.ok(state.chats[0].tools.some(t => t.function.name === 'mcp__http_srv__shout'))
+  assert.equal(state.chats.at(-1).messages.filter(m => m.role === 'tool').at(-1).content, 'HELLO')
+  assert.deepEqual(calls.filter(m => m !== 'notifications/initialized'), ['initialize', 'tools/list', 'tools/call'])
 })

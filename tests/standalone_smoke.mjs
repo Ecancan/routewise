@@ -188,8 +188,18 @@ test('ACP dashboard persists policy and gates bridge traffic', async t => {
   const policy = {enabled:true,'openai-codex':'auto','claude-code':'native'}
   assert.equal((await save({...policy,extra:'unknown'})).status,400)
   assert.equal((await save(policy)).status,200)
-  assert.deepEqual((await (await fetch(url,{headers})).json()).policy,policy)
+  const defaults = {enabled:true,allowed:[],blocked:[]}
+  assert.deepEqual((await (await fetch(url,{headers})).json()).policy, {...policy, tools:defaults, mcp:[]})
   assert.equal((await ask()).status,200)
+  const restricted = {...policy, tools:{enabled:true, allowed:['read_file','terminal'], blocked:['terminal']},
+    mcp:[{name:'files', command:'npx', args:['-y','server-filesystem','/tmp']}]}
+  assert.equal((await save(restricted)).status,200)
+  const saved = await (await fetch(url,{headers})).json()
+  assert.deepEqual(saved.policy, restricted)
+  assert.ok(saved.available.includes('read_file') && saved.available.includes('shell'))
+  assert.equal((await save({...policy, tools:{enabled:true, allowed:['bad name']}})).status,400)
+  assert.equal((await save({...policy, mcp:[{name:'both', command:'x', url:'https://example.test'}]})).status,400)
+  assert.equal((await save({...policy, tools:{enabled:true, allowed:[]}})).status,200)
   assert.equal((await save({...policy,enabled:false})).status,200)
   assert.equal((await ask()).status,403)
 })
