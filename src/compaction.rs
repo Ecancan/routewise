@@ -237,6 +237,11 @@ fn summarize(cfg: &Value, old: &[Value], provider: &str, model: &str, window: us
             return (t, "model_summary", Some(actual));
         }
     }
+    // No subscription summary (none chosen, or its quota/limit refused it): with
+    // fallback_free_only the same zero-price fallback the router uses for chat writes it.
+    if let Some((t, actual)) = handoff::free_summarize_with(cfg, COMPACT_PROMPT, old, transcript_chars) {
+        return (t, "model_summary", Some(actual));
+    }
     // Deterministic fallback: an extractive excerpt of ~15% of the window.
     let limit = ((window as f64 * 0.15 * CHARS_PER_TOKEN) as usize).min(transcript_chars);
     let excerpt = if rolling {

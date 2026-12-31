@@ -143,6 +143,83 @@ pub(crate) fn summarize_with(
     }
 }
 
+/// LLM summary via a verified zero-price OpenRouter model, for when no subscription
+/// summarizer can serve (none configured, or its quota is exhausted) and policy allows
+/// free fallback (`fallback_free_only: true`). The request pins `max_price` to zero, so a
+/// model that stopped being free is refused upstream instead of billing. `None` on any error.
+pub(crate) fn free_summarize_with(
+    cfg: &Value,
+    prompt: &str,
+    old: &[Value],
+    transcript_chars: usize,
+) -> Option<(String, String)> {
+    if util::get(cfg, "fallback_free_only") != &Value::Bool(true) {
+        return None;
+    }
+    let key = crate::proxy::openrouter_key();
+    if key.is_empty() {
+        return None;
+    }
+    let transcript = claude_worker::render(old, 0, transcript_chars);
+    if transcript.trim().is_empty() {
+        return None;
+    }
+    let mut candidates = crate::catalog::free_models(&key, false, 0.0).ok()?;
+    if candidates.is_empty() {
+        return None;
+    }
+    let (scores, _) = crate::catalog::benchmark_scores(&key, "general");
+    let by_key = crate::catalog::index_scores_by_key(&scores);
+    let sort_key = |m: &Value| {
+        (
+            crate::catalog::catalog_score(&by_key, m).unwrap_or(-1.0),
+            util::num(util::get(m, "created")).unwrap_or(0.0),
+        )
+    };
+    candidates.sort_by(|a, b| {
+        sort_key(b)
+            .partial_cmp(&sort_key(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let base = crate::credentials::base_url(crate::credentials::Api::OpenRouter);
+    let endpoint = format!("{base}/chat/completions");
+    for model in candidates.iter().take(3) {
+        let id = util::str_or(model, "id", "");
+        if id.is_empty() {
+            continue;
+        }
+        let body = json!({
+            "model": id,
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": transcript},
+            ],
+            "provider": {"max_price": {"prompt": 0, "completion": 0, "request": 0}},
+        });
+        let req = crate::http::Request::new(&endpoint, 180.0)
+            .bearer(&key)
+            .no_redirects();
+        let Ok(raw) = crate::inference::post_json(&req, &body, 180) else {
+            continue;
+        };
+        let Ok(value) = crate::inference::chat_json(raw) else {
+            continue;
+        };
+        let text = util::get_str(&value["choices"][0]["message"], "content")
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !text.is_empty() {
+            let actual = util::get_str(&value, "model")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(id);
+            return Some((text, format!("openrouter/{actual}")));
+        }
+    }
+    None
+}
+
 /// Build the body the next model should receive. Returns `None` when no change is needed.
 /// `target`/`model` is the provider about to take over; `failed` the one that just gave up.
 pub fn prepare(
