@@ -202,3 +202,109 @@ for (const mode of ['legacy', 'subscription_pool']) {
   }
 }
 test('worker timeout after SSE heartbeat', t => exercise(t, 'subscription_pool', true, 'timeout'))
+
+// The adapter streams the billing refusal as assistant text and then answers the prompt
+// with a generic -32000. No tool ran, so the proxy must fail over instead of a 422.
+const acpBillingAdapter = `#!/bin/sh
+read -r _
+/bin/cat <<'EOF'
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+EOF
+read -r _
+/bin/cat <<'EOF'
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"e2e","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"default","options":[]}]}}
+EOF
+read -r _
+/bin/cat <<'EOF'
+{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"claude-test","options":[]}]}}
+EOF
+read -r _
+/bin/cat <<'EOF'
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"e2e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Claude Code can't use your Claude subscription, usually because a payment is past due"}}}}
+{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"Authentication required"}}
+EOF
+exec /bin/sleep 30
+`
+
+async function acpRefusal(t, stream) {
+  const home = mkdtempSync(join(tmpdir(), 'rw-acp-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const file = name => join(home, name)
+  for (const name of ['bin', 'var', 'xdg']) mkdirSync(file(name))
+  for (const name of ['effects', 'starts', 'probes']) writeFileSync(file(name), '')
+  const cli = file('bin/claude')
+  writeFileSync(cli, worker, { mode: 0o700 })
+  writeFileSync(file('bin/claude-agent-acp'), acpBillingAdapter, { mode: 0o700 })
+  const mock = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ id: 'mock', model: 'gpt-test', created: 1, object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'alternate' }, finish_reason: 'stop' }] }))
+  })
+  const upstream = await listen(mock)
+  t.after(() => mock.close())
+  const cfg = JSON.parse(readFileSync(join(root, 'data/routes.example.json')))
+  cfg.routing_mode = 'subscription_pool'
+  cfg.decision_backends = [{ provider: 'openrouter', model: 'unused' }]
+  cfg.matrix_refresh = { max_age_seconds: 0 }
+  cfg.anthropic_direct = false
+  cfg.acp = { enabled: true, 'openai-codex': 'auto', 'claude-code': 'auto' }
+  Object.assign(cfg.claude_worker, { enabled: true, binary: cli, timeout_seconds: 30 })
+  const routes = [{ provider: 'anthropic', model: 'claude-test' }, { provider: 'openai-codex', model: 'gpt-test' }]
+  cfg.routes.subscription = routes
+  cfg.pool.subscriptions = routes.map(({ provider }) => ({ provider, credential: provider }))
+  cfg.pool.target_share = { anthropic: 0.5, 'openai-codex': 0.5 }
+  cfg.pool.shortlist_size = 1
+  writeFileSync(file('var/routes.json'), JSON.stringify(cfg))
+  writeFileSync(file('var/capability_matrix.json'), JSON.stringify({
+    models: routes.map((r, i) => ({ ...r, quality: { general: i ? 0.1 : 1 } })),
+  }))
+  const env = { ...dashboardEnv, PATH: file('bin'), HOME: home, XDG_CONFIG_HOME: file('xdg'), TMPDIR: home,
+    ROUTEWISE_ROOT: root, ROUTEWISE_VAR_DIR: file('var'), ROUTEWISE_OPENAI_API_KEY: 'fixture-only',
+    ROUTEWISE_OPENAI_BASE_URL: `http://127.0.0.1:${upstream}/v1` }
+  assert.equal(spawnSync(bin, ['setup-token'], { env }).status, 0)
+  const probe = http.createServer()
+  const port = await listen(probe)
+  await new Promise(resolve => probe.close(resolve))
+  const url = `http://127.0.0.1:${port}`
+  const child = spawn(bin, ['serve', '--port', String(port)], { env, stdio: ['ignore', 'ignore', 'pipe'] })
+  try {
+    await waitForRoutewise(child, url)
+    const session = await dashboardSession(url)
+    const token = await managedKey(url, session)
+    const response = await fetch(url + '/v1/chat/completions', {
+      method: 'POST', signal: AbortSignal.timeout(45000),
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'auto', stream, messages: [{ role: 'user', content: 'Increment once' }] }),
+    })
+    const raw = await response.text()
+    assert.equal(response.status, 200)
+    const data = stream ? raw.split('\n').filter(s => s.startsWith('data:')).map(s => s.slice(5).trim()) : [raw]
+    if (stream) assert.equal(data.pop(), '[DONE]')
+    const content = data.map(s => JSON.parse(s))
+      .map(f => (f.choices[0].message ?? f.choices[0].delta).content).join('')
+    assert.equal(content, 'alternate')
+    const { events } = await (await fetch(url + '/api/activity', { headers: session })).json()
+    const attempts = events.filter(e => e.kind === 'inference')
+    const refused = attempts.find(e => e.provider === 'claude-code')
+    assert.equal(refused.status, 'error')
+    assert.equal(refused.error_class, 'quota')
+    assert.equal(attempts.find(e => e.status === 'complete').provider, 'openai-api')
+    // The native worker was never involved.
+    assert.equal(readFileSync(file('probes'), 'utf8'), '')
+    assert.equal(readFileSync(file('starts'), 'utf8'), '')
+    assert.equal(readFileSync(file('effects'), 'utf8'), '')
+    const [trace] = await (await fetch(url + '/api/activity/flow', { headers: session })).json()
+    assert.ok(trace.events.findIndex(e => e.kind === 'fallback') > 0)
+    assert.equal(trace.events.at(-1).status, 'complete')
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL')
+      await once(child, 'exit')
+    }
+  }
+}
+
+for (const stream of [false, true]) {
+  test(`acp billing refusal fails over (${stream ? 'SSE' : 'JSON'})`, t => acpRefusal(t, stream))
+}
