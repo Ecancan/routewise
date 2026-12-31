@@ -146,6 +146,17 @@ test('all dashboard routes obey the same access policy', async ({ page }, info) 
   expect(faults).toEqual([])
 })
 
+test('System directs clients to managed API Keys', async ({ page }) => {
+  await page.goto(route('system'))
+  await login(page)
+  await expect(page.getByText('Client access', { exact: true })).toBeVisible()
+  await expect(page.locator('dl')).not.toContainText(/sha256|API token/i)
+  await page.locator('dd').getByRole('link', { name: 'API Keys' }).click()
+  await expect(title(page, 'API Keys')).toBeVisible()
+  await page.goto(route('access'))
+  await expect(page.getByText(/Clients use keys you create in API Keys/)).toBeVisible()
+})
+
 test('private 401 drops the page and re-login keeps the protected hash', async ({ page }) => {
   await page.goto(route('system'))
   await login(page)
