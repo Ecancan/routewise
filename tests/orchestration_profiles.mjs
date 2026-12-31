@@ -150,6 +150,26 @@ test('custom profile validation, persistence and assigned-agent deletion protect
   assert.ok(!(await f.ids()).includes(model))
 })
 
+test('a fast speed selector on auto is routed through the auto-fast profile', async t => {
+  const f = await fixture(t)
+  await install(f)
+  assert.equal((await f.chat(200, false, 'auto-fast')).model, 'auto-fast')
+  const routed = f.calls.at(-1).body.model
+  assert.equal(routed, 'c')
+  const priority = await f.chat(200, false, 'auto', { service_tier: 'priority' })
+  assert.equal(priority.model, 'auto-fast')
+  assert.equal(f.calls.at(-1).body.model, routed)
+  assert.ok(!('service_tier' in f.calls.at(-1).body))
+  const speed = await f.chat(200, false, 'auto', { speed: 'fast' })
+  assert.equal(speed.model, 'auto-fast')
+  assert.equal(f.calls.at(-1).body.model, routed)
+  assert.ok(!('speed' in f.calls.at(-1).body))
+  // Without a fast selector the request keeps ordinary auto routing and its fields untouched.
+  await f.chat(200, false, 'auto', { service_tier: 'default' })
+  assert.equal(f.calls.at(-1).body.model, 'c')
+  assert.equal(f.calls.at(-1).body.service_tier, 'default')
+})
+
 test('custom rank strategy selects only within its own pool for JSON, SSE and DAG', async t => {
   const f = await fixture(t)
   await install(f)
