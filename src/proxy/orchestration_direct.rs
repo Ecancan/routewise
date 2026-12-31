@@ -612,10 +612,44 @@ pub(crate) fn chat(
     } else {
         targets.into_values().map(|t| (t, String::new())).collect()
     };
+    // A ranked profile picks only from what can serve right now: a subscription whose busiest
+    // window is at the pool hard limit, or whose credential auth_health benched, drops out
+    // before ranking so the pool's other members (e.g. free OpenRouter models) carry the turn.
+    let (pool_settings, limits, health, now) = if !fixed && ranked {
+        let mut providers: Vec<String> = candidates.iter().map(|(t, _)| t.provider.clone()).collect();
+        providers.sort_unstable();
+        providers.dedup();
+        (
+            Some(pool::settings(cfg)),
+            super::real_limits(120.0, &providers),
+            Some(auth_health::load()),
+            util::now(),
+        )
+    } else {
+        (None, serde_json::Map::new(), None, util::now())
+    };
     let mut choices = Vec::new();
     let mut high = f64::NEG_INFINITY;
     for (mut t, credential) in candidates {
         let id = &t.id;
+        if let Some(settings) = &pool_settings {
+            let used = pool::window_pressure(limits.get(&t.provider), now).0;
+            if pool::hard_limited(settings, used) {
+                continue;
+            }
+            if t.subscription {
+                let cred = if credential.is_empty() {
+                    super::pool_credential(cfg, &t.provider)
+                } else {
+                    credential.clone()
+                };
+                if let Some(health) = &health {
+                    if !auth_health::is_available(&cred, health) {
+                        continue;
+                    }
+                }
+            }
+        }
         if managed.is_some_and(|(c, _)| !c.allows(id)) {
             continue;
         }
