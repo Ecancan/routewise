@@ -506,3 +506,27 @@ test('ACP connects to a streamable HTTP MCP server and calls its tools', async t
   assert.equal(state.chats.at(-1).messages.filter(m => m.role === 'tool').at(-1).content, 'HELLO')
   assert.deepEqual(calls.filter(m => m !== 'notifications/initialized'), ['initialize', 'tools/list', 'tools/call'])
 })
+
+test('prompt content blocks accept file attachments and images from the IDE', async t => {
+  const {state,start,rpc,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  await writeFile(join(dir,'attached.txt'), 'attachment body\n')
+  const withFile = await rpc('session/prompt',{sessionId,prompt:[
+    {type:'text', text:'summarize the attachment'},
+    {type:'resource_link', uri:`file://${join(dir,'attached.txt')}`, name:'attached.txt', mimeType:'text/plain'},
+  ]})
+  assert.equal(withFile.result.stopReason,'end_turn')
+  assert.match(state.chats[0].messages[0].content, /Attached file: attached\.txt/)
+  assert.match(state.chats[0].messages[0].content, /attachment body/)
+  const withImage = await rpc('session/prompt',{sessionId,prompt:[
+    {type:'text', text:'look at this'},
+    {type:'image', mimeType:'image/png', data:'AAAA'},
+  ]})
+  assert.equal(withImage.result.stopReason,'end_turn')
+  const content = state.chats[1].messages.at(-1).content
+  assert.ok(Array.isArray(content))
+  assert.equal(content[0].text, 'look at this')
+  assert.equal(content[1].image_url.url, 'data:image/png;base64,AAAA')
+  const bad = await rpc('session/prompt',{sessionId,prompt:[{type:'mystery'}]})
+  assert.equal(bad.error.code, -32602)
+})

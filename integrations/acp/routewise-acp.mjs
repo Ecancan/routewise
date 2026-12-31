@@ -1356,6 +1356,65 @@ function closeSessionMcp(session) {
   session.mcp?.clear()
 }
 
+async function readAttachedText(uri) {
+  let abs = null
+  if (typeof uri === 'string') {
+    if (uri.startsWith('file://')) { try { abs = decodeURIComponent(new URL(uri).pathname) } catch {} }
+    else if (uri.startsWith('/')) abs = uri
+  }
+  if (!abs) return null
+  try {
+    const st = await stat(abs)
+    if (!st.isFile() || st.size > 200000) return null
+    const text = await readFile(abs, 'utf8')
+    if (text.slice(0, 4096).includes('\0')) return null
+    return {path:abs, text}
+  } catch { return null }
+}
+
+async function buildPromptContent(session, blocks) {
+  const parts = []
+  const images = []
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') return {error:'Expected prompt content blocks'}
+    const type = block.type
+    if (type === 'text') {
+      if (typeof block.text !== 'string') return {error:'Invalid text block'}
+      if (block.text) parts.push(block.text)
+    } else if (type === 'resource_link') {
+      const name = str(block.name ?? block.title ?? block.uri ?? 'attachment')
+      const attached = await readAttachedText(block.uri)
+      if (attached) parts.push(`[Attached file: ${name} (${displayPath(attached.path, session.cwd)})]\n${attached.text}`)
+      else parts.push(`[Attached reference: ${name}${block.uri ? ` (${block.uri})` : ''}${block.mimeType ? `, ${block.mimeType}` : ''}]`)
+    } else if (type === 'resource') {
+      const res = block.resource && typeof block.resource === 'object' ? block.resource : {}
+      const uri = res.uri ?? block.uri
+      const name = str(res.name ?? res.title ?? block.name ?? uri ?? 'attachment')
+      if (typeof res.text === 'string') parts.push(`[Attached file: ${name}]\n${res.text}`)
+      else if (typeof res.blob === 'string' && str(res.mimeType).startsWith('image/')) images.push({mimeType:res.mimeType, data:res.blob})
+      else {
+        const attached = await readAttachedText(uri)
+        if (attached) parts.push(`[Attached file: ${name} (${displayPath(attached.path, session.cwd)})]\n${attached.text}`)
+        else parts.push(`[Attached reference: ${name}${uri ? ` (${uri})` : ''}]`)
+      }
+    } else if (type === 'image') {
+      if (typeof block.data !== 'string' || !block.data || typeof block.mimeType !== 'string' || !block.mimeType.startsWith('image/')) {
+        return {error:'Invalid image block'}
+      }
+      images.push({mimeType:block.mimeType, data:block.data})
+    } else if (type === 'audio') {
+      parts.push(`[Audio attached${block.mimeType ? `: ${block.mimeType}` : ''}; audio cannot be processed by this bridge]`)
+    } else {
+      return {error:`Unsupported prompt block: ${String(type ?? 'missing type')}`}
+    }
+  }
+  const text = parts.join('\n\n')
+  if (!images.length) return {content:text}
+  const content = [{type:'text', text:text || ' '},
+    ...images.map(image => ({type:'image_url', image_url:{url:`data:${image.mimeType};base64,${image.data}`}}))]
+  return {content}
+}
+
 // ------------------------------------------------------------- ACP protocol
 
 function normalizeAcpModel(model) {
@@ -1420,8 +1479,12 @@ async function handle(line) {
   if (selection && (typeof model !== 'string' || !model || (method === 'session/set_config_option' && params.configId !== 'model'))) {
     return fail(-32602,'Invalid model selection')
   }
-  if (!selection && (!Array.isArray(params.prompt) || !params.prompt.length ||
-    !params.prompt.every(p=>p?.type==='text' && typeof p.text==='string'))) return fail(-32602,'Expected text blocks')
+  if (!selection && (!Array.isArray(params.prompt) || !params.prompt.length)) return fail(-32602,'Expected prompt content blocks')
+  let promptContent = null
+  if (!selection) {
+    promptContent = await buildPromptContent(session, params.prompt)
+    if (promptContent.error) return fail(-32602, promptContent.error)
+  }
   if (session.active) return fail(-32000,'Session busy')
   const active = session.active = new AbortController()
   session.signal = active.signal
@@ -1451,7 +1514,7 @@ async function handle(line) {
     const offered = [...offeredLocal, ...mcpDefs]
     const offeredNames = new Set(offered.map(d => d.function.name))
     session.toolEnv = {model, auth, offered, depth:0}
-    let messages = [...session.messages,{role:'user',content:params.prompt.map(p=>p.text).join('\n')}]
+    let messages = [...session.messages,{role:'user',content:promptContent.content}]
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
       const payload = {model,stream:false,messages}
       if (offered.length) payload.tools = offered
