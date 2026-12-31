@@ -326,6 +326,14 @@ fn messages(body: &Value) -> &[Value] {
         .unwrap_or(&[])
 }
 
+/// Whether the request carries a per-request fast/priority speed selector: OpenAI/Codex/Hermes
+/// `service_tier: "priority" | "fast"` or Anthropic `speed: "fast"`. Routewise expresses fast as
+/// the `auto-fast` model id, so these selectors are consumed at routing time and never forwarded.
+fn fast_speed_requested(body: &Value) -> bool {
+    let word = |key: &str| s(body, key).trim().to_ascii_lowercase();
+    matches!(word("service_tier").as_str(), "priority" | "fast") || word("speed") == "fast"
+}
+
 // Requirements come from all normalized messages, never from caller routing flags.
 struct Images {
     count: usize,
@@ -2402,12 +2410,34 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: &crate::
     let subscription=scope.as_ref().is_some_and(|r|r.subscription)||body["metadata"]["subscription_only"]==true;
     body.as_object_mut().unwrap().remove("metadata");
     let client = scoped.identity(&req.peer);
-    let msgs = messages(&body);
-    let requested = s(&body, "model");
-    if requested.is_empty() || msgs.is_empty() {
+    let requested_raw = s(&body, "model").to_string();
+    if requested_raw.is_empty() || messages(&body).is_empty() {
         sink.error(400, "model and nonempty messages required");
         return Ok(());
     }
+    // A client that asks for fast speed on `auto` is served by the `auto-fast` profile: fast is a
+    // routing decision here, not an upstream per-request flag. The selectors are consumed so no
+    // upstream ever sees (or bills) them. Without an enabled, allowed `auto-fast` profile the
+    // request keeps its ordinary `auto` routing.
+    let mut requested = requested_raw.as_str();
+    if fast_speed_requested(&body)
+        && matches!(requested, "auto" | "auto-fast")
+    {
+        let mapped = requested == "auto"
+            && orchestration_catalog::enabled_profile(&cfg, "auto-fast").is_some()
+            && scoped.allows("auto-fast");
+        if let Some(object) = body.as_object_mut() {
+            object.remove("service_tier");
+            object.remove("speed");
+            if mapped {
+                object.insert("model".into(), json!("auto-fast"));
+            }
+        }
+        if mapped {
+            requested = "auto-fast";
+        }
+    }
+    let msgs = messages(&body);
 
     let session = session_key(&body, &req.headers);
     let session = format!("{}:{session}", scoped.id);
@@ -2557,6 +2587,17 @@ fn execute_auto(app: &App, cfg: &Value, key: &str, body: &Value, turn: &Turn,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fast_speed_selectors_are_recognized() {
+        assert!(fast_speed_requested(&json!({"service_tier": "priority"})));
+        assert!(fast_speed_requested(&json!({"service_tier": " FAST "})));
+        assert!(fast_speed_requested(&json!({"speed": "fast"})));
+        assert!(!fast_speed_requested(&json!({"service_tier": "default"})));
+        assert!(!fast_speed_requested(&json!({"service_tier": "auto"})));
+        assert!(!fast_speed_requested(&json!({"speed": "standard"})));
+        assert!(!fast_speed_requested(&json!({"model": "auto"})));
+    }
+
     #[test]
     fn pool_model_follows_the_task_not_each_message() {
         // Same task keeps the model at any context size.
