@@ -75,7 +75,7 @@ function AccountsPanel() {
   return (
     <Panel
       title="Accounts"
-      description="People sign in with e-mail and password. Harnesses keep using the router's API token"
+      description="Sign in to the panel with your email and password. Clients use keys you create in API Keys."
       actions={<PasswordDialog mode="add" busy={busy} onSubmit={(email, password) => act(() => api.addUser(email, password), 'Account added')} />}
       bodyClassName="p-0 pt-4"
     >

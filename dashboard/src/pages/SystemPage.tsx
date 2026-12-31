@@ -41,11 +41,11 @@ export function SystemPage() {
               <Row label="Revision" value={<span className="font-mono">{info.revision ?? 'Not a git checkout'}</span>} />
               <Row label="Configuration file" value={<span className="font-mono">{info.config_path}</span>} />
               <Row
-                label="API token"
+                label="Client access"
                 value={
-                  <span>
-                    <span className="font-mono">sha256 {info.token_fingerprint ?? '—'}</span>
-                    <span className="text-muted-foreground"> · harnesses send it as a bearer token; it is not a panel password</span>
+                  <span className="whitespace-normal">
+                    Create a key for each client and set its permissions in{' '}
+                    <a href="#/api-keys" className="underline underline-offset-4">API Keys</a>.
                   </span>
                 }
               />
