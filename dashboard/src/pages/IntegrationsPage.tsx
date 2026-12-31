@@ -4,6 +4,7 @@ import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { notifySaved, notifySaveError } from '@/lib/save-feedback'
 import { api, ApiError, call } from '@/api/client'
+import type { AcpMcpServer } from '@/api/client'
 import type { DeviceLogin, IntegrationId, IntegrationState, KeyProvider } from '@/api/types'
 import {
   AlertDialog,
@@ -19,7 +20,9 @@ import {
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { Empty } from '@/components/app/Empty'
+import { Field } from '@/components/app/Field'
 import { PageHeader } from '@/components/app/PageHeader'
 import { Panel } from '@/components/app/Panel'
 import { StatusDot } from '@/components/app/StatusDot'
@@ -48,16 +51,52 @@ function TransportPanel() {
   const [data, setData] = useState<Awaited<ReturnType<typeof api.acp>>>()
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [mcpText, setMcpText] = useState('')
   useEffect(() => {
     let active = true
-    api.acp().then(value => { if (active) setData(value) }).catch(() => { if (active) setFailed(true) })
+    api.acp().then(value => {
+      if (!active) return
+      setData(value)
+      setMcpText(JSON.stringify(value.policy.mcp ?? [], null, 2))
+    }).catch(() => { if (active) setFailed(true) })
     return () => { active = false }
   }, [])
   if (!data) return failed ? <p role="alert">Transport settings unavailable. Reload to retry.</p> : null
-  const { policy, installed } = data
+  const { policy, installed, available } = data
+  const tools = policy.tools ?? { enabled: true, allowed: [], blocked: [] }
+  const badTools = [...tools.allowed, ...tools.blocked].filter((t) => !TOOL_NAME.test(t))
+  const invalid = badTools.length ? `Not an ACP tool name: ${badTools[0]}` : null
+  let mcp: AcpMcpServer[] = []
+  let mcpError: string | null = null
+  try {
+    const parsed = JSON.parse(mcpText.trim() || '[]')
+    if (!Array.isArray(parsed)) throw new Error('must be a JSON array')
+    const names = new Set<string>()
+    for (const [index, entry] of parsed.entries()) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`server ${index + 1} must be an object`)
+      const server = entry as Record<string, unknown>
+      if (typeof server.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(server.name)) {
+        throw new Error(`server ${index + 1} needs a name like files (letters, numbers, _ or -)`)
+      }
+      if (names.has(server.name)) throw new Error(`duplicate MCP server name: ${server.name}`)
+      names.add(server.name)
+      const hasCommand = typeof server.command === 'string' && server.command.trim() !== ''
+      const hasUrl = typeof server.url === 'string' && /^https?:\/\//.test(server.url)
+      if (hasCommand === hasUrl) throw new Error(`MCP server ${server.name} needs exactly one of command or http(s) url`)
+    }
+    mcp = parsed as AcpMcpServer[]
+  } catch (error) {
+    mcpError = `MCP servers: ${error instanceof Error ? error.message : 'invalid JSON'}`
+  }
+  const setTools = (patch: Partial<typeof tools>) =>
+    setData({ ...data, policy: { ...policy, tools: { ...tools, ...patch } } })
   async function save() {
+    if (invalid || mcpError) return
     setBusy(true)
-    try { setData(await api.acp(policy)); notifySaved('Transport settings apply to new requests') }
+    try {
+      setData(await api.acp({ ...policy, mcp }))
+      notifySaved('Transport settings apply to new requests')
+    }
     catch (error) {
       if (error instanceof ApiError && error.status === 401) session.expire()
       notifySaveError(error)
@@ -65,18 +104,79 @@ function TransportPanel() {
   }
   return <Panel className="mb-4" title="Agent Client Protocol" description="Enable the IDE bridge and ACP adapters. Off keeps CLI subscriptions on native transport.">
     <fieldset disabled={busy} className="space-y-3 text-sm">
-      <label className="flex items-center gap-2"><input type="checkbox" checked={policy.enabled} onChange={e => setData({installed, policy:{...policy, enabled:e.target.checked}})} /> Enable ACP</label>
+      <label className="flex items-center gap-2"><input type="checkbox" checked={policy.enabled} onChange={e => setData({installed, available, policy:{...policy, enabled:e.target.checked}})} /> Enable ACP</label>
       {(['openai-codex', 'claude-code'] as const).map(key => <label key={key} className="flex flex-wrap items-center gap-3">
         {key === 'openai-codex' ? 'Codex' : 'Claude Code'}
-        <select className="rounded-md border bg-background p-2" disabled={!policy.enabled} value={policy[key]} onChange={e => setData({installed, policy:{...policy, [key]:e.target.value}})}>
+        <select className="rounded-md border bg-background p-2" disabled={!policy.enabled} value={policy[key]} onChange={e => setData({installed, available, policy:{...policy, [key]:e.target.value}})}>
           <option value="auto">Auto</option><option value="native">Native</option><option value="acp" disabled={!installed[key]}>ACP</option>
         </select>
         <span className="text-muted-foreground">{installed[key] ? 'Adapter detected' : 'Adapter missing'}</span>
       </label>)}
       <p className="text-muted-foreground">Auto prefers installed adapters for text chats. ACP requires one and never retries via native. API keys and OpenCode Go stay on API.</p>
-      <Button onClick={save}>Save transports</Button>
+      <div className="space-y-3 border-t pt-3">
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={tools.enabled} onChange={e => setTools({ enabled: e.target.checked })} /> Enable tools in the IDE bridge
+        </label>
+        <p className="text-muted-foreground">
+          The model asks for tools through Routewise, and the installed adapter runs them on the machine that launched it, inside the folder the
+          editor opened. Leave both lists empty to allow every tool. Blocked names win over the allowed list. Tools already enabled: {available.join(', ')}
+        </p>
+        <div className="grid gap-4 md:grid-cols-2">
+          <ToolRuleList label="Allowed tools" hint="One tool name per line. Empty allows every tool." value={tools.allowed} onChange={v => setTools({ allowed: v })} />
+          <ToolRuleList label="Blocked tools" hint="One tool name per line. Always removed." value={tools.blocked} onChange={v => setTools({ blocked: v })} />
+        </div>
+        {invalid && <p role="alert" className="text-destructive">{invalid}</p>}
+        <Field
+          label="MCP servers"
+          hint="JSON array of Model Context Protocol servers the adapter connects to on the IDE machine. stdio uses command, args and env; remote uses url and headers. Their tools appear as mcp__<server>__<tool> and follow the allow and block lists (a server name or name* pattern matches its tools)."
+        >
+          {(id, describedBy) => (
+            <Textarea
+              id={id}
+              aria-describedby={describedBy}
+              rows={6}
+              spellCheck={false}
+              className="font-mono text-[12px]"
+              placeholder={'[\n  { "name": "files", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path"] },\n  { "name": "docs", "url": "https://example.test/mcp", "headers": { "Authorization": "Bearer ..." } }\n]'}
+              value={mcpText}
+              onChange={e => setMcpText(e.target.value)}
+            />
+          )}
+        </Field>
+        {mcpError && <p role="alert" className="text-destructive">{mcpError}</p>}
+      </div>
+      <Button onClick={save} disabled={!!invalid || !!mcpError}>Save transports</Button>
     </fieldset>
   </Panel>
+}
+
+const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/
+
+function ToolRuleList({ label, hint, value, onChange }: { label: string; hint: string; value: string[]; onChange: (v: string[]) => void }) {
+  const [text, setText] = useState(value.join('\n'))
+  const [prev, setPrev] = useState(value)
+  if (value !== prev) {
+    setPrev(value)
+    if (text.split('\n').map((t) => t.trim()).filter(Boolean).join('\n') !== value.join('\n')) setText(value.join('\n'))
+  }
+  return (
+    <Field label={label} hint={hint}>
+      {(id, describedBy) => (
+        <Textarea
+          id={id}
+          aria-describedby={describedBy}
+          rows={4}
+          spellCheck={false}
+          className="font-mono text-[13px]"
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value)
+            onChange(e.target.value.split('\n').map((t) => t.trim()).filter(Boolean))
+          }}
+        />
+      )}
+    </Field>
+  )
 }
 
 export function IntegrationsPage() {

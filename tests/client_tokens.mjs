@@ -44,7 +44,7 @@ async function fixture(t) {
   cfg.matrix_refresh = { max_age_seconds: 0 }
   cfg.orchestration = { catalog: { allow: [model, other] } }
   const matrix = join(dir, 'capability_matrix.json')
-  const writeMatrix = ids => writeFileSync(matrix, JSON.stringify({ models: ids.map(id => ({ provider: 'openai-api', model: id.slice('openai-api/'.length) })) }))
+  const writeMatrix = ids => writeFileSync(matrix, JSON.stringify({ models: ids.map(id => ({ provider: 'openai-api', model: id.slice('openai-api/'.length), tools: true, vision: true, context_length: 100000 })) }))
   writeMatrix([model, other])
   const config = join(dir, 'routes.json')
   writeFileSync(config, JSON.stringify(cfg))

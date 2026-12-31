@@ -85,9 +85,22 @@ export async function call<T>(path: string, body?: unknown, method = body === un
   return data as T
 }
 
+export type AcpToolsPolicy = { enabled: boolean; allowed: string[]; blocked: string[] }
+
+export type AcpMcpServer = {
+  name: string
+  type?: 'stdio' | 'http' | 'sse'
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+  url?: string
+  headers?: Record<string, string>
+}
+
 export type AcpStatus = {
-  policy: { enabled: boolean } & Record<'openai-codex' | 'claude-code', 'auto' | 'acp' | 'native'>
+  policy: { enabled: boolean; tools: AcpToolsPolicy; mcp: AcpMcpServer[] } & Record<'openai-codex' | 'claude-code', 'auto' | 'acp' | 'native'>
   installed: Record<'openai-codex' | 'claude-code', boolean>
+  available: string[]
 }
 
 export const api = {

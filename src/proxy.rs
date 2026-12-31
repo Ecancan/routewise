@@ -2310,6 +2310,17 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
                 merge_into(&mut out, matrix::matrix_status(&cfg));
                 sink.send_json(200, &out);
             }
+            _ if route == "/v1/acp/policy" => {
+                if crate::client_tokens::authenticate(req).is_none() {
+                    sink.error(401, "Invalid client key");
+                    return Ok(());
+                }
+                if cfg["acp"]["enabled"] != true {
+                    sink.error(403, "ACP disabled");
+                    return Ok(());
+                }
+                sink.send_json(200, &crate::acp::policy(&cfg));
+            }
             _ if route == "/v1/models" => {
                 let Some(scoped) = crate::client_tokens::authenticate(req) else {
                     sink.error(401, "Invalid client key");

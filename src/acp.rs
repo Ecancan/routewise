@@ -13,19 +13,206 @@ const AGENTS: [(&str, &str); 2] = [
     ("openai-codex", "codex-acp"),
     ("claude-code", "claude-agent-acp"),
 ];
+pub const TOOLS: [&str; 29] = [
+    "read_file",
+    "write_file",
+    "patch",
+    "search_files",
+    "terminal",
+    "execute_code",
+    "web_search",
+    "web_extract",
+    "todo_list",
+    "delegate_task",
+    "clarify",
+    "skills_list",
+    "skill_view",
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "glob",
+    "list",
+    "shell",
+    "bash",
+    "webfetch",
+    "websearch",
+    "todowrite",
+    "todoread",
+    "question",
+    "subagent",
+    "task",
+    "skill",
+];
+fn valid_tool_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+fn valid_tool_list(v: &Value) -> bool {
+    v.as_array().is_some_and(|list| {
+        list.len() <= 64
+            && list
+                .iter()
+                .all(|item| item.as_str().is_some_and(valid_tool_name))
+    })
+}
+/// Effective ACP tool policy; absent or partial settings keep the bridge defaults.
+pub fn tools_policy(cfg: &Value) -> Value {
+    let tools = &cfg["acp"]["tools"];
+    let list = |key: &str| -> Value {
+        tools[key]
+            .as_array()
+            .map(|items| Value::Array(items.clone()))
+            .unwrap_or_else(|| json!([]))
+    };
+    json!({
+        "enabled": tools["enabled"].as_bool().unwrap_or(true),
+        "allowed": list("allowed"),
+        "blocked": list("blocked"),
+    })
+}
+fn valid_mcp_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+fn valid_mcp_servers(value: &Value) -> bool {
+    let Some(list) = value.as_array() else {
+        return false;
+    };
+    if list.len() > 20 {
+        return false;
+    }
+    let mut names = std::collections::HashSet::new();
+    for entry in list {
+        let Some(obj) = entry.as_object() else {
+            return false;
+        };
+        if obj.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "name" | "type" | "command" | "args" | "env" | "url" | "headers"
+            )
+        }) {
+            return false;
+        }
+        let Some(name) = entry["name"].as_str().filter(|n| valid_mcp_name(n)) else {
+            return false;
+        };
+        if !names.insert(name) {
+            return false;
+        }
+        if let Some(kind) = entry.get("type") {
+            if !matches!(kind.as_str(), Some("stdio" | "http" | "sse")) {
+                return false;
+            }
+        }
+        let command = entry
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let url = entry
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        match (command, url) {
+            (Some(c), None) => {
+                if c.len() > 512 || c.trim() != c {
+                    return false;
+                }
+            }
+            (None, Some(u)) => {
+                if u.len() > 1024 || !(u.starts_with("http://") || u.starts_with("https://")) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        if let Some(args) = entry.get("args") {
+            let Some(list) = args.as_array() else {
+                return false;
+            };
+            if list.len() > 32
+                || list
+                    .iter()
+                    .any(|a| !a.as_str().is_some_and(|s| s.len() <= 512))
+            {
+                return false;
+            }
+        }
+        for key in ["env", "headers"] {
+            if let Some(value) = entry.get(key) {
+                let Some(map) = value.as_object() else {
+                    return false;
+                };
+                if map.len() > 32
+                    || map.iter().any(|(k, v)| {
+                        k.is_empty() || k.len() > 128 || !v.as_str().is_some_and(|s| s.len() <= 2048)
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+/// Dashboard-managed MCP servers the IDE bridge connects to on the client machine.
+pub fn mcp_servers(cfg: &Value) -> Value {
+    cfg["acp"]["mcp"]
+        .as_array()
+        .map(|list| Value::Array(list.clone()))
+        .unwrap_or_else(|| json!([]))
+}
+/// Tool policy served to the authenticated IDE bridge.
+pub fn policy(cfg: &Value) -> Value {
+    json!({"enabled": cfg["acp"]["enabled"] == true, "tools": tools_policy(cfg), "mcp": mcp_servers(cfg)})
+}
 pub fn validate(p: &Value) -> Result<(), Failure> {
+    let Some(obj) = p.as_object() else {
+        return Err(Failure::value("Invalid ACP settings"));
+    };
+    let unknown = obj.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "enabled" | "openai-codex" | "claude-code" | "tools" | "mcp"
+        )
+    });
     if !p["enabled"].is_boolean()
-        || p.as_object().map(|o| o.len()) != Some(3)
+        || unknown
         || AGENTS
             .iter()
             .any(|(k, _)| !matches!(p[*k].as_str(), Some("native" | "auto" | "acp")))
     {
         return Err(Failure::value("Invalid ACP settings"));
     }
+    if let Some(tools) = p.get("tools") {
+        let Some(t) = tools.as_object() else {
+            return Err(Failure::value("Invalid ACP tool settings"));
+        };
+        let bad = t.keys().any(|k| !matches!(k.as_str(), "enabled" | "allowed" | "blocked"))
+            || !t.get("enabled").is_some_and(Value::is_boolean)
+            || ["allowed", "blocked"]
+                .iter()
+                .any(|key| t.get(*key).is_some_and(|v| !valid_tool_list(v)));
+        if bad {
+            return Err(Failure::value("Invalid ACP tool settings"));
+        }
+    }
+    if let Some(mcp) = p.get("mcp") {
+        if !valid_mcp_servers(mcp) {
+            return Err(Failure::value("Invalid ACP MCP settings"));
+        }
+    }
     Ok(())
 }
 pub fn status(cfg: &Value) -> Value {
-    let mut out = json!({"policy":{"enabled":cfg["acp"]["enabled"]==true},"installed":{}});
+    let mut out = json!({"policy":{"enabled":cfg["acp"]["enabled"]==true,"tools":tools_policy(cfg),
+        "mcp":mcp_servers(cfg)},"installed":{},"available":TOOLS});
     for (k, bin) in AGENTS {
         out["policy"][k] = json!(cfg["acp"][k].as_str().unwrap_or("auto"));
         out["installed"][k] = json!(util::which(bin).is_some());
@@ -351,4 +538,52 @@ fn acp_refusals_before_work_may_fail_over() {
 #[test]
 fn acp_panel_is_private() {
     assert!(crate::management::session_only("/api/acp"));
+}
+#[test]
+fn acp_tools_policy_defaults_and_validation() {
+    let plain = json!({"enabled":true,"openai-codex":"auto","claude-code":"auto"});
+    assert!(validate(&plain).is_ok());
+    assert_eq!(
+        tools_policy(&json!({"acp":plain})),
+        json!({"enabled":true,"allowed":[],"blocked":[]})
+    );
+    let chosen = json!({"enabled":true,"openai-codex":"auto","claude-code":"acp",
+        "tools":{"enabled":true,"allowed":["read_file","terminal"],"blocked":["terminal"]}});
+    assert!(validate(&chosen).is_ok());
+    assert_eq!(
+        tools_policy(&json!({"acp":chosen})),
+        json!({"enabled":true,"allowed":["read_file","terminal"],"blocked":["terminal"]})
+    );
+    let cfg = json!({"acp":chosen});
+    assert_eq!(policy(&cfg)["tools"]["blocked"], json!(["terminal"]));
+    assert_eq!(status(&cfg)["available"], json!(TOOLS));
+    assert!(validate(&json!({"enabled":true,"openai-codex":"auto","claude-code":"auto","tools":{"allowed":[]}})).is_err());
+    assert!(validate(&json!({"enabled":true,"openai-codex":"auto","claude-code":"auto","tools":{"enabled":true,"blocked":["read file"]}})).is_err());
+    assert!(validate(&json!({"enabled":true,"openai-codex":"auto","claude-code":"auto","tools":{"enabled":true,"extra":[]}})).is_err());
+    assert!(validate(&json!({"enabled":true,"openai-codex":"auto","claude-code":"auto","other":1})).is_err());
+    let base = json!({"enabled":true,"openai-codex":"auto","claude-code":"auto"});
+    let mcp = json!({
+        "mcp":[
+            {"name":"files","command":"npx","args":["-y","server-filesystem","/tmp"],"env":{"KEY":"v"}},
+            {"name":"docs","type":"http","url":"https://example.test/mcp","headers":{"Authorization":"Bearer x"}}
+        ]
+    });
+    let mut with_mcp = base.clone();
+    with_mcp["mcp"] = mcp["mcp"].clone();
+    assert!(validate(&with_mcp).is_ok());
+    assert_eq!(policy(&json!({"acp":with_mcp}))["mcp"][0]["name"], json!("files"));
+    assert_eq!(status(&json!({"acp":base.clone()}))["policy"]["mcp"], json!([]));
+    let mut bad = base.clone();
+    bad["mcp"] = json!([{"name":"bad name","command":"x"}]);
+    assert!(validate(&bad).is_err());
+    bad["mcp"] = json!([{"name":"both","command":"x","url":"https://example.test"}]);
+    assert!(validate(&bad).is_err());
+    bad["mcp"] = json!([{"name":"nourl"}]);
+    assert!(validate(&bad).is_err());
+    bad["mcp"] = json!([{"name":"files","command":"x"},{"name":"files","command":"y"}]);
+    assert!(validate(&bad).is_err());
+    bad["mcp"] = json!([{"name":"ftp","url":"ftp://example.test"}]);
+    assert!(validate(&bad).is_err());
+    bad["mcp"] = json!([{"name":"extra","command":"x","shell":true}]);
+    assert!(validate(&bad).is_err());
 }
