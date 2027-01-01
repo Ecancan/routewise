@@ -30,8 +30,8 @@ mod orchestration_catalog;
 pub(crate) mod orchestration_direct;
 
 #[cfg(test)]
-#[path = "proxy/rw29_capture.rs"]
-mod rw29;
+#[path = "../../tests/rust/sse_backpressure_capture.rs"]
+mod sse_backpressure_capture;
 
 const LOG: &str = "routewise.proxy";
 /// Statuses that mean "this credential is exhausted/broken right now".

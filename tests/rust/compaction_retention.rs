@@ -1,4 +1,4 @@
-//! RW-AUDIT-29 original compaction replay, using the merged worker API.
+//! Verifies conversation and tool-result retention across compaction and worker resume.
 use super::*;
 use std::{fs, os::unix::fs::PermissionsExt};
 const MODEL: &str = "claude-test";
