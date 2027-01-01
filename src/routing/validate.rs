@@ -141,9 +141,38 @@ pub fn context_compaction(value: &Value) -> R {
     Ok(())
 }
 
+/// Quick actions choose an `auto-*` profile whose active pool serves one-step
+/// requests. An absent key keeps the default policy (enabled, `auto-quick`).
+pub fn quick_action(value: &Value) -> R {
+    let Some(settings) = value.as_object() else {
+        return err("quick_action must be an object");
+    };
+    if settings.get("enabled").is_some_and(|v| !v.is_boolean()) {
+        return err("Quick actions enabled must be a boolean");
+    }
+    if let Some(profile) = settings.get("profile") {
+        let ok = profile.as_str().is_some_and(|id| {
+            id.strip_prefix("auto-").is_some_and(|name| {
+                !name.is_empty()
+                    && id.len() <= 64
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            })
+        });
+        if !ok {
+            return err("Quick actions profile must be an auto-* profile ID");
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(cfg: &Value) -> R {
     if let Some(settings) = cfg.get("context_compaction") {
         context_compaction(settings)?;
+    }
+    if let Some(settings) = cfg.get("quick_action") {
+        quick_action(settings)?;
     }
     crate::api::orchestration_control::validate_config(cfg).map_err(str::to_owned)?;
     let Some(routes) = cfg
@@ -607,6 +636,24 @@ mod tests {
         ))
         .unwrap();
         validate(&serde_json::from_str(&text).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn quick_action_settings() {
+        let mut c = base();
+        validate(&c).unwrap();
+        c["quick_action"] = json!({"enabled": true, "profile": "auto-quick"});
+        validate(&c).unwrap();
+        c["quick_action"] = json!({"enabled": false});
+        validate(&c).unwrap();
+        c["quick_action"] = json!({"enabled": "yes"});
+        assert_eq!(validate(&c).unwrap_err(), "Quick actions enabled must be a boolean");
+        c["quick_action"] = json!({"profile": "quick"});
+        assert_eq!(validate(&c).unwrap_err(), "Quick actions profile must be an auto-* profile ID");
+        c["quick_action"] = json!({"profile": "auto-"});
+        assert!(validate(&c).is_err());
+        c["quick_action"] = json!(["auto-quick"]);
+        assert_eq!(validate(&c).unwrap_err(), "quick_action must be an object");
     }
 
     #[test]

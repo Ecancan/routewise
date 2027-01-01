@@ -12,6 +12,7 @@ import { Panel } from '@/components/app/Panel'
 import { MODEL_RE, PROVIDER_LABELS, ROUTED_PROVIDERS, candidatesValid, modelProblem } from '@/components/app/providers'
 import { SaveBar } from '@/components/app/SaveBar'
 import { useConfigEditor } from '@/state/config-context'
+import { QuickActionProfile } from './routing/QuickActionProfile'
 import { SubscriptionPriority } from './routing/SubscriptionPriority'
 
 const KEYS = [
@@ -20,6 +21,7 @@ const KEYS = [
   'decision_backends',
   'simple_economy',
   'simple_reset_affinity',
+  'quick_action',
   'min_confidence',
   'routes',
   'model_selection',
@@ -50,6 +52,11 @@ export function RoutingPage() {
     set('routes', { ...draft.routes, [name]: single ? items[0] : items })
   const setPolicy = (name: string, patch: Partial<SelectionPolicy>) =>
     set('model_selection', { ...draft.model_selection, [name]: { ...draft.model_selection?.[name], ...patch } })
+  const quick = draft.quick_action ?? {}
+  const quickEnabled = quick.enabled ?? true
+  const quickProfile = quick.profile ?? 'auto-quick'
+  const setQuick = (patch: Partial<{ enabled: boolean; profile: string }>) =>
+    set('quick_action', { enabled: quickEnabled, profile: quickProfile, ...patch })
 
   const backends = (draft.decision_backends ?? [{ provider: 'openrouter', model: draft.decision_model }]) as RouteCandidate[]
   const subscription = list(draft.routes.subscription)
@@ -144,6 +151,30 @@ export function RoutingPage() {
             description="Let a new greeting or test reply switch models even in the same task. Requires Simple requests."
             control={<Switch checked={draft.simple_reset_affinity ?? true} onCheckedChange={(v) => set('simple_reset_affinity', v)} aria-label="Reconsider previous model" />}
           />
+        </Panel>
+
+        <Panel
+          title="Quick actions"
+          description="Applies to Auto in Subscription pool mode. A classified quick action — one direct action or fact such as switching something, reading a value or checking a status — is served by the fastest eligible model in the selected profile's active pool, chosen in one step without the second model-selection call. The request model stays auto; when the profile is off, empty or nothing in it is eligible, the request uses ordinary routing."
+          className="xl:col-span-2"
+        >
+          <ToggleRow
+            title="Quick actions"
+            description="Let classified quick actions skip the quality-first ranking. Turn off to route them like any other request."
+            control={<Switch checked={quickEnabled} onCheckedChange={(v) => setQuick({ enabled: v })} aria-label="Quick actions" />}
+          />
+          <Field
+            label="Quick-action profile"
+            hint="Enabled auto-* profiles. Change which models the profile serves in Models."
+            className="max-w-sm pt-3"
+          >
+            {(id, describedBy) => (
+              <QuickActionProfile id={id} describedBy={describedBy} value={quickProfile} disabled={editor.saving || !quickEnabled} onChange={(profile) => setQuick({ profile })} />
+            )}
+          </Field>
+          <p className="pt-2 text-xs text-muted-foreground">
+            Saved selection: <code>{quickEnabled ? quickProfile : 'off'}</code>. <a href="#/models" className="underline underline-offset-4">Manage profiles and pools in Models</a>
+          </p>
         </Panel>
 
         {(draft.routing_mode ?? 'legacy') === 'legacy' && (
