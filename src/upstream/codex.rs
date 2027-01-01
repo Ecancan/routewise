@@ -370,10 +370,13 @@ impl TurnResult {
         self.saw_text |= (method == "item/agentMessage/delta" && nonempty_text(&params["delta"]))
             || (matches!(method, "item/started" | "item/completed")
                 && item["type"] == "agentMessage" && nonempty_text(&item["text"]));
-        self.saw_possible_execution |= recv.is_null() || (recv.get("id").is_some() && !method.is_empty())
+        self.saw_possible_execution |= !recv.is_object()
+            || (recv.get("id").is_some() && !method.is_empty())
             || (matches!(method, "item/started" | "item/completed") && !nonexecuting_item(item))
             || (method.starts_with("item/") && !matches!(method, "item/started" | "item/completed" | "item/agentMessage/delta")
                 && !method.starts_with("item/reasoning/"))
+            || method.starts_with("hook/")
+            || method == "rawResponseItem/completed"
             || method == "error";
     }
 }
