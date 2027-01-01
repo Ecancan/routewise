@@ -1,0 +1,4 @@
+#!/bin/sh
+# No job-controlled argv or inherited Node settings.
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 \
+  /usr/bin/node /usr/local/libexec/routewise/factory/worker.mjs
