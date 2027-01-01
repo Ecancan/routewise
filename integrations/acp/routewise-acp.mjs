@@ -1374,6 +1374,7 @@ async function readAttachedText(uri) {
 
 async function buildPromptContent(session, blocks) {
   const parts = []
+  const attachments = []
   const images = []
   for (const block of blocks) {
     if (!block || typeof block !== 'object') return {error:'Expected prompt content blocks'}
@@ -1384,17 +1385,17 @@ async function buildPromptContent(session, blocks) {
     } else if (type === 'resource_link') {
       const name = str(block.name ?? block.title ?? block.uri ?? 'attachment')
       const attached = await readAttachedText(block.uri)
-      if (attached) parts.push(`[Attached file: ${name} (${displayPath(attached.path, session.cwd)})]\n${attached.text}`)
+      if (attached) attachments.push(`[Attached file: ${name} (${displayPath(attached.path, session.cwd)})]\n${attached.text}`)
       else parts.push(`[Attached reference: ${name}${block.uri ? ` (${block.uri})` : ''}${block.mimeType ? `, ${block.mimeType}` : ''}]`)
     } else if (type === 'resource') {
       const res = block.resource && typeof block.resource === 'object' ? block.resource : {}
       const uri = res.uri ?? block.uri
       const name = str(res.name ?? res.title ?? block.name ?? uri ?? 'attachment')
-      if (typeof res.text === 'string') parts.push(`[Attached file: ${name}]\n${res.text}`)
+      if (typeof res.text === 'string') attachments.push(`[Attached file: ${name}]\n${res.text}`)
       else if (typeof res.blob === 'string' && str(res.mimeType).startsWith('image/')) images.push({mimeType:res.mimeType, data:res.blob})
       else {
         const attached = await readAttachedText(uri)
-        if (attached) parts.push(`[Attached file: ${name} (${displayPath(attached.path, session.cwd)})]\n${attached.text}`)
+        if (attached) attachments.push(`[Attached file: ${name} (${displayPath(attached.path, session.cwd)})]\n${attached.text}`)
         else parts.push(`[Attached reference: ${name}${uri ? ` (${uri})` : ''}]`)
       }
     } else if (type === 'image') {
@@ -1409,10 +1410,10 @@ async function buildPromptContent(session, blocks) {
     }
   }
   const text = parts.join('\n\n')
-  if (!images.length) return {content:text}
+  if (!images.length) return {content:text, attachment:attachments.length ? attachments.join('\n\n') : null}
   const content = [{type:'text', text:text || ' '},
     ...images.map(image => ({type:'image_url', image_url:{url:`data:${image.mimeType};base64,${image.data}`}}))]
-  return {content}
+  return {content, attachment:attachments.length ? attachments.join('\n\n') : null}
 }
 
 // ------------------------------------------------------------- ACP protocol
@@ -1514,7 +1515,9 @@ async function handle(line) {
     const offered = [...offeredLocal, ...mcpDefs]
     const offeredNames = new Set(offered.map(d => d.function.name))
     session.toolEnv = {model, auth, offered, depth:0}
-    let messages = [...session.messages,{role:'user',content:promptContent.content}]
+    let messages = [...session.messages]
+    if (promptContent.attachment) messages.push({role:'user', content:promptContent.attachment})
+    messages.push({role:'user', content:promptContent.content})
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
       const payload = {model,stream:false,messages}
       if (offered.length) payload.tools = offered
