@@ -781,13 +781,30 @@ fn apply_affinity(
     }
 }
 
-/// Enabled profile whose active pool serves classified quick actions on Auto.
+/// Profile the default quick-action policy uses when `quick_action.profile` is empty.
 const QUICK_PROFILE: &str = "auto-quick";
 
+/// Profile ID that serves quick actions: `quick_action.profile`, else `auto-quick`.
+/// `quick_action.enabled: false` turns the shortcut off.
+fn quick_profile(cfg: &Value) -> Option<&str> {
+    let settings = util::get(cfg, "quick_action");
+    if settings.get("enabled") == Some(&Value::Bool(false)) {
+        return None;
+    }
+    Some(
+        settings
+            .get("profile")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(QUICK_PROFILE),
+    )
+}
+
 /// The quick-action pick for a classified quick request: the fastest eligible
-/// member of the enabled `auto-quick` profile's active pool. Absent when the
-/// request is not quick, the profile is off or empty, the task continues the
-/// previous pick, or nothing in the pool qualified (then ordinary pool routing).
+/// member of the selected profile's active pool. Absent when the request is not
+/// quick, quick actions are off, the profile is disabled or empty, the task
+/// continues the previous pick, or nothing in the pool qualified (then ordinary
+/// pool routing applies).
 fn quick_choice(
     decision: &Value,
     cfg: &Value,
@@ -798,7 +815,7 @@ fn quick_choice(
     if affinity.0 == Affinity::Keep || util::str_or(decision, "task_kind", "standard") != "quick" {
         return None;
     }
-    let profile = orchestration_catalog::enabled_profile(cfg, QUICK_PROFILE)?;
+    let profile = orchestration_catalog::enabled_profile(cfg, quick_profile(cfg)?)?;
     let pool_id = profile["active_pool"].as_str()?;
     let ids: Vec<String> = profile["pools"][pool_id]["models"]
         .as_array()?
@@ -2695,9 +2712,24 @@ mod tests {
         let mut off = cfg.clone();
         off["orchestration"]["profiles"]["auto-quick"]["enabled"] = json!(false);
         assert!(quick_choice(&quick, &off, &ranked, &rows, (Affinity::None, None)).is_none());
-        let mut missing = cfg;
+        let mut missing = cfg.clone();
         missing["orchestration"]["profiles"]["auto-quick"]["pools"]["pool-1"]["models"] = json!(["opencode-go/x"]);
         assert!(quick_choice(&quick, &missing, &ranked, &rows, (Affinity::None, None)).is_none());
+        // The operator can select another auto-* profile or turn the shortcut off.
+        let mut other = cfg;
+        other["quick_action"] = json!({"enabled": true, "profile": "auto-speed"});
+        other["orchestration"]["profiles"]["auto-speed"] = json!({
+            "enabled": true, "strategy": "auto-fast", "active_pool": "fast",
+            "pools": {"fast": {"name": "speed", "models": ["openai-codex/gpt-a"]}}
+        });
+        assert_eq!(quick_choice(&quick, &other, &ranked, &rows, (Affinity::None, None)).unwrap().model, "gpt-a");
+        let mut disabled = other.clone();
+        disabled["quick_action"] = json!({"enabled": false, "profile": "auto-speed"});
+        assert!(quick_choice(&quick, &disabled, &ranked, &rows, (Affinity::None, None)).is_none());
+        // An empty or unknown profile selection falls back to the default auto-quick.
+        let mut blank = other;
+        blank["quick_action"] = json!({"profile": ""});
+        assert_eq!(quick_choice(&quick, &blank, &ranked, &rows, (Affinity::None, None)).unwrap().model, "glm-5.3-flash");
     }
 
     #[test]

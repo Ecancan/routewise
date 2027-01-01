@@ -205,6 +205,7 @@ export interface RouterConfig {
   decision_backends?: DecisionBackend[]
   simple_economy?: boolean
   simple_reset_affinity?: boolean
+  quick_action?: { enabled?: boolean; profile?: string }
   min_confidence: number
   allow_delegation?: boolean
   premium_enabled: boolean
