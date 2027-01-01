@@ -4,7 +4,7 @@ These instructions are for an AI coding agent or an operator installing Routewis
 
 ## 1. Read before changing the machine
 
-1. Read `README.md`, `Cargo.toml`, `src/paths.rs`, `src/install.rs`, `src/proxy.rs`, `scripts/install.sh` and `data/routes.example.json`.
+1. Read `README.md`, `Cargo.toml`, `src/persistence/paths.rs`, `src/cli/install.rs`, `src/application/proxy.rs`, `scripts/install.sh` and `data/routes.example.json`.
 2. Inspect `git status --short`. Do not overwrite unrelated user changes.
 3. Confirm Git, `curl` and a C compiler are available (`cc --version`; Debian/Ubuntu `build-essential`, macOS `xcode-select --install`). Rust 1.80+ is needed to build; `scripts/install.sh` installs it with rustup when `cargo` is missing. Ask before letting it install a toolchain on a machine you do not own (`--no-rustup` refuses instead).
 4. Routewise runs on its own; no Hermes or OpenCode install is needed. Authenticate the upstream providers you want with their own CLIs (`codex login`, `claude auth login`, OpenCode Console) and/or give API keys (`OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`). Run `routewise doctor` to see what is usable. See `docs/standalone.md`. The subscription route needs at least one usable upstream; OpenRouter's Jev Decisions API needs an OpenRouter key (or a `decision_backends` chat model). Do not assume that a checked-in route is a credential.
@@ -112,7 +112,7 @@ Before finishing an installation, report which of these were actually exercised:
 
 ## 7. Configuration, safety, and troubleshooting
 
-- Machine configuration is in `var/routes.json` by default. `ROUTEWISE_CONFIG`, `ROUTEWISE_VAR_DIR`, `ROUTEWISE_MATRIX`, `ROUTEWISE_STATE`, `ROUTEWISE_ROOT` and `HERMES_HOME` override paths; consult `src/paths.rs` for the complete mapping.
+- Machine configuration is in `var/routes.json` by default. `ROUTEWISE_CONFIG`, `ROUTEWISE_VAR_DIR`, `ROUTEWISE_MATRIX`, `ROUTEWISE_STATE`, `ROUTEWISE_ROOT` and `HERMES_HOME` override paths; consult `src/persistence/paths.rs` for the complete mapping.
 - Do not expose the listener beyond loopback. Authentication protects the local API but does not make remote exposure safe.
 - Auto routing sends up to the first 4,000 characters of each new user message to the routing decision backend. The default example includes OpenRouter Jev. Do not use Auto for confidential prompts without reviewing this behavior and the configured decision backends.
 - **Missing credential / auth failure:** inspect non-secret provider status with `hermes auth list`; sign in using the provider's documented authentication flow. Never paste a credential into the repo.
@@ -126,7 +126,7 @@ Before finishing an installation, report which of these were actually exercised:
 ## 8. Contribution rules for agents
 
 - Keep implementation in `src/` (Rust). There is no Python in the router; only `integrations/hermes/` is Python because Hermes plugins must be.
-- Put new on-disk path logic in `src/paths.rs`, not scattered through modules.
+- Put new on-disk path logic in `src/persistence/paths.rs`, not scattered through modules.
 - Preserve the client-facing model `auto`, loopback binding, bearer authentication, and opt-in premium spending.
 - Keep on-disk formats (ledger schema, `var/` files, dashboard users file) backward compatible; existing installs upgrade in place.
 - Add tests for behavior changes. Do not commit credentials, `.env`, tokens, SQLite ledgers, session state, generated matrices, `var/`, `bin/` or `target/` contents.

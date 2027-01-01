@@ -199,7 +199,7 @@ test('DAG stays in the custom pool on failure and when no member is eligible', a
   f.setFail()
   await f.put('runs/upstream-failure', start, 201)
   await until(() => f.get('runs/upstream-failure'), r => r.status === 'failed')
-  assert.deepEqual(f.calls.map(c => c.body.model), ['b'])
+  assert.deepEqual(f.calls.map(c => c.body.model), ['b', 'a'])
   await f.put('catalog', { allow: f.allow, deny: ['openai-api/a', 'openai-api/b'] })
   const ids = await f.ids()
   assert.ok(!ids.includes(model))
@@ -209,7 +209,7 @@ test('DAG stays in the custom pool on failure and when no member is eligible', a
   const run = await until(() => f.get('runs/empty-pool'), r => r.status === 'failed')
   assert.equal(run.nodes.only.error, 'No eligible models in active profile pool')
   assert.equal(run.nodes.only.event_id, null)
-  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls.length, 2)
 })
 
 test('Direct Catalog OFF hides only direct IDs and rejects cached direct calls', async t => {

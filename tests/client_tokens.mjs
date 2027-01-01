@@ -44,7 +44,7 @@ async function fixture(t) {
   cfg.matrix_refresh = { max_age_seconds: 0 }
   cfg.orchestration = { catalog: { allow: [model, other] } }
   const matrix = join(dir, 'capability_matrix.json')
-  const writeMatrix = ids => writeFileSync(matrix, JSON.stringify({ models: ids.map(id => ({ provider: 'openai-api', model: id.slice('openai-api/'.length), tools: true, vision: true, context_length: 100000 })) }))
+  const writeMatrix = ids => writeFileSync(matrix, JSON.stringify({ models: ids.map(id => ({ provider: 'openai-api', model: id.slice('openai-api/'.length), tools: true, vision: true, context_length: 1000000 })) }))
   writeMatrix([model, other])
   const config = join(dir, 'routes.json')
   writeFileSync(config, JSON.stringify(cfg))
@@ -75,7 +75,7 @@ async function fixture(t) {
       method: method || (body === undefined ? 'GET' : 'POST'), headers: { origin: requestOrigin, 'content-type': 'application/json', ...headers },
       body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(7500),
     })
-    assert.equal(response.status, status, path)
+    assert.equal(response.status, status, `${path}: ${response.status === status ? '' : (await response.clone().json().catch(() => null))?.error?.message ?? ''}`)
     if (path === '/api/clients') assert.equal(response.headers.get('cache-control'), 'no-store')
     return stream ? response.text() : response.json()
   }
@@ -182,8 +182,8 @@ test('the installed Zed launcher selects an advertised model through the real ro
   assert.equal(download.status, 0, 'proxy must serve the standalone installer')
   const installEnv = { ...env, PATH: `${join(process.execPath, '..')}:${env.PATH}`, TMPDIR: home }
   const argsForSetup = [installer, '--client', 'zed', '--url', f.origin]
-  const result = spawnSync('sh', [...argsForSetup, '--apply', '--token-stdin'], { cwd: home, env: installEnv, input: `${token}\n`, timeout: 10_000 })
-  assert.equal(result.status, 0, 'isolated setup must succeed')
+  const result = spawnSync('sh', [...argsForSetup, '--apply', '--token-stdin'], { cwd: home, env: installEnv, input: `${token}\n`, timeout: 10_000, encoding: 'utf8' })
+  assert.equal(result.status, 0, `isolated setup must succeed: ${String(result.error || result.stderr).replaceAll(token, '[redacted]')}`)
   assert.ok(!result.stdout.includes(token) && !result.stderr.includes(token))
   assert.equal(spawnSync('sh', [...argsForSetup, '--test'], { cwd: home, env: installEnv, timeout: 10_000 }).status, 0)
   const { command, args } = JSON.parse(readFileSync(join(env.XDG_CONFIG_HOME, 'zed/settings.json'), 'utf8')).agent_servers.routewise

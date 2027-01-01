@@ -424,7 +424,7 @@ Routewise reads its machine state from `var/` (git-ignored, created on first run
 | `var/capability_matrix.{json,md}` | `routewise build-matrix` (also refreshed on demand by the server) | no |
 | `var/dashboard-host.json` | hand-written machine label | no |
 
-Environment overrides (read in `src/paths.rs`):
+Environment overrides (read in `src/persistence/paths.rs`):
 
 - `ROUTEWISE_VAR_DIR` — relocates `var/`
 - `ROUTEWISE_CONFIG`, `ROUTEWISE_MATRIX`, `ROUTEWISE_STATE`, `HERMES_HOME` — override individual paths
