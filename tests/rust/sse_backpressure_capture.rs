@@ -115,7 +115,7 @@ fn run(case: &str, burst: usize, only_b: bool) {
 
 #[test]
 #[ignore = "standalone isolated QA capture; writes fixture output"]
-fn rw29_capture() {
+fn captures_streams_under_backpressure() {
     assert!(std::env::var_os("ROUTEWISE_VAR_DIR").is_some());
     run("boundary",200,false);
     run("first_eviction",201,false);

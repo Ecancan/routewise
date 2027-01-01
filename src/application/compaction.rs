@@ -364,8 +364,8 @@ pub fn worker_should_rotate(cfg: &Value, model: &str, context_tokens: usize) -> 
 }
 
 #[cfg(all(test, unix))]
-#[path = "compaction/audit29.rs"]
-mod audit29;
+#[path = "../../tests/rust/compaction_retention.rs"]
+mod compaction_retention;
 
 #[cfg(test)]
 mod tests {
