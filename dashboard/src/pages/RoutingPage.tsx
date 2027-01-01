@@ -1,4 +1,4 @@
-import type { RouteCandidate, RouteValue, RouterConfig, SelectionPolicy } from '@/api/types'
+import type { RouteCandidate, RouteValue, RouterConfig } from '@/api/types'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
@@ -9,7 +9,7 @@ import { Field, ToggleRow } from '@/components/app/Field'
 import { NumberInput } from '@/components/app/NumberInput'
 import { PageHeader } from '@/components/app/PageHeader'
 import { Panel } from '@/components/app/Panel'
-import { MODEL_RE, PROVIDER_LABELS, ROUTED_PROVIDERS, candidatesValid, modelProblem } from '@/components/app/providers'
+import { MODEL_RE, ROUTED_PROVIDERS, candidatesValid } from '@/components/app/providers'
 import { SaveBar } from '@/components/app/SaveBar'
 import { useConfigEditor } from '@/state/config-context'
 import { QuickActionProfile } from './routing/QuickActionProfile'
@@ -24,7 +24,7 @@ const KEYS = [
   'quick_action',
   'min_confidence',
   'routes',
-  'model_selection',
+  'budget_enabled',
   'premium_enabled',
   'allow_delegation',
   'fallback_free_only',
@@ -50,8 +50,6 @@ export function RoutingPage() {
   const set = <K extends (typeof KEYS)[number]>(key: K, value: RouterConfig[K]) => editor.update((prev) => ({ ...prev, [key]: value }))
   const setRoute = (name: string, items: RouteCandidate[], single: boolean) =>
     set('routes', { ...draft.routes, [name]: single ? items[0] : items })
-  const setPolicy = (name: string, patch: Partial<SelectionPolicy>) =>
-    set('model_selection', { ...draft.model_selection, [name]: { ...draft.model_selection?.[name], ...patch } })
   const quick = draft.quick_action ?? {}
   const quickEnabled = quick.enabled ?? true
   const quickProfile = quick.profile ?? 'auto-quick'
@@ -60,14 +58,12 @@ export function RoutingPage() {
 
   const backends = (draft.decision_backends ?? [{ provider: 'openrouter', model: draft.decision_model }]) as RouteCandidate[]
   const subscription = list(draft.routes.subscription)
-  const budget = list(draft.routes.budget)
-  const premium = list(draft.routes.premium)
   const timeout = draft.inference_timeout_seconds ?? 120
   const timeoutError = !Number.isInteger(timeout) || timeout < 1 || timeout > 300
     ? 'Enter a whole number from 1 to 300' : null
   const invalid = timeoutError ?? (!MODEL_RE.test(draft.decision_model)
     ? 'Decision model id is not valid'
-    : !candidatesValid([...backends, ...budget, ...premium])
+    : !candidatesValid(backends)
       ? 'Fix the highlighted model ids'
       : draft.min_confidence < 0 || draft.min_confidence > 1
         ? 'Minimum confidence is between 0 and 1'
@@ -98,8 +94,13 @@ export function RoutingPage() {
           />
           <ToggleRow
             title="Premium spending"
-            description="Allow the premium route for hard prompts"
+            description="Lift the OpenRouter price caps so quality decides on metered fallback, and allow metered direct OpenRouter model IDs. Leave off unless you want extra spend."
             control={<Switch checked={draft.premium_enabled} onCheckedChange={(v) => set('premium_enabled', v)} aria-label="Premium spending" />}
+          />
+          <ToggleRow
+            title="Budget route"
+            description="Weight the decision toward the cheapest adequate model: subscription ranking gives quota cost a strong weight, and the metered OpenRouter fallback shortlists the lowest-price model that clears the quality floor. Off keeps quality and stability first."
+            control={<Switch checked={draft.budget_enabled ?? false} onCheckedChange={(v) => set('budget_enabled', v)} aria-label="Budget route" />}
           />
           <ToggleRow
             title="Delegation hints"
@@ -186,73 +187,6 @@ export function RoutingPage() {
             <SubscriptionPriority items={subscription} disabled={editor.saving} onChange={(items) => setRoute('subscription', items, false)} />
           </Panel>
         )}
-
-        {(['budget', 'premium'] as const).map((name) => {
-          const route = name === 'budget' ? budget : premium
-          const policy = draft.model_selection?.[name] ?? {}
-          const candidate = route[0] ?? { provider: 'openrouter', model: '' }
-          const problem = modelProblem(candidate.provider, candidate.model)
-          return (
-            <Panel
-              key={name}
-              title={name === 'budget' ? 'Budget route' : 'Premium route'}
-              description={
-                name === 'budget'
-                  ? 'Pay-per-token fallback when subscriptions cannot serve. Jev may pick another eligible model within these limits'
-                  : 'Only used when premium spending is on'
-              }
-            >
-              <div className="grid gap-4">
-                <div className="grid gap-4 sm:grid-cols-[160px_1fr]">
-                  <Field label="Provider">
-                    {(id) => (
-                      <Select value={candidate.provider} onValueChange={(v) => setRoute(name, [{ ...candidate, provider: v as RouteCandidate['provider'] }], true)}>
-                        <SelectTrigger id={id} className="w-full">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {ROUTED_PROVIDERS.map((p) => (
-                            <SelectItem key={p} value={p}>
-                              {PROVIDER_LABELS[p]}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    )}
-                  </Field>
-                  <Field label="Fallback model" error={candidate.model && problem ? problem : null}>
-                    {(id, describedBy) => (
-                      <Input
-                        id={id}
-                        className="font-mono text-[13px]"
-                        value={candidate.model}
-                        aria-describedby={describedBy}
-                        aria-invalid={problem ? true : undefined}
-                        onChange={(e) => setRoute(name, [{ ...candidate, model: e.target.value.trim() }], true)}
-                      />
-                    )}
-                  </Field>
-                </div>
-                <div className="grid gap-4 sm:grid-cols-3">
-                  <Field label="Minimum context">
-                    {(id) => <NumberInput id={id} integer value={policy.minimum_context} suffix="tok" onChange={(v) => setPolicy(name, { minimum_context: v })} />}
-                  </Field>
-                  <Field label="Max input price">
-                    {(id) => <NumberInput id={id} value={policy.max_input_usd_per_million} suffix="$/M" onChange={(v) => setPolicy(name, { max_input_usd_per_million: v })} />}
-                  </Field>
-                  <Field label="Max output price">
-                    {(id) => <NumberInput id={id} value={policy.max_output_usd_per_million} suffix="$/M" onChange={(v) => setPolicy(name, { max_output_usd_per_million: v })} />}
-                  </Field>
-                </div>
-                <ToggleRow
-                  title="Allow free models"
-                  description="Let Jev pick :free variants for this route"
-                  control={<Switch checked={policy.allow_free ?? false} onCheckedChange={(v) => setPolicy(name, { allow_free: v })} aria-label={`${name} allow free models`} />}
-                />
-              </div>
-            </Panel>
-          )
-        })}
 
         <Panel title="Inference timeout" description="Applies to every provider: the wait for the first meaningful response, then the maximum gap between progress updates. This is not a limit on total streaming time.">
           <Field label="Inference timeout (seconds)" hint="1–300 seconds. Default: 120. Connection setup has a separate limit." error={timeoutError} className="max-w-xs">

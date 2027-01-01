@@ -182,11 +182,8 @@ pub fn validate(cfg: &Value) -> R {
     else {
         return err("routes must be an object");
     };
-    if !["subscription", "budget", "premium"]
-        .iter()
-        .all(|k| routes.contains_key(*k))
-    {
-        return err("subscription, budget and premium routes are required");
+    if !routes.contains_key("subscription") {
+        return err("subscription route is required");
     }
     if !model_ok(util::get(cfg, "decision_model")) {
         return err("invalid decision model");
@@ -195,6 +192,9 @@ pub fn validate(cfg: &Value) -> R {
         crate::upstream::custom::validate(list)?;
     }
     for (name, route) in routes {
+        if !["subscription", "budget", "premium"].contains(&name.as_str()) {
+            return err(format!("unsupported route {}", name));
+        }
         let candidates: Vec<&Value> = match route {
             Value::Array(a) => a.iter().collect(),
             other => vec![other],
@@ -265,7 +265,7 @@ pub fn validate(cfg: &Value) -> R {
             return err("allowed_hosts contains duplicates");
         }
     }
-    for field in ["premium_enabled", "allow_delegation", "fallback_free_only", "simple_economy", "simple_reset_affinity"] {
+    for field in ["premium_enabled", "budget_enabled", "allow_delegation", "fallback_free_only", "simple_economy", "simple_reset_affinity"] {
         if cfg.get(field).map(|v| !v.is_boolean()).unwrap_or(false) {
             return err(format!("{} must be boolean", field));
         }
@@ -636,6 +636,23 @@ mod tests {
         ))
         .unwrap();
         validate(&serde_json::from_str(&text).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn budget_and_premium_routes_are_optional() {
+        // Only the subscription route is required; budget without a configured
+        // model is served by the OpenRouter catalog, premium is deprecated.
+        let c = json!({"decision_model": "typesafe/jev-1.13", "routes": {
+            "subscription": [{"provider": "openai-codex", "model": "gpt-6.2-sol"}]}});
+        validate(&c).unwrap();
+        let mut c = base();
+        c["budget_enabled"] = json!(true);
+        validate(&c).unwrap();
+        c["budget_enabled"] = json!("on");
+        assert_eq!(validate(&c).unwrap_err(), "budget_enabled must be boolean");
+        let mut c = base();
+        c["routes"] = json!({"subscription": [{"provider": "openai-codex", "model": "gpt-6.2-sol"}], "legacy": {"provider": "openrouter", "model": "a/b"}});
+        assert_eq!(validate(&c).unwrap_err(), "unsupported route legacy");
     }
 
     #[test]

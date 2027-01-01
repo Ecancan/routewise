@@ -32,7 +32,7 @@ mkdir -p var
 cp data/routes.example.json var/routes.json
 ```
 
-Review this file before serving. Its defaults enable the `subscription_pool` routing mode, not just the simple three-route selector. Keep `premium_enabled: false` unless the user explicitly permits premium spending. Configure only providers that `routewise doctor` reports as ready.
+Review this file before serving. Its defaults enable the `subscription_pool` routing mode, not just the simple three-route selector. Keep `premium_enabled: false` unless the user explicitly permits premium spending (price caps lifted, metered direct OpenRouter IDs). `budget_enabled` weights decisions toward the cheapest adequate model; both off keeps quality first. Configure only providers that `routewise doctor` reports as ready.
 
 ## 3. Upgrading an existing install (including 0.3 Python → Rust)
 
@@ -127,7 +127,7 @@ Before finishing an installation, report which of these were actually exercised:
 
 - Keep implementation in `src/` (Rust). There is no Python in the router; only `integrations/hermes/` is Python because Hermes plugins must be.
 - Put new on-disk path logic in `src/persistence/paths.rs`, not scattered through modules.
-- Preserve the client-facing model `auto`, loopback binding, bearer authentication, and opt-in premium spending.
+- Preserve the client-facing model `auto`, loopback binding, bearer authentication, and opt-in premium spending (and the opt-in `budget_enabled` weighting).
 - Keep on-disk formats (ledger schema, `var/` files, dashboard users file) backward compatible; existing installs upgrade in place.
 - Add tests for behavior changes. Do not commit credentials, `.env`, tokens, SQLite ledgers, session state, generated matrices, `var/`, `bin/` or `target/` contents.
 - Dashboard changes: rebuild with `npm run build` in `dashboard/` and commit `data/dashboard/`.

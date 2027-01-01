@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 pub const SESSION_SECONDS: i64 = 12 * 3600;
 pub const PUBLIC_READS: [&str; 3] = ["/api/stats", "/api/activity/summary", "/api/limits"];
 pub const UNAUTHENTICATED_POSTS: [&str; 2] = ["/api/session", "/api/logout"];
-const EDITABLE: [&str; 21] = [
+const EDITABLE: [&str; 22] = [
     crate::upstream::inference::FIELD,
     "routes",
     "model_selection",
@@ -29,6 +29,7 @@ const EDITABLE: [&str; 21] = [
     "simple_economy",
     "simple_reset_affinity",
     "quick_action",
+    "budget_enabled",
     "min_confidence",
     "allow_delegation",
     "decision_backends",

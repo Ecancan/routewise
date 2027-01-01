@@ -16,7 +16,7 @@ const provider = 'custom-seat'
 const models = ['family/first', 'family/second', 'unlisted']
 const ids = models.map(model => `${provider}/${model}`)
 const routes = models.slice(0, 2).map((model, i) => ({ provider, model, credential: `binding-${i}` }))
-const metered = { budget: 'fixture/budget', premium: 'fixture/premium' }
+const metered = { budget: 'fixture/budget' }
 const free = 'fixture/verified:free'
 const catalogModel = (id, price) => ({ id, context_length: 131072,
   architecture: { input_modalities: ['text'], output_modalities: ['text'] },
@@ -29,7 +29,7 @@ async function listen(server) {
 }
 
 async function fixture(t, { failure, profile, caps = [], mode = 'legacy', matrix = true,
-  judge, credits, premium = false, freeOnly = true, offerFree = true } = {}) {
+  judge, credits, freeOnly = true, offerFree = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'routewise-fixed-priority-'))
   const calls = []
   const outbound = []
@@ -78,7 +78,7 @@ async function fixture(t, { failure, profile, caps = [], mode = 'legacy', matrix
   t.after(() => { upstream.closeAllConnections(); upstream.close() })
   const cfg = JSON.parse(readFileSync(join(root, 'data/routes.example.json')))
   Object.assign(cfg, { routing_mode: mode, matrix_refresh: { max_age_seconds: 0 }, fallback_free_only: freeOnly,
-    premium_enabled: premium, decision_backends: judge ? [{ provider: 'openai-api', model: 'gpt-fixture-judge' }]
+    premium_enabled: false, decision_backends: judge ? [{ provider: 'openai-api', model: 'gpt-fixture-judge' }]
       : [{ provider: 'openrouter', model: 'fixture-decision' }],
     custom_providers: [{ id: provider, label: 'Fixture seat', base_url: `${base}/v1`, billing: 'subscription', models: models.map(id => ({ id })) }],
     orchestration: { catalog: { enabled: true }, profiles: profile || {} } })
@@ -173,8 +173,6 @@ for (const [name, options, stream, route, model, reason, check] of [
   ['free-only budget', { judge: 'budget', credits: 10 }, true, 'budget', free, 'free_fallback', true],
   ['low credits', { judge: 'budget', credits: 0, freeOnly: false }, false, 'subscription', models[0], 'openrouter_credit_unavailable', true],
   ['credit check failure', { judge: 'budget', credits: 'error' }, true, 'subscription', models[0], 'openrouter_credit_check_failed', true],
-  ['premium opt-in', { judge: 'premium', credits: 10, premium: true }, true, 'premium', metered.premium, 'jev', true],
-  ['premium disabled', { judge: 'premium', credits: 10 }, false, 'subscription', models[0], 'premium_disabled', false],
   ['hard active pool', { judge: 'budget', credits: 10, profile: { auto: pool([ids[1]]) } }, true, 'subscription', models[1], 'active_pool', false],
 ]) {
   test(`ordinary fixed Auto preserves ${name}`, async t => {

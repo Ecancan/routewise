@@ -73,7 +73,7 @@ fn public_reason(code: &str) -> Option<&'static str> {
         "named_pool_rank" => "Ranked eligible models in the active profile pool",
         "jev" => "The decision backend classified the request",
         "low_confidence" => "Decision confidence was too low for the preferred route",
-        "premium_disabled" => "Premium routing is disabled",
+        "premium_disabled" => "The premium route is no longer selected",
         "missing_openrouter_key" => "The configured decision backend was unavailable",
         "all_subscriptions_cooling_down" => "All subscription routes were cooling down",
         "jev_model" | "jev_model_chat" => {

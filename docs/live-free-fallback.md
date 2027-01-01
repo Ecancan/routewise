@@ -2,8 +2,9 @@
 
 Enable `"fallback_free_only": true` in the machine's `var/routes.json`.
 This setting replaces the legacy paid budget route after subscription failure or
-an empty subscription pool. It does not disable explicitly enabled premium routes
-or the separately billed Jev decision requests.
+an empty subscription pool. It does not disable the separately billed Jev
+decision requests. With the toggle off, the metered fallback uses the live
+OpenRouter catalog (cheapest adequate model when `budget_enabled` is on).
 
 - `catalog.free_models()` revalidates live OpenRouter monetary pricing, text
   output, tool support and context capacity. Its in-memory catalog cache expires

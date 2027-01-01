@@ -261,6 +261,11 @@ pub(crate) fn hard_limited(settings: &Settings, used: f64) -> bool {
     used >= settings.n("limit_used_hard")
 }
 
+/// Quota-cost weight while the Budget route toggle (`budget_enabled`) is on:
+/// the ranking may give up at most this much benchmark quality for a cheaper
+/// model, so the cheapest adequate option wins instead of the best one.
+pub const BUDGET_COST_WEIGHT: f64 = 0.5;
+
 /// Every eligible Candidate, best first.
 pub fn rank(
     workload: &str,
@@ -280,7 +285,11 @@ pub fn rank(
     } else {
         "moderate"
     };
-    let cost_weight = s.cost_weight.get(difficulty).copied().unwrap_or(0.15);
+    let cost_weight = if util::truthy(util::get(cfg, "budget_enabled")) {
+        BUDGET_COST_WEIGHT
+    } else {
+        s.cost_weight.get(difficulty).copied().unwrap_or(0.15)
+    };
     let window = s.n("recency_window").max(0.0) as usize;
     let recent: Vec<(String, String)> = recent()
         .lock()
@@ -587,6 +596,22 @@ mod tests {
         );
         let short = shortlist(&ranked, &c);
         assert_eq!(short.len(), 2);
+    }
+
+    #[test]
+    fn budget_toggle_weighs_quota_cost_more() {
+        let rows = vec![
+            json!({"provider": "openai-codex", "model": "gpt-best", "quality": {"general": 0.95}, "quota_cost": 0.95}),
+            json!({"provider": "opencode-go", "model": "glm-flash", "quality": {"general": 0.70}, "quota_cost": 0.10}),
+        ];
+        let mut c = cfg();
+        // Off: quality decides, the best model wins despite its quota cost.
+        let ranked = rank("general", "moderate", &rows, false, &c, &Vec::new(), &Map::new(), &|_| true, 0.0);
+        assert_eq!(ranked[0].model, "gpt-best");
+        // On: the cheapest model whose quality is within reach wins.
+        c["budget_enabled"] = json!(true);
+        let ranked = rank("general", "moderate", &rows, false, &c, &Vec::new(), &Map::new(), &|_| true, 0.0);
+        assert_eq!(ranked[0].model, "glm-flash");
     }
 
     #[test]

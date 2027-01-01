@@ -156,9 +156,7 @@ Edit `var/routes.json`. The settings that matter for a server install:
     "subscription": [
       {"provider": "openai-codex", "model": "<codex model from `codex` /model>", "credential": "openai-codex"},
       {"provider": "opencode-go",  "model": "glm-5.3-flash",                  "credential": "opencode-go"}
-    ],
-    "budget":  {"provider": "openrouter", "model": "deepseek/deepseek-v3.2"},
-    "premium": {"provider": "openai-codex", "model": "<codex model>"}
+    ]
   },
   "allowed_hosts": ["<router-host>.<tailnet>.ts.net"]
 }
@@ -167,7 +165,9 @@ Edit `var/routes.json`. The settings that matter for a server install:
 - `subscription` is a **priority-ordered** failover list. Use model IDs your account really has; never
   guess them.
 - `fallback_free_only: true` means "when every subscription fails, use only verified zero-price
-  OpenRouter models, never a paid one".
+  OpenRouter models, never a paid one". Otherwise the metered OpenRouter fallback selects its model
+  from the live catalog: `budget_enabled: true` favors the cheapest adequate model, while
+  `premium_enabled: true` lifts the price caps.
 - `allowed_hosts` is filled in at [Step 9](#step-9--publish-privately-with-tailscale).
 
 Initialize the private server file (mode `0600`). Keep it on upgrades. It is not a client key and grants no HTTP access:
@@ -211,8 +211,7 @@ Open the printed URL on any device, sign in with your ChatGPT account and enter 
 sudo -iu routewise codex login status    # "Logged in using ChatGPT"
 ```
 
-Pick the model ID your account offers (`codex` → `/model`) and put it in `routes.subscription` and
-`routes.premium`.
+Pick the model ID your account offers (`codex` → `/model`) and put it in `routes.subscription`.
 
 **Check:** `Logged in using ChatGPT`. A usage-limit message later is normal — Routewise then fails over and
 retries Codex after the reset time it reports.
