@@ -20,6 +20,8 @@ pub enum Kind {
     Value,
     /// Positive proof that the tool-capable worker never started this job.
     WorkerNotStarted,
+    /// Native Codex completed without text or evidence of tool execution in this attempt.
+    CodexEmptyCompletion,
     /// Execution cannot be ruled out. Never replay based on the HTTP status.
     WorkerOutcomeUnknown,
     Other,

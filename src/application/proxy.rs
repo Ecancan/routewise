@@ -61,6 +61,9 @@ pub fn error_class(f: &Failure) -> &'static str {
     if f.kind == Kind::WorkerOutcomeUnknown {
         return WORKER_UNKNOWN;
     }
+    if f.kind == Kind::CodexEmptyCompletion {
+        return "empty_completion";
+    }
     let name = f.type_name.to_lowercase();
     let code = f.status;
     if matches!(code, Some(402) | Some(429)) || name.contains("ratelimit") || name.contains("quota")
@@ -1797,10 +1800,11 @@ impl Exec<'_> {
                 }
                 subscription_payload(completion)
             })();
-            // A failed spawn produced no worker output. The SSE channel may
-            // already be open for router heartbeats, not model content.
+            // For these narrowly classified failures SSE may carry only router
+            // heartbeats, not a model answer or client tool call.
             let retry = !self.sink.disconnected() && result.as_ref().is_err_and(|e| {
-                admission::safe(e) && (!self.sink.sse_open() || e.kind == Kind::WorkerNotStarted)
+                (e.kind == Kind::CodexEmptyCompletion && !fixed)
+                    || (admission::safe(e) && (!self.sink.sse_open() || e.kind == Kind::WorkerNotStarted))
             }) && (!fixed || candidates.len() > 1 || decision["fixed_pool"] != true);
             if result.is_err() {
                 self.turn.flow.result(&provider, &reported, if self.sink.disconnected() { "stopped" } else { "error" });
@@ -1869,25 +1873,13 @@ impl Exec<'_> {
                 .filter(|c| fixed || !tried.iter().any(|t| t == s(c, "provider")))
                 .filter(|c| !free_only || orchestration_direct::subscription_retry(cfg, s(c, "provider")))
                 .collect();
-            let budget = router::fallback_route(cfg, "budget");
-            let target = match remaining.first() {
-                Some(c) => format!("{}/{}", s(c, "provider"), s(c, "model")),
-                None => format!(
-                    "budget route ({})",
-                    if free_only {
-                        "free OpenRouter model".to_string()
-                    } else if s(&budget, "model").is_empty() {
-                        "router-selected OpenRouter model".to_string()
-                    } else {
-                        format!("{}/{}", s(&budget, "provider"), s(&budget, "model"))
-                    }
-                ),
-            };
+            // The next route may still be denied or unavailable. Record it
+            // through the flow/attempt records, not as a claim on this row.
             if !replayed {
                 record_inference(None,
                     self.turn, &decision, &provider, &model, "error",
                     exc.usage.as_deref(), "subscription",
-                    Some((error_class(&exc), images.detail(&exc, Some(&target)))),
+                    Some((error_class(&exc), images.detail(&exc, None))),
                     elapsed_ms(started),
                 );
             }
