@@ -419,6 +419,22 @@ fn attempt(body: &Value, model: &str, sid: &str, exact: bool, seconds: Option<u6
     if !util::truthy(acc) || util::get_str(acc, "type") != Some("chatgpt") {
         return Err(Failure::runtime("Not a ChatGPT subscription account"));
     }
+    let tools = tools_from_body(body);
+    let mut config = json!({
+        "features.shell_tool": false,
+        "features.apply_patch_freeform": false,
+        "web_search": "disabled",
+        "mcp_servers": {}
+    });
+    if matches!(model, "gpt-6.1-terra" | "gpt-6.2-sol")
+        && tools.as_array().is_some_and(|tools| !tools.is_empty())
+    {
+        // Client tool results are replayed as direct calls, not as a suspended Code Mode exec.
+        config["features.code_mode"] = json!({
+            "enabled": false,
+            "direct_only_tool_namespaces": ["functions"]
+        });
+    }
     let thread = server.request(
         "thread/start",
         json!({
@@ -427,13 +443,8 @@ fn attempt(body: &Value, model: &str, sid: &str, exact: bool, seconds: Option<u6
             "ephemeral": true,
             "approvalPolicy": "untrusted",
             "sandbox": "read-only",
-            "config": {
-                "features.shell_tool": false,
-                "features.apply_patch_freeform": false,
-                "web_search": "disabled",
-                "mcp_servers": {}
-            },
-            "dynamicTools": tools_from_body(body),
+            "config": config,
+            "dynamicTools": tools,
             "baseInstructions": base_instructions(body),
         }),
     )?;

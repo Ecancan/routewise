@@ -932,6 +932,43 @@ for (const mode of ['recover', 'disconnect', 'partial', 'pre-ack', 'pre-ack-no-r
   })
 }
 
+for (const model of ['gpt-6.1-terra', 'gpt-6.2-sol']) test(`Codex client tools: ${model} uses direct calls without changing text-only turns`, async t => {
+  const bin = mkdtempSync(join(tmpdir(), 'rw-codex-tools-'))
+  t.after(() => rmSync(bin, { recursive: true, force: true }))
+  const requests = join(bin, 'requests')
+
+  writeFileSync(join(bin, 'codex'), `#!${process.execPath}
+    if (process.argv[2] === 'login') { console.log('Logged in'); process.exit(0) }
+    const send = event => console.log(JSON.stringify(event))
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params } = JSON.parse(line)
+      if (!id) return
+      if (method === 'thread/start') require('node:fs').appendFileSync(process.env.REQUESTS, JSON.stringify(params) + '\\n')
+      const results = {
+        'account/read': { account: { type: 'chatgpt' } },
+        'thread/start': { thread: { id: 'thread' }, model: '${model}' },
+        'turn/start': { turn: { id: 'turn' } },
+      }
+      send({ id, result: results[method] || {} })
+      if (method === 'turn/start') {
+        const items = [{ type: 'agentMessage', text: 'OK' }]
+        send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed', items } } })
+      }
+    })
+  `, { mode: 0o700 })
+  const rw = await boot({ route: { provider: 'openai-codex', model }, env: { PATH: bin, REQUESTS: requests } })
+  t.after(rw.stop)
+  const tools = [{ type: 'function', function: { name: 'probe_echo' } }]
+  for (const input of [{}, { tools }]) {
+    const response = await rw.ask(input)
+    assert.equal(response.status, 200, await response.clone().text())
+  }
+  const [text, tooled] = readFileSync(requests, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(text.config['features.code_mode'], undefined)
+  assert.deepEqual(tooled.dynamicTools.map(tool => tool.name), ['probe_echo'])
+  assert.deepEqual(tooled.config['features.code_mode'], { enabled: false, direct_only_tool_namespaces: ['functions'] })
+})
+
 test('Codex seat is served by an OpenAI API key when no codex CLI exists', async () => {
   const mock = await startMock()
   const rw = await boot({
