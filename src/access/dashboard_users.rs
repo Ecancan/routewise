@@ -199,6 +199,38 @@ pub fn public_view(email: &str) -> Option<Value> {
     )
 }
 
+/// Private, stable account identity. Recreating an e-mail does not inherit jobs.
+/// Call while holding App::account_lock, as for dashboard account mutations.
+pub(crate) fn factory_owner(email: &str) -> Result<Option<String>, UserError> {
+    let _guard = lock()
+        .lock()
+        .map_err(|_| UserError::Runtime("accounts unavailable".into()))?;
+    let mut users = read()?;
+    let Some(account) = users.get_mut(email).and_then(Value::as_object_mut) else {
+        return Ok(None);
+    };
+    if util::truthy(account.get("must_change_password").unwrap_or(&Value::Null)) {
+        return Ok(None);
+    }
+    if let Some(id) = account.get("factory_owner_id").and_then(Value::as_str) {
+        return Ok(Some(id.to_owned()));
+    }
+    let id = util::uuid_hex();
+    account.insert("factory_owner_id".into(), json!(id));
+    write(&users)?;
+    Ok(Some(id))
+}
+
+pub(crate) fn active_factory_owner(id: &str) -> Result<bool, UserError> {
+    let _guard = lock()
+        .lock()
+        .map_err(|_| UserError::Runtime("accounts unavailable".into()))?;
+    Ok(read()?.values().any(|account| {
+        account["factory_owner_id"].as_str() == Some(id)
+            && !util::truthy(&account["must_change_password"])
+    }))
+}
+
 pub fn list_users() -> Vec<Value> {
     let mut emails: Vec<String> = load()
         .map(|u| u.keys().cloned().collect())

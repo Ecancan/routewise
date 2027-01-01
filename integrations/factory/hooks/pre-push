@@ -1,0 +1,10 @@
+#!/bin/sh
+# Installed in the root-owned worker directory, never obtained from the job.
+set -eu
+[ "$#" -eq 2 ] || exit 1
+IFS=' ' read -r localref localoid remoteref remoteoid || exit 1
+[ "$localref" = "$localoid" ] || exit 1
+printf '%s\n' "$localoid" | grep -qxE '[0-9a-f]{40}' || exit 1
+printf '%s\n' "$remoteref" | grep -qxE 'refs/heads/factory/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}' || exit 1
+[ "$remoteoid" = 0000000000000000000000000000000000000000 ] || exit 1
+if IFS= read -r extra; then exit 1; fi
