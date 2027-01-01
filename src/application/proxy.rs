@@ -435,22 +435,27 @@ fn select_upstream(
 ) -> Result<(String, String), Failure> {
     let route_name = req_str(decision, "route")?;
     let provider = req_str(decision, "provider")?;
-    let mut route = cfg
-        .get("routes")
-        .and_then(|r| r.get(route_name))
-        .ok_or_else(|| key_error(route_name))?;
-    if route_name == "subscription" {
-        if let Some(list) = route.as_array() {
-            route = list
+    let route: Value = if route_name == "subscription" {
+        let configured = cfg
+            .get("routes")
+            .and_then(|r| r.get(route_name))
+            .ok_or_else(|| key_error(route_name))?;
+        let candidate = match configured.as_array() {
+            Some(list) => list
                 .iter()
                 .find(|c| util::get_str(c, "provider") == Some(provider))
                 .or_else(|| list.first())
                 .ok_or_else(|| {
                     Failure::new("IndexError", Kind::Other, "list index out of range")
-                })?;
-        }
-    }
-    let fallback = req_str(route, "model")?;
+                })?,
+            None => configured,
+        };
+        candidate.clone()
+    } else {
+        // No configured budget route: the OpenRouter catalog selects the model.
+        router::fallback_route(cfg, route_name)
+    };
+    let fallback = req_str(&route, "model")?;
     let wl = workload(decision);
     let mut choices: router::Choices = Vec::new();
     match provider {
@@ -482,13 +487,23 @@ fn select_upstream(
             }
         }
         "openrouter" => {
-            let policy = util::get(util::get(cfg, "model_selection"), route_name);
-            let policy = if policy.is_object() {
-                policy.clone()
+            let configured = util::get(util::get(cfg, "model_selection"), route_name);
+            let mut policy = if configured.is_object() {
+                configured.clone()
             } else {
                 json!({})
             };
-            let (models, scores) = catalog::openrouter_models(key, wl, &policy, fallback, tools)?;
+            // Premium spending lifts the price caps so quality decides; the
+            // Budget route toggle makes the shortlist cheapest-first above the floor.
+            if util::truthy(util::get(cfg, "premium_enabled")) {
+                if let Some(p) = policy.as_object_mut() {
+                    p.insert("max_input_usd_per_million".into(), json!(1000.0));
+                    p.insert("max_output_usd_per_million".into(), json!(1000.0));
+                }
+            }
+            let prefer_cheap = util::truthy(util::get(cfg, "budget_enabled"));
+            let (models, scores) =
+                catalog::openrouter_models(key, wl, &policy, fallback, tools, prefer_cheap)?;
             if models.is_empty() {
                 return Err(Failure::runtime(
                     "No eligible OpenRouter models under cost/context/tool limits",
@@ -1174,7 +1189,7 @@ pub fn choose_route(
             );
         } else {
             // Every subscription excluded: last resort is OpenRouter.
-            let budget = util::get(util::get(cfg, "routes"), "budget");
+            let budget = router::fallback_route(cfg, "budget");
             decision["route"] = json!("budget");
             decision["provider"] = budget
                 .get("provider")
@@ -1854,15 +1869,17 @@ impl Exec<'_> {
                 .filter(|c| fixed || !tried.iter().any(|t| t == s(c, "provider")))
                 .filter(|c| !free_only || orchestration_direct::subscription_retry(cfg, s(c, "provider")))
                 .collect();
-            let budget = util::get(util::get(cfg, "routes"), "budget");
+            let budget = router::fallback_route(cfg, "budget");
             let target = match remaining.first() {
                 Some(c) => format!("{}/{}", s(c, "provider"), s(c, "model")),
                 None => format!(
                     "budget route ({})",
                     if free_only {
                         "free OpenRouter model".to_string()
+                    } else if s(&budget, "model").is_empty() {
+                        "router-selected OpenRouter model".to_string()
                     } else {
-                        format!("{}/{}", s(budget, "provider"), s(budget, "model"))
+                        format!("{}/{}", s(&budget, "provider"), s(&budget, "model"))
                     }
                 ),
             };
@@ -1951,6 +1968,7 @@ impl Exec<'_> {
                 exc.type_name,
                 code
             );
+            let budget = router::fallback_route(cfg, "budget");
             decision = if free_only {
                 free_fallback(body, &decision, cfg, self.key, &mut |_| {}, Some(&self.turn.flow))?
             } else {

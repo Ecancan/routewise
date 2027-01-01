@@ -19,18 +19,13 @@
   "simple_reset_affinity": true,
   "allow_delegation": true,
   "premium_enabled": false,
+  "budget_enabled": false,
   "minimum_openrouter_balance_usd": 0.05,
   "model_selection": {
     "budget": {
       "minimum_context": 100000,
       "max_input_usd_per_million": 1.0,
       "max_output_usd_per_million": 4.0,
-      "allow_free": false
-    },
-    "premium": {
-      "minimum_context": 100000,
-      "max_input_usd_per_million": 20.0,
-      "max_output_usd_per_million": 100.0,
       "allow_free": false
     }
   },
@@ -51,15 +46,7 @@
         "model": "kimi-k3.1-pro",
         "credential": "opencode-go"
       }
-    ],
-    "budget": {
-      "provider": "openrouter",
-      "model": "deepseek/deepseek-v3.2"
-    },
-    "premium": {
-      "provider": "openai-codex",
-      "model": "gpt-6.2-sol"
-    }
+    ]
   },
   "routing_mode": "subscription_pool",
   "pool": {

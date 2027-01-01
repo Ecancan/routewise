@@ -444,7 +444,7 @@ fn fixed_budget(
     sink: &Sink,
     key: &str,
 ) -> Result<(), Failure> {
-    let budget = &cfg["routes"]["budget"];
+    let budget = super::router::fallback_route(cfg, "budget");
     let mut decision = json!({"route":"budget", "provider":budget["provider"], "model":budget["model"],
         "reason":"all_subscriptions_unavailable", "model_reason":"fixed_priority_exhausted"});
     let images = Images::new(body);

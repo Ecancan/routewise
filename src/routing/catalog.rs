@@ -291,13 +291,47 @@ fn policy_num(policy: &Value, key: &str, default: f64) -> f64 {
     util::num(util::get(policy, key)).unwrap_or(default)
 }
 
+/// Quality a model may give up in budget mode: candidates within this distance
+/// of the best benchmark score compete on price, cheapest first.
+pub const BUDGET_QUALITY_FLOOR: f64 = 0.25;
+
+/// Indices of the models that clear the budget quality floor, cheapest first
+/// (input + output price per million), benchmark score breaking ties.
+pub fn cheap_order(eligible: &[Value], score: impl Fn(&Value) -> Option<f64>) -> Vec<usize> {
+    let top = eligible
+        .iter()
+        .filter_map(&score)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut ranked: Vec<usize> = (0..eligible.len())
+        .filter(|i| score(&eligible[*i]).is_some_and(|q| q >= top - BUDGET_QUALITY_FLOOR))
+        .collect();
+    let blended = |i: usize| {
+        let (p, c) = price(&eligible[i]);
+        p + c
+    };
+    ranked.sort_by(|a, b| {
+        blended(*a)
+            .partial_cmp(&blended(*b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                score(&eligible[*b])
+                    .partial_cmp(&score(&eligible[*a]))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    ranked
+}
+
 /// Filter the whole account catalog, then shortlist via relevant real scores.
+/// `prefer_cheap` (Budget route toggle) orders the shortlist by cheapest model
+/// that still clears the quality floor instead of by benchmark score.
 pub fn openrouter_models(
     key: &str,
     workload: &str,
     policy: &Value,
     fallback: &str,
     tools_required: bool,
+    prefer_cheap: bool,
 ) -> Result<(Vec<Value>, HashMap<String, f64>), Failure> {
     if key.is_empty() {
         return Ok((Vec::new(), HashMap::new()));
@@ -342,15 +376,23 @@ pub fn openrouter_models(
     }
     let (scores, _) = benchmark_scores(key, workload);
     let by_key = index_scores_by_key(&scores);
-    let mut ranked: Vec<&Value> = eligible
-        .iter()
-        .filter(|m| catalog_score(&by_key, m).is_some())
-        .collect();
-    ranked.sort_by(|a, b| {
-        catalog_score(&by_key, b)
-            .partial_cmp(&catalog_score(&by_key, a))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let mut ranked: Vec<&Value> = if prefer_cheap {
+        cheap_order(&eligible, |m| catalog_score(&by_key, m))
+            .into_iter()
+            .map(|i| &eligible[i])
+            .collect()
+    } else {
+        let mut by_score: Vec<&Value> = eligible
+            .iter()
+            .filter(|m| catalog_score(&by_key, m).is_some())
+            .collect();
+        by_score.sort_by(|a, b| {
+            catalog_score(&by_key, b)
+                .partial_cmp(&catalog_score(&by_key, a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        by_score
+    };
     ranked.truncate(6);
     let mut cheap: Vec<&Value> = eligible.iter().collect();
     cheap.sort_by(|a, b| {
@@ -506,5 +548,24 @@ mod tests {
         let (p, c) = price(&m);
         assert!((p - 1.0).abs() < 1e-9 && (c - 2.0).abs() < 1e-9);
         assert_eq!(price(&json!({})).0, f64::INFINITY);
+    }
+
+    #[test]
+    fn cheap_order_prefers_lowest_price_above_the_quality_floor() {
+        let rows = vec![
+            json!({"id": "best", "pricing": {"prompt": "0.000010", "completion": "0.000030"}}),
+            json!({"id": "good-cheap", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}),
+            json!({"id": "cheap-weak", "pricing": {"prompt": "0.0000001", "completion": "0.0000001"}}),
+        ];
+        let score = |m: &Value| match m["id"].as_str() {
+            Some("best") => Some(0.95),
+            Some("good-cheap") => Some(0.75),
+            _ => Some(0.30),
+        };
+        // good-cheap is within the 0.25 floor of best and cheaper than it;
+        // cheap-weak is below the floor and never wins.
+        let order = cheap_order(&rows, score);
+        let ids: Vec<&str> = order.iter().map(|i| rows[*i]["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["good-cheap", "best"]);
     }
 }

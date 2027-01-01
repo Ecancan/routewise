@@ -16,11 +16,10 @@ pub fn questions() -> Value {
     json!({
         "route": {
             "type": "choice",
-            "instructions": "Choose the lowest-cost route likely to solve the task reliably. Flat-rate subscriptions (OpenAI Codex, Anthropic Claude, OpenCode Go) are already paid for; the router picks the specific subscription and model. Do not infer pricing or quotas.",
+            "instructions": "Choose the route likely to solve the task reliably. Flat-rate subscriptions (OpenAI Codex, Anthropic Claude, OpenCode Go) are already paid for; the router picks the specific subscription and model. Do not infer pricing or quotas.",
             "criteria": {
                 "subscription": "Use one of the flat-rate subscriptions; the default for ordinary coding, general tasks, or when uncertain.",
-                "budget": "A less expensive OpenRouter model is adequate for a simple, bounded, low-risk task.",
-                "premium": "A difficult task requires a premium OpenRouter model such as Claude and merits extra spend."
+                "budget": "A metered OpenRouter model is adequate for a simple, bounded, low-risk task and the subscriptions cannot serve it."
             }
         },
         "execution": {
@@ -107,10 +106,7 @@ pub fn read_config(path: Option<&Path>) -> Result<Value, Failure> {
     let mut cfg: Value = serde_json::from_str(&text).map_err(|e| Failure::value(e.to_string()))?;
     crate::application::orchestration_compat::config(&mut cfg).map_err(Failure::value)?;
     let routes = util::get(&cfg, "routes");
-    if !["subscription", "budget", "premium"]
-        .iter()
-        .all(|k| routes.get(*k).is_some())
-    {
+    if routes.get("subscription").is_none() {
         return Err(Failure::new(
             "AssertionError",
             Kind::Other,
@@ -118,6 +114,21 @@ pub fn read_config(path: Option<&Path>) -> Result<Value, Failure> {
         ));
     }
     Ok(cfg)
+}
+
+/// Target for a non-subscription route. A configured `routes.budget` is honored
+/// when present; without it the OpenRouter catalog serves the paid fallback and
+/// the model is chosen per request (empty model = router-selected).
+pub fn fallback_route(cfg: &Value, name: &str) -> Value {
+    let configured = util::get(util::get(cfg, "routes"), name);
+    if configured.is_object() || configured.is_array() {
+        return configured.clone();
+    }
+    if name == "budget" {
+        json!({"provider": "openrouter", "model": ""})
+    } else {
+        Value::Null
+    }
 }
 
 /// name -> (choice, confidence)
@@ -139,10 +150,7 @@ pub fn judgment_from_answers(answers: &Value) -> Result<Judgment, Failure> {
         .unwrap_or_default();
     let mut result = Judgment::new();
     let required: [(&str, Vec<String>); 4] = [
-        (
-            "route",
-            vec!["subscription".into(), "budget".into(), "premium".into()],
-        ),
+        ("route", vec!["subscription".into(), "budget".into()]),
         (
             "execution",
             vec!["direct".into(), "single".into(), "parallel".into()],
@@ -405,7 +413,9 @@ pub fn resolve(
         }
     }
     let min_balance = minimum_balance(cfg);
-    if route_name == "premium" && !util::truthy(util::get(cfg, "premium_enabled")) {
+    // The premium route is gone: an old config value or a stale judgment never
+    // selects it, and metered fallback stays on the budget route.
+    if route_name == "premium" {
         route_name = "subscription".into();
         reason = "premium_disabled".into();
     }
@@ -428,7 +438,6 @@ pub fn resolve(
             }
         }
     }
-    let routes = util::get(cfg, "routes");
     let route: Value;
     if route_name == "subscription" && selection != SubscriptionSelection::Legacy {
         // The fixed selector owns eligibility and cooldowns for exact model/transport pairs.
@@ -440,7 +449,7 @@ pub fn resolve(
         } else {
             route_name = "budget".into();
             reason = "all_subscriptions_cooling_down".into();
-            let mut r = util::get(routes, "budget").clone();
+            let mut r = fallback_route(cfg, "budget");
             if let Some(check) = credits {
                 if let Ok(b) = check(key) {
                     if b < min_balance {
@@ -453,7 +462,7 @@ pub fn resolve(
             route = r;
         }
     } else {
-        route = util::get(routes, &route_name).clone();
+        route = fallback_route(cfg, &route_name);
     }
     let mut execution = j("execution")
         .filter(|(_, c)| *c >= threshold)
@@ -880,14 +889,25 @@ mod tests {
     fn resolve_without_key_uses_subscription() {
         let cfg = json!({"decision_model": "x/y", "routes": {
             "subscription": {"provider": "openai-codex", "model": "gpt-a"},
-            "budget": {"provider": "openrouter", "model": "a/b"},
-            "premium": {"provider": "openrouter", "model": "a/c"}}});
+            "budget": {"provider": "openrouter", "model": "a/b"}}});
         let mut state = Map::new();
         let r = resolve("hello", "s", &cfg, &mut state, "", None, &mut |_| {}, None, None,
             SubscriptionSelection::Legacy).unwrap();
         assert_eq!(r["route"], "subscription");
         assert_eq!(r["reason"], "missing_openrouter_key");
         assert_eq!(state["s"]["task"], "hello");
+    }
+
+    #[test]
+    fn premium_is_not_a_classifier_choice_and_budget_needs_no_route() {
+        let mut a = answers();
+        a["route"]["choice"] = json!("premium");
+        assert!(judgment_from_answers(&a).is_err());
+        // Without a configured budget route the OpenRouter catalog serves the fallback.
+        let cfg = json!({"routes": {"subscription": {"provider": "openai-codex", "model": "gpt-a"}}});
+        assert_eq!(fallback_route(&cfg, "budget"), json!({"provider": "openrouter", "model": ""}));
+        let ok = json!({"routes": {"budget": {"provider": "openrouter", "model": "x/y"}}});
+        assert_eq!(fallback_route(&ok, "budget")["model"], "x/y");
     }
 
     #[test]

@@ -41,7 +41,7 @@ flowchart LR
 
     D -->|"First 4,000 chars of a new user message<br/>plus routing questions"| J["OpenRouter Jev Decisions API<br/>or configured fallback backend"]
     J --> D
-    F --> U["Selected upstream provider<br/>subscription · OpenRouter budget ·<br/>explicitly enabled premium"]
+    F --> U["Selected upstream provider<br/>subscription · OpenRouter metered fallback<br/>(budget-weighted when Budget route is on)"]
     U --> F -->|"Chat Completions response<br/>visible model remains auto"| P
     P --> H
     P --> O
@@ -59,7 +59,7 @@ flowchart TD
     A["Clone repository"] --> B["scripts/install.sh<br/>Rust toolchain + bin/routewise"]
     B --> C["Run unit tests (cargo test)"]
     C --> D["Authenticate required upstream providers"]
-    D --> E["Review routes policy<br/>keep premium disabled unless explicitly allowed"]
+    D --> E["Review routes policy<br/>keep Premium spending off unless explicitly allowed"]
     E --> F["Register Hermes/OpenCode integration"]
     F --> G["Start scripts/serve.sh or configured supervisor"]
     G --> H{"Health and models endpoints respond?"}
