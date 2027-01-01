@@ -49,6 +49,7 @@ fn archive(row: &Value) -> Value {
         "execution",
         "task_relation",
         "difficulty",
+        "task_kind",
     ] {
         if row["classification"][key].is_object() {
             out["classification"][key] = project(&row["classification"][key], "choice confidence");
