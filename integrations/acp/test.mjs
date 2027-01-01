@@ -518,6 +518,7 @@ test('prompt content blocks accept file attachments and images from the IDE', as
   assert.equal(withFile.result.stopReason,'end_turn')
   assert.match(state.chats[0].messages[0].content, /Attached file: attached\.txt/)
   assert.match(state.chats[0].messages[0].content, /attachment body/)
+  assert.equal(state.chats[0].messages[1].content, 'summarize the attachment')
   const withImage = await rpc('session/prompt',{sessionId,prompt:[
     {type:'text', text:'look at this'},
     {type:'image', mimeType:'image/png', data:'AAAA'},
