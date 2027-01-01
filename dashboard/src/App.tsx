@@ -216,13 +216,13 @@ function DashboardShell({ current, go, stats, live, refreshedAt, integrations, w
                         >
                           <a href={`#/${item.id}`} aria-current={current === item.id ? 'page' : undefined}
                             aria-label={locked ? `${label}, ${lockReason}` : undefined}
-                            aria-description={item.id === 'custom' ? 'Beta' : undefined}
+                            aria-description={item.id === 'orchestration' ? 'Beta' : undefined}
                             onClick={() => setOpenMobile(false)}
                           >
                             <Icon className="size-4 text-muted-foreground" strokeWidth={1.5} />
                             <span className="flex flex-1 items-center gap-2">
                               {label}
-                              {item.id === 'custom' && <Badge aria-hidden="true" variant="secondary" className="px-1.5 py-0 text-[10px] leading-4">Beta</Badge>}
+                              {item.id === 'orchestration' && <Badge aria-hidden="true" variant="secondary" className="px-1.5 py-0 text-[10px] leading-4">Beta</Badge>}
                             </span>
                             {locked ? <Lock className="size-3.5 text-muted-foreground" strokeWidth={1.5} aria-hidden="true" /> : null}
                           </a>
