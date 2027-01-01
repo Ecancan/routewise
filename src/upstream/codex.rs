@@ -34,7 +34,7 @@ fn ensure_codex_available() -> Result<(), Failure> {
 
 struct Server {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     events: Receiver<Value>,
     pre_ack: std::collections::VecDeque<Value>,
     usage: Value,
@@ -60,21 +60,19 @@ impl Server {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+                let Ok(line) = line else { let _ = tx.send(Value::Null); break; };
                 let line = line.trim_end();
                 if line.is_empty() {
                     continue;
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(line) {
-                    if tx.send(v).is_err() {
-                        break;
-                    }
+                if tx.send(serde_json::from_str::<Value>(line).unwrap_or(Value::Null)).is_err() {
+                    break;
                 }
             }
         });
         let mut server = Server {
             child,
-            stdin,
+            stdin: Some(stdin),
             events: rx,
             pre_ack: Default::default(),
             usage: json!({}),
@@ -97,9 +95,9 @@ impl Server {
 
     fn send(&mut self, obj: &Value) -> Result<(), Failure> {
         let line = format!("{}\n", obj);
-        self.stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| self.stdin.flush())
+        let stdin = self.stdin.as_mut().ok_or_else(|| Failure::runtime("Codex stdin closed"))?;
+        stdin.write_all(line.as_bytes())
+            .and_then(|_| stdin.flush())
             .map_err(|e| Failure::runtime(format!("Codex stdin broken: {}", e)))
     }
 
@@ -143,6 +141,8 @@ impl Server {
             completed: None,
             tool_calls: Vec::new(),
             answer: Answer::default(),
+            saw_text: false,
+            saw_possible_execution: false,
         };
         let cfg = if clock.is_none() { crate::routing::router::read_config(None)? } else { Value::Null };
         let seconds = |key: &str, default| cfg[key].as_u64().filter(|n| (1..=300).contains(n)).unwrap_or(default) as f64;
@@ -236,6 +236,7 @@ impl Server {
             if params["turnId"].as_str().is_some_and(|id| id != turn_id) {
                 continue;
             }
+            out.observe(&recv);
             // Metadata is not output and must not extend either timer.
             if codex_progress(&method, &params) {
                 progress = Some(start.elapsed().as_secs_f64());
@@ -273,6 +274,37 @@ impl Server {
                     return Ok(out);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    // Single-use app-server: an empty terminal notification is not EOF.
+    // Close input and drain buffered notifications before allowing failover.
+    fn close_empty_turn(&mut self, turn_id: &str, out: &mut TurnResult) -> bool {
+        drop(self.stdin.take());
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let event = self.pre_ack.pop_front().map(Ok)
+                .unwrap_or_else(|| self.events.recv_timeout(until.saturating_duration_since(Instant::now())));
+            match event {
+                Ok(event) if Instant::now() < until => {
+                    if event["params"]["turnId"].as_str().is_some_and(|id| id != turn_id) {
+                        continue;
+                    }
+                    out.observe(&event);
+                    if event["method"] == "item/completed" {
+                        out.answer.consider(&event["params"]["item"]);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                _ => return false,
+            }
+        }
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
+                _ => return false,
             }
         }
     }
@@ -326,6 +358,35 @@ struct TurnResult {
     completed: Option<Value>,
     tool_calls: Vec<Value>,
     answer: Answer,
+    saw_text: bool,
+    saw_possible_execution: bool,
+}
+
+impl TurnResult {
+    fn observe(&mut self, recv: &Value) {
+        let method = recv["method"].as_str().unwrap_or_default();
+        let params = &recv["params"];
+        let item = &params["item"];
+        self.saw_text |= (method == "item/agentMessage/delta" && nonempty_text(&params["delta"]))
+            || (matches!(method, "item/started" | "item/completed")
+                && item["type"] == "agentMessage" && nonempty_text(&item["text"]));
+        self.saw_possible_execution |= !recv.is_object()
+            || (recv.get("id").is_some() && !method.is_empty())
+            || (matches!(method, "item/started" | "item/completed") && !nonexecuting_item(item))
+            || (method.starts_with("item/") && !matches!(method, "item/started" | "item/completed" | "item/agentMessage/delta")
+                && !method.starts_with("item/reasoning/"))
+            || method.starts_with("hook/")
+            || method == "rawResponseItem/completed"
+            || method == "error";
+    }
+}
+
+fn nonempty_text(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| !text.is_empty())
+}
+
+fn nonexecuting_item(item: &Value) -> bool {
+    matches!(item["type"].as_str(), Some("userMessage" | "reasoning" | "agentMessage"))
 }
 
 /// The same answer can arrive in item/completed and again in turn/completed.
@@ -528,6 +589,8 @@ fn finish_turn(
             }
             let mut calls = Vec::new();
             for item in t["items"].as_array().into_iter().flatten() {
+                result.saw_possible_execution |= !nonexecuting_item(item);
+                result.saw_text |= item["type"] == "agentMessage" && nonempty_text(&item["text"]);
                 result.answer.consider(item);
                 if item["type"] == "toolCall" && item["toolCallType"] == "function" {
                     calls.push(item.clone());
@@ -537,7 +600,19 @@ fn finish_turn(
         }
     };
     if result.answer.text.is_empty() && tool_calls.is_empty() {
-        return Err(Failure::runtime("Codex turn produced no assistant output").with_usage(usage));
+        let turn = &completed["turn"];
+        let clean = turn["status"] == "completed" && turn["items"].is_array()
+            && server.close_empty_turn(turn_id, &mut result);
+        if !clean || result.saw_possible_execution || result.answer.text.is_empty() {
+            let kind = if !clean || result.saw_possible_execution {
+                Kind::WorkerOutcomeUnknown
+            } else if !result.saw_text {
+                Kind::CodexEmptyCompletion
+            } else {
+                Kind::Other
+            };
+            return Err(Failure::new("RuntimeError", kind, "Codex turn produced no assistant output").with_usage(usage));
+        }
     }
     let mut message = Map::new();
     message.insert("role".into(), json!("assistant"));

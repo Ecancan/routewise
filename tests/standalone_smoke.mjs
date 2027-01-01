@@ -969,6 +969,79 @@ for (const model of ['gpt-6.1-terra', 'gpt-6.2-sol']) test(`Codex client tools: 
   assert.deepEqual(tooled.config['features.code_mode'], { enabled: false, direct_only_tool_namespaces: ['functions'] })
 })
 
+for (const mode of ['empty', 'partial', 'tool-activity', 'late-tool', 'late-text', 'unclean-exit']) test(`Codex completed without a final answer: ${mode}`, async t => {
+  const bin = mkdtempSync(join(tmpdir(), 'rw-empty-codex-'))
+  t.after(() => rmSync(bin, { recursive: true, force: true }))
+  const count = join(bin, 'attempts')
+  const release = join(bin, 'release')
+  writeFileSync(count, '')
+  writeFileSync(join(bin, 'codex'), `#!${process.execPath}
+    if (process.argv[2] === 'login') { console.log('Logged in'); process.exit(0) }
+    const send = event => console.log(JSON.stringify(event))
+    const note = (method, params) => send({method, params})
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method } = JSON.parse(line)
+      if (!id) return
+      const result = {
+        'account/read': {account:{type:'chatgpt'}},
+        'thread/start': {thread:{id:'thread'}, model:'gpt-6.2-sol'},
+        'turn/start': {turn:{id:'turn'}},
+      }[method] || {}
+      send({ id, result })
+      if (method !== 'turn/start') return
+      require('node:fs').appendFileSync(process.env.COUNT, 'x')
+      const turnId = 'turn'
+      const wait = setInterval(() => {
+        if (!require('node:fs').existsSync(process.env.RELEASE)) return
+        clearInterval(wait)
+        if (process.env.MODE === 'partial') note('item/agentMessage/delta', {turnId, delta:'incomplete'})
+        if (process.env.MODE === 'tool-activity') note('item/started', {turnId,item:{type:'commandExecution'}})
+        note('thread/tokenUsage/updated', {turnId,tokenUsage:{total:{inputTokens:45583,outputTokens:4,cachedInputTokens:0}}})
+        note('turn/completed', {turn:{id:turnId,status:'completed',items:[]}})
+        if (process.env.MODE === 'late-tool') setTimeout(() => send({id:42,method:'item/tool/call',params:{turnId,tool:'probe_echo'}}), 50)
+        if (process.env.MODE === 'late-text') setTimeout(() => note('item/completed', {turnId,item:{type:'agentMessage',phase:'final_answer',text:'LATE-FINAL'}}), 50)
+        if (process.env.MODE === 'unclean-exit') process.exitCode = 1
+      }, 5)
+    })
+  `, { mode: 0o700 })
+  const model = 'fixture/recovery:free'
+  const row = { id:model, context_length:65536, supported_parameters:['tools'],
+    architecture:{input_modalities:['text'],output_modalities:['text']},
+    pricing:{prompt:'0',completion:'0',request:'0'} }
+  const mock = await startMock({catalogModels: () => [row]})
+  t.after(() => mock.server.close())
+  const rw = await boot({pool:true,route:{provider:'openai-codex',model:'gpt-6.2-sol',tools:true},
+    env:{PATH:bin,MODE:mode,COUNT:count,RELEASE:release,ROUTEWISE_OPENROUTER_API_KEY:'fixture-only',
+      ROUTEWISE_OPENROUTER_BASE_URL:`http://127.0.0.1:${mock.port}/v1`},
+    configure(cfg) {cfg.matrix_refresh = {max_age_seconds:0}; cfg.fallback_free_only = true; cfg.decision_backends = cfg.decision_backends.slice(0, 1)},
+  })
+  t.after(rw.stop)
+  const tools = [{type:'function',function:{name:'probe_echo',parameters:{type:'object'}}}]
+  const response = await rw.ask({stream:true,tools}, undefined, AbortSignal.timeout(10000))
+  let body = ''
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    body += chunk
+    if (body.includes('Codex · working') && !statSync(release,{throwIfNoEntry:false})) writeFileSync(release,'')
+  }
+  assert.match(body,/Codex · working/)
+  assert.equal(body.match(/data: \[DONE\]/g)?.length, 1)
+  const calls = mock.seen.filter(r => r.url === '/v1/chat/completions')
+  assert.equal(readFileSync(count,'utf8'), 'x', body + rw.logs())
+  if (mode === 'empty') {
+    assert.deepEqual(calls.map(r => r.body.model), [model], body + rw.logs())
+    assert.match(body, /"content":"live"/)
+  } else {
+    assert.equal(calls.length, 0)
+    assert.doesNotMatch(body, /"content":"live"/)
+    if (mode === 'late-text') assert.equal(body.match(/LATE-FINAL/g)?.length,1)
+    else if (mode !== 'partial') {
+      assert.match(body,/"code":"worker_outcome_unknown"/)
+      assert.match(body,/"retryable":false/)
+      assert.doesNotMatch(body,/"tool_calls":\[/)
+    }
+  }
+})
+
 test('Codex seat is served by an OpenAI API key when no codex CLI exists', async () => {
   const mock = await startMock()
   const rw = await boot({
