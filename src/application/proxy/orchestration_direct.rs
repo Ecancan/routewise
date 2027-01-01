@@ -515,9 +515,7 @@ fn score(profile: &str, t: &Target) -> f64 {
     } else {
         row["quota_cost"].as_f64().unwrap_or(1.).max(0.)
     };
-    let speed = row["latency_ms"]
-        .as_f64()
-        .map_or(1. / (1. + cost), |ms| 1000. / (1000. + ms.max(0.)));
+    let speed = pool::speed_score(Some(row), cost);
     match profile {
         "auto-fast" => speed,
         "auto-economy" => -cost + q("general") * 0.001,

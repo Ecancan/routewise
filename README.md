@@ -13,7 +13,7 @@
 
 Routewise is a **self-hosted, OpenAI-compatible LLM router** that puts your existing AI subscriptions behind a single endpoint. Instead of giving every agent its own API keys and model list, your clients (Hermes Agent, OpenCode, or any OpenAI-compatible client) talk to Routewise on model `auto`, and Routewise:
 
-- **Routes subscription-first:** classifies each prompt (workload, difficulty) and sends it to a subscription with remaining quota — ChatGPT **Codex**, **Claude Code** or **OpenCode Go**.
+- **Routes subscription-first:** classifies each prompt (workload, difficulty, quick action) and sends it to a subscription with remaining quota — ChatGPT **Codex**, **Claude Code** or **OpenCode Go**. A classified quick action (switch something, read a value, check a status) goes to the fastest eligible model in the enabled `auto-quick` profile pool.
 - **Fails over automatically:** when a subscription is rate-limited or returns an auth error, the next candidate is tried, then OpenRouter.
 - **Guards your budget:** optional `fallback_free_only` uses only verified zero-price OpenRouter models — never a paid model by surprise.
 - **Runs Claude Code as a worker:** hard coding and agentic tasks run in the official `claude` CLI with its own tools; the report comes back to your agent and the next prompt is routed again.

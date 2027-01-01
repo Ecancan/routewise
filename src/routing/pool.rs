@@ -414,6 +414,52 @@ pub fn describe(cand: &Candidate, workload: &str, shares: &Shares) -> String {
     )
 }
 
+/// Profile pools name models as client-facing `provider/model` IDs; a candidate is
+/// identified by its matrix row (`provider`, `model`), where the model may itself
+/// contain a slash (e.g. `openrouter/google/gemma-...`).
+pub fn pool_members(ids: &[String]) -> Vec<(String, String)> {
+    ids.iter()
+        .filter_map(|id| {
+            id.split_once('/')
+                .map(|(provider, model)| (provider.to_string(), model.to_string()))
+        })
+        .collect()
+}
+
+/// Speed of a matrix row for latency-first ranking (the `auto-fast` strategy):
+/// measured latency when the matrix carries it, otherwise a quota-cost proxy.
+pub fn speed_score(row: Option<&Value>, quota_cost: f64) -> f64 {
+    row.and_then(|r| util::num(util::get(r, "latency_ms")))
+        .map_or(1.0 / (1.0 + quota_cost.max(0.0)), |ms| {
+            1000.0 / (1000.0 + ms.max(0.0))
+        })
+}
+
+/// Fastest eligible member of a quick-action pool, or `None` when nothing in the
+/// pool qualified. Equal speeds keep the quality ranking order.
+pub fn quick_pick(
+    ranked: &[Candidate],
+    matrix: &[Value],
+    members: &[(String, String)],
+) -> Option<Candidate> {
+    let row = |c: &Candidate| {
+        matrix.iter().find(|r| {
+            util::str_or(r, "provider", "") == c.provider && util::str_or(r, "model", "") == c.model
+        })
+    };
+    let mut best: Option<(f64, &Candidate)> = None;
+    for cand in ranked
+        .iter()
+        .filter(|c| members.iter().any(|(p, m)| *p == c.provider && *m == c.model))
+    {
+        let speed = speed_score(row(cand), cand.quota_cost);
+        if best.is_none_or(|(b, _)| speed > b) {
+            best = Some((speed, cand));
+        }
+    }
+    best.map(|(_, c)| c.clone())
+}
+
 pub fn remember(provider: &str, model: &str) {
     if let Ok(mut r) = recent().lock() {
         if r.len() == 32 {
@@ -541,6 +587,35 @@ mod tests {
         );
         let short = shortlist(&ranked, &c);
         assert_eq!(short.len(), 2);
+    }
+
+    #[test]
+    fn quick_pick_takes_fastest_member_of_the_quick_pool_only() {
+        let rows = vec![
+            json!({"provider": "openai-codex", "model": "gpt-a", "quality": {"general": 0.9}, "quota_cost": 0.9}),
+            json!({"provider": "opencode-go", "model": "glm-5.3-flash", "quality": {"general": 0.26}, "quota_cost": 0.06}),
+            json!({"provider": "opencode-go", "model": "deepseek-v4.1-flash", "quality": {"general": 0.24}, "quota_cost": 0.02}),
+            json!({"provider": "opencode-go", "model": "qwen3.8-flash", "quality": {"general": 0.65}, "quota_cost": 0.18}),
+        ];
+        let c = cfg();
+        let ranked = rank("general", "simple", &rows, false, &c, &Vec::new(), &Map::new(), &|_| true, 0.0);
+        assert!(ranked.iter().any(|c| c.model == "gpt-a"));
+        let members = pool_members(&[
+            "opencode-go/glm-5.3-flash".into(),
+            "opencode-go/deepseek-v4.1-flash".into(),
+            "opencode-go/qwen3.8-flash".into(),
+        ]);
+        let pick = quick_pick(&ranked, &rows, &members).unwrap();
+        assert_eq!(pick.model, "deepseek-v4.1-flash");
+        // A measured latency overrides the cost proxy.
+        let mut measured = rows.clone();
+        measured[3]["latency_ms"] = json!(10);
+        let pick = quick_pick(&ranked, &measured, &members).unwrap();
+        assert_eq!(pick.model, "qwen3.8-flash");
+        // Nothing from the pool qualified: the caller falls back to ordinary ranking.
+        let absent = pool_members(&["opencode-go/not-served".into()]);
+        assert!(quick_pick(&ranked, &rows, &absent).is_none());
+        assert!(pool_members(&["missing-provider-slash".into()]).is_empty());
     }
 
     #[test]

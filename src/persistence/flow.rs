@@ -80,6 +80,7 @@ fn public_reason(code: &str) -> Option<&'static str> {
             "The decision backend selected a model from the shortlist"
         }
         "simple_economy" => "Selected a lower quota option for a simple reply",
+        "quick_action" => "Selected the fastest eligible model in the quick-action pool for a direct request",
         "simple_low_confidence" => "Preferred lower quota use for a simple task after an uncertain choice",
         "model_low_confidence" => "Backend choice fell below the confidence threshold",
         "no_model_decision" => "Used the default candidate without a model decision",
@@ -211,10 +212,10 @@ impl Flow {
     pub fn classification(&self, answers: &crate::routing::router::Judgment, threshold: f64) {
         self.update(|r| {
             r["threshold"] = json!(threshold);
-            // Only validated classifier enums; optional difficulty may have a synthetic default.
-            for key in ["route", "workload", "execution", "task_relation", "difficulty"] {
+            // Only validated classifier enums; optional difficulty/task_kind may carry a synthetic default.
+            for key in ["route", "workload", "execution", "task_relation", "difficulty", "task_kind"] {
                 if let Some((choice, confidence)) = answers.get(key) {
-                    if key != "difficulty" || *confidence > 0.0 {
+                    if !matches!(key, "difficulty" | "task_kind") || *confidence > 0.0 {
                         r["classification"][key] = json!({"choice":choice,"confidence":confidence});
                     }
                 }

@@ -56,6 +56,14 @@ pub fn questions() -> Value {
                 "new": "A clearly unrelated task or explicit request to change model/provider."
             }
         },
+        "task_kind": {
+            "type": "choice",
+            "instructions": "Is the latest user request one quick, direct action or fact, or substantive work? Judge the user's request itself, not the agent's system prompt or the tools it offers.",
+            "criteria": {
+                "quick": "One concrete action or fact: switch or set something, read a value or status, check that a device or service is up, confirm something, or a short casual reply. One tool call or one short answer finishes it; no analysis, planning or multi-step work is needed.",
+                "standard": "Analysis, explanation, coding, multi-step tool use, research, design or any substantive written answer."
+            }
+        },
         "difficulty": {
             "type": "choice",
             "instructions": "How demanding is this specific request for a frontier language model?",
@@ -161,17 +169,16 @@ pub fn judgment_from_answers(answers: &Value) -> Result<Judgment, Failure> {
         result.insert(name.into(), (selected.into(), confidence));
     }
     // Newer questions are optional so an older/emulated Jev that omits them still routes.
-    let answer = util::get(answers, "difficulty");
-    let parsed = (|| {
-        let choice = answer.get("choice")?.as_str()?.to_string();
-        let conf = confidence_of(answer).ok()?;
-        (q["difficulty"]["criteria"].get(&choice).is_some() && (0.0..=1.0).contains(&conf))
-            .then_some((choice, conf))
-    })();
-    result.insert(
-        "difficulty".into(),
-        parsed.unwrap_or(("moderate".into(), 0.0)),
-    );
+    for (name, default) in [("difficulty", "moderate"), ("task_kind", "standard")] {
+        let answer = util::get(answers, name);
+        let parsed = (|| {
+            let choice = answer.get("choice")?.as_str()?.to_string();
+            let conf = confidence_of(answer).ok()?;
+            (q[name]["criteria"].get(&choice).is_some() && (0.0..=1.0).contains(&conf))
+                .then_some((choice, conf))
+        })();
+        result.insert(name.into(), parsed.unwrap_or((default.into(), 0.0)));
+    }
     Ok(result)
 }
 
@@ -463,9 +470,19 @@ pub fn resolve(
         .filter(|(_, c)| *c >= threshold)
         .map(|(v, _)| v)
         .unwrap_or("general".into());
+    // A quick action (switch something, read a value, check a status) must stay a
+    // single fast turn: never suggest delegation for it.
+    let task_kind = j("task_kind")
+        .filter(|(_, c)| *c >= threshold)
+        .map(|(v, _)| v)
+        .unwrap_or("standard".into());
+    if task_kind == "quick" {
+        execution = "direct".into();
+    }
     let result = json!({
         "route": route_name, "provider": util::get(&route, "provider"), "model": util::get(&route, "model"),
-        "workload": workload, "difficulty": difficulty, "execution_hint": execution,
+        "workload": workload, "difficulty": difficulty, "task_kind": task_kind,
+        "execution_hint": execution,
         "reason": reason, "session": session,
     });
     let task = if sticky {
@@ -829,12 +846,29 @@ mod tests {
     }
 
     #[test]
-    fn judgment_defaults_difficulty() {
+    fn judgment_defaults_optional_answers() {
         let j = judgment_from_answers(&answers()).unwrap();
         assert_eq!(j["difficulty"], ("moderate".to_string(), 0.0));
+        assert_eq!(j["task_kind"], ("standard".to_string(), 0.0));
         let mut bad = answers();
         bad["route"]["choice"] = json!("nope");
         assert!(judgment_from_answers(&bad).unwrap_err().is_value());
+    }
+
+    #[test]
+    fn judgment_reads_quick_task_kind() {
+        let mut a = answers();
+        a["task_kind"] = json!({"type": "choice", "choice": "quick", "confidence": 0.9});
+        assert_eq!(
+            judgment_from_answers(&a).unwrap()["task_kind"],
+            ("quick".to_string(), 0.9)
+        );
+        // An unknown choice or out-of-range confidence falls back to the default.
+        a["task_kind"] = json!({"type": "choice", "choice": "instant", "confidence": 0.9});
+        assert_eq!(judgment_from_answers(&a).unwrap()["task_kind"].0, "standard");
+        a["task_kind"] = json!({"type": "choice", "choice": "quick", "confidence": 2.0});
+        assert_eq!(judgment_from_answers(&a).unwrap()["task_kind"].0, "standard");
+        assert!(questions()["task_kind"]["criteria"]["quick"].is_string());
     }
 
     #[test]
