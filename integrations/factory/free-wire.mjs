@@ -82,3 +82,4 @@ export function validResult(op,r) {
   return shape(a,...(read ? ['text','sha256'] : ['sha256'])) && typeof a.sha256 === 'string' &&
     SHA.test(a.sha256) && (!read || text(a.text));
 }
+export const RECEIPT = /^[A-Za-z0-9_-]{1,64}$/;

@@ -1,8 +1,10 @@
 # Factory free-only pilot — disabled until integrated and accepted
 
-This patch owns only the adapter components, not the installed worker registry or launch, tester, publisher, merge, or notification logic. Integrate atop `EXECUTOR.md`. No part of this patch registers a production route. Do not point a general Routewise API, public relay, or other project at the broker.
+The v2 worker integrates this adapter for `edit` and `fix` only; it does not register a production route. Keep admission off until independent QA and operator approval. Do not point a general Routewise API, public relay, or other project at the broker.
 
 ## Integration boundary
+
+- In the root-owned worker project registry use the normal project shape plus `free_target` (the stable controller target ID), the pinned free `model` and fixed free `broker_socket` below. The controller catalog for that project must use the same ID, adapter `openrouter-free-v1`, model, `billing:"free"`, and roles `edit`/`fix` only. Leave Plan/Review empty. V1 projects omit `free_target` and keep their existing wire/launcher. Do not register a second/paid target. An editor failure (including quota) is terminal after a launch, not a fallback signal.
 
 - Reserve trusted adapter ID `openrouter-free-v1` with `editor-ipc-v1` and dedicated broker protocol label `openrouter-free-unix-v1`. Pin model `recursive/flint-v1.1:free`, an inspected local image ID and exact host socket `/run/routewise-factory-free/inference.sock` → `/run/factory-free.sock:ro,rprivate`. No alternate target. Do not pass legacy Codex argv.
 - Image: Linux and reviewed Node 26+, root-owned `/usr/local/bin/node`, `/usr/local/bin/factory-free-entry` (0755), and immutable `/usr/local/lib/routewise-factory/{free-editor,free-files,free-loop,free-wire}.mjs`. Preserve worker Podman constraints and sanitized env; do not add proxy env, runtime socket, secrets, extra mounts, test/publish rights or a host execution branch. Model content is data only, not executable by the editor. The loop has no workspace FS permission or child process permission; Podman `--network=none` is the OS-level IP boundary, not Node's network flag.

@@ -5,7 +5,7 @@ import * as fs from 'node:fs/promises';
 import { constants as C } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MODEL, ROUTE, TURNS, FRAME, ERRORS, Fault, need, object, shape, text, json, utf8, reader, writer, validArgs, validResult } from './free-wire.mjs';
+import { MODEL, ROUTE, TURNS, FRAME, ERRORS, RECEIPT, Fault, need, object, shape, text, json, utf8, reader, writer, validArgs, validResult } from './free-wire.mjs';
 
 const API = 'https://openrouter.ai/api/v1';
 const TAG = 'recursive/bf16';
@@ -63,10 +63,11 @@ function completion(data, seen, audit) {
   const c = data.choices?.[0], m = c?.message;
   need(!data.error && Array.isArray(data.choices) && data.choices.length === 1 && c?.index === 0 && !c.error &&
     m?.role === 'assistant' && !m.refusal && !m.function_call && (m.content == null || text(m.content,128*1024)),'invalid_completion');
-  const receipt = typeof data.id === 'string' && /^[\w-]{1,96}$/.test(data.id) ? data.id : undefined;
+  const receipt = data.id;
+  need(typeof receipt === 'string' && RECEIPT.test(receipt) && !receipt.endsWith('\n'),'invalid_completion');
   if (c.finish_reason === 'stop' && (m.tool_calls == null || (Array.isArray(m.tool_calls) && !m.tool_calls.length)) && m.content?.trim()) {
     audit({id:receipt, model:MODEL,provider:PROVIDER,cost:0});
-    return {done:true};
+    return {done:true,receipt};
   }
   const tool = m.tool_calls?.[0], f = tool?.function;
   need(c.finish_reason === 'tool_calls' && Array.isArray(m.tool_calls) && m.tool_calls.length === 1 && tool?.type === 'function' &&
@@ -129,7 +130,7 @@ export async function startFreeBroker({socket,token,transport=httpsOnce,audit=()
             max_price:{prompt:0,completion:0,request:0,image:0}},
         });
         pending = completion(data,seen,audit);
-        if (pending.done) { await send({v:1,id,done:true}); return; }
+        if (pending.done) { await send({v:1,id,...pending}); return; }
         need(id < TURNS,'budget');
         const {op,args,toolId} = pending;
         messages.push({role:'assistant',content:null,tool_calls:[{id:toolId,type:'function',function:{name:op,arguments:JSON.stringify(args)}}]});

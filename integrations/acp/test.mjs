@@ -39,6 +39,10 @@ async function fixture(t, env = {}, tokenFile = false) {
       for await (const chunk of req) body += chunk
       const chat = JSON.parse(body)
       state.chats.push({...chat, sessionId:req.headers['x-routewise-session']})
+      if (state.failChatAt === state.chats.length) {
+        res.statusCode = state.failChatStatus ?? 502
+        return res.end(JSON.stringify({error:'fixture upstream detail must stay private'}))
+      }
       const reply = state.respond ? state.respond(chat, state.chats.length) : {choices:[{message:{content:'fixture reply'}}]}
       return res.end(JSON.stringify(reply))
     }
@@ -90,6 +94,88 @@ async function fixture(t, env = {}, tokenFile = false) {
     prompt:(sessionId,text)=>rpc('session/prompt',{sessionId,prompt:[{type:'text',text}]})}
 }
 
+test('ACP supplies the local session environment on every turn without leaking another session', async t => {
+  const {state,start,rpc,prompt,dir} = await fixture(t)
+  const {sessionId:a} = (await start()).result
+  const other = join(dir, 'other-project')
+  await mkdir(other)
+  const {sessionId:b} = (await rpc('session/new', {cwd:other,mcpServers:[]})).result
+  await prompt(a, 'Inspect the current project')
+  await prompt(b, 'Inspect this project instead')
+  await prompt(a, 'Continue')
+  for (const [index,cwd] of [[0,dir],[1,other],[2,dir]]) {
+    const message = state.chats[index].messages[0]
+    assert.equal(message.role, 'system')
+    assert.match(message.content, /Routewise ACP/)
+    assert.ok(message.content.includes(`Working directory: ${cwd}`))
+    assert.ok(message.content.includes(`Home directory: ${dir}`))
+    assert.ok(message.content.includes(`Platform: ${process.platform}`))
+    assert.match(message.content, /tools execute.*adapter.*not.*inference server/i)
+    assert.match(message.content, /skills_list.*skill_view/)
+    assert.equal(state.chats[index].messages.filter(m => m.role === 'system').length, 1)
+  }
+})
+
+test('a 502 after a side effect preserves the prompt and completed tool result without replay', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  state.failChatAt = 2
+  state.respond = (_chat, n) => n === 1
+    ? {choices:[{message:{role:'assistant',content:'Recording progress',tool_calls:[
+        {id:'once',type:'function',function:{name:'shell',arguments:JSON.stringify({command:'printf x >> counter.txt'})}}
+      ]}}]}
+    : {choices:[{message:{role:'assistant',content:'Resumed'}}]}
+  const failed = await prompt(sessionId, 'Implement the original project task')
+  assert.match(failed.error.message, /502/)
+  assert.equal(failed.error.code, -32603, 'an upstream outage is not ACP authentication-required (-32000)')
+  assert.equal(await readFile(join(dir, 'counter.txt'), 'utf8'), 'x')
+  assert.equal((await prompt(sessionId, 'Try again')).result.stopReason, 'end_turn')
+  const messages = state.chats.at(-1).messages.filter(m => m.role !== 'system')
+  assert.deepEqual(messages.map(m => m.role), ['user','assistant','tool','user'])
+  assert.equal(messages[0].content, 'Implement the original project task')
+  assert.equal(messages[1].tool_calls[0].id, 'once')
+  assert.equal(messages[2].tool_call_id, 'once')
+  assert.match(messages[2].content, /Exit code: 0/)
+  assert.equal(messages[3].content, 'Try again')
+  assert.equal(await readFile(join(dir, 'counter.txt'), 'utf8'), 'x')
+})
+
+test('missing session and terminal working directories report the directory instead of a missing shell', async t => {
+  const {state,start,rpc,prompt,dir} = await fixture(t)
+  const missing = join(dir, 'missing-project')
+  const invalid = await rpc('session/new', {cwd:missing,mcpServers:[]})
+  assert.match(invalid.error?.message ?? '', /working directory.*does not exist/i)
+  assert.ok(invalid.error.message.includes(missing))
+  const {sessionId} = (await start()).result
+  state.respond = (_chat,n) => n === 1 ? {choices:[{message:{role:'assistant',tool_calls:[
+    {id:'fg',type:'function',function:{name:'terminal',arguments:JSON.stringify({command:'pwd',workdir:missing})}},
+    {id:'bg',type:'function',function:{name:'shell',arguments:JSON.stringify({command:'pwd',workdir:missing,background:true})}},
+    {id:'good',type:'function',function:{name:'terminal',arguments:JSON.stringify({command:'pwd'})}}
+  ]}}]} : {choices:[{message:{content:'Checked'}}]}
+  const result = await prompt(sessionId, 'Check working directories')
+  const outputs = result.updates.filter(u => u.update.sessionUpdate === 'tool_call_update').map(u => u.update)
+  assert.deepEqual(outputs.map(u => u.status), ['failed','failed','completed'])
+  for (const output of outputs.slice(0,2)) {
+    assert.match(output.content[0].content.text, /working directory.*does not exist/i)
+    assert.ok(output.content[0].content.text.includes(missing))
+    assert.doesNotMatch(output.content[0].content.text, /spawn .*ENOENT/)
+  }
+  assert.ok(outputs[2].content[0].content.text.includes(dir))
+})
+
+test('only HTTP 401 requests ACP authentication, not forbidden, quota or upstream failures', async t => {
+  const {state,start,prompt} = await fixture(t)
+  for (const status of [401,403,429,502,503]) {
+    const {sessionId} = (await start()).result
+    state.failChatAt = state.chats.length + 1
+    state.failChatStatus = status
+    const response = await prompt(sessionId, `Read-only error classification ${status}`)
+    assert.equal(response.error.code, status === 401 ? -32000 : -32603)
+    assert.match(response.error.message, new RegExp(`HTTP ${status}`))
+    assert.doesNotMatch(response.error.message, /fixture upstream detail/)
+  }
+})
+
 function choice(ids, currentValue) {
   return [{id:'model',name:'Model',category:'model',type:'select',currentValue,
     options:ids.map(value=>({value,name:value}))}]
@@ -120,7 +206,7 @@ test('both selection methods affect only their session and keep its history', as
   assert.equal((await rpc('session/prompt',{sessionId:a,prompt:[{type:'image'}]})).error.code,-32602)
   assert.equal((await prompt(b,'other session')).result.stopReason,'end_turn')
   assert.equal((await prompt(a,'continuation')).result.stopReason,'end_turn')
-  assert.deepEqual(state.chats.map(({model,messages,sessionId,stream})=>[model,messages.map(m=>m.content),sessionId,stream]),
+  assert.deepEqual(state.chats.map(({model,messages,sessionId,stream})=>[model,messages.filter(m=>m.role!=='system').map(m=>m.content),sessionId,stream]),
     [[direct,['first'],a,false],['auto',['other session'],b,false],[profile,['first','fixture reply','continuation'],a,false]])
 })
 
@@ -135,7 +221,7 @@ test('token file wins over legacy env, reloads on rotation and fails closed', as
   await writeFile(file,state.bearer)
   assert.deepEqual((await rpc('session/set_model',{sessionId,modelId:direct})).result,{})
   assert.equal((await prompt(sessionId,'restored')).result.stopReason,'end_turn')
-  assert.deepEqual(state.chats.map(chat=>[chat.model,chat.messages.map(m=>m.content)]),[[direct,['restored']]])
+  assert.deepEqual(state.chats.map(chat=>[chat.model,chat.messages.filter(m=>m.role!=='system').map(m=>m.content)]),[[direct,['restored']]])
   await rm(file)
   const requestCount = state.calls.length
   assert.match((await start()).error.message,/ROUTEWISE_TOKEN_FILE/)
@@ -389,7 +475,7 @@ test('skills_list and skill load a local SKILL.md, question asks the editor, and
   ]
   let parentTurn = 0
   state.respond = chat => {
-    if (chat.messages[0]?.role === 'system') return {choices:[{message:{role:'assistant',content:'sub result'}}]}
+    if (chat.messages[0]?.content?.includes('You are a focused subagent')) return {choices:[{message:{role:'assistant',content:'sub result'}}]}
     const index = parentTurn++
     if (index < steps.length) return {choices:[{message:{role:'assistant',content:null,tool_calls:[
       {id:`q${index}`,type:'function',function:{name:steps[index].name,arguments:JSON.stringify(steps[index].args)}}]}}]}
@@ -404,8 +490,10 @@ test('skills_list and skill load a local SKILL.md, question asks the editor, and
   assert.equal(toolMessages[3], 'sub result')
   assert.equal(state.permissionRequests.length, 1)
   assert.equal(state.permissionRequests[0].toolCall.title, 'Pick one')
-  const childChat = state.chats.find(c => c.messages[0]?.role === 'system')
+  const childChat = state.chats.find(c => c.messages[0]?.content?.includes('You are a focused subagent'))
   assert.ok(childChat)
+  assert.ok(childChat.messages[0].content.includes(`Working directory: ${dir}`))
+  assert.ok(childChat.messages[0].content.includes(`Home directory: ${dir}`))
   assert.ok(!childChat.tools.some(t => ['subagent','task','delegate_task'].includes(t.function.name)))
 })
 
@@ -516,9 +604,10 @@ test('prompt content blocks accept file attachments and images from the IDE', as
     {type:'resource_link', uri:`file://${join(dir,'attached.txt')}`, name:'attached.txt', mimeType:'text/plain'},
   ]})
   assert.equal(withFile.result.stopReason,'end_turn')
-  assert.match(state.chats[0].messages[0].content, /Attached file: attached\.txt/)
-  assert.match(state.chats[0].messages[0].content, /attachment body/)
-  assert.equal(state.chats[0].messages[1].content, 'summarize the attachment')
+  assert.equal(state.chats[0].messages[0].role, 'system')
+  assert.match(state.chats[0].messages[1].content, /Attached file: attached\.txt/)
+  assert.match(state.chats[0].messages[1].content, /attachment body/)
+  assert.equal(state.chats[0].messages[2].content, 'summarize the attachment')
   const withImage = await rpc('session/prompt',{sessionId,prompt:[
     {type:'text', text:'look at this'},
     {type:'image', mimeType:'image/png', data:'AAAA'},

@@ -35,12 +35,12 @@ async function fixture(t, replies, endpoint = catalog) {
   return {root,work,socket,requests,run:async (paths=[target],prompt='Edit the synthetic greeting only.') => {
     const script = `import {runEditor} from ${JSON.stringify(join(dir,'free-editor.mjs'))};
       let buf=''; for await (const chunk of process.stdin) buf+=chunk;
-      try { await runEditor(JSON.parse(buf),...process.argv.slice(1)); }
+      try { process.stdout.write(JSON.stringify({receipt:await runEditor(JSON.parse(buf),...process.argv.slice(1))})); }
       catch (e) { process.stderr.write(e.message+'\\n'); process.exitCode=1; }`;
-    const p = spawn(process.execPath,['--input-type=module','-e',script,work,socket],{env:{},stdio:['pipe','ignore','pipe']});
-    let err=''; p.stderr.on('data',b => {err+=b;});
+    const p = spawn(process.execPath,['--input-type=module','-e',script,work,socket],{env:{},stdio:['pipe','pipe','pipe']});
+    let err='', out=''; p.stderr.on('data',b => {err+=b;}); p.stdout.on('data',b => {out+=b;});
     p.stdin.end(JSON.stringify({v:1,model:MODEL,prompt,paths,seconds:10})+'\n');
-    const [code] = await once(p,'close'); return {code,err};
+    const [code] = await once(p,'close'); return {code,err,...(out ? JSON.parse(out) : {})};
   }};
 }
 
@@ -53,7 +53,7 @@ test('Unix route consumes a read result and applies a fresh hash replacement',as
       return response(call('replace',{path:target,expect_sha256:result.result.sha256,text:'hello\n'}));
     }, () => done(),
   ]);
-  assert.deepEqual(await f.run(),{code:0,err:''});
+  assert.deepEqual(await f.run(),{code:0,err:'',receipt:'fixture'});
   assert.equal(await fs.readFile(join(f.work,target),'utf8'),'hello\n');
   assert.equal(f.requests.length,3);
   for (const b of f.requests) {
@@ -82,6 +82,7 @@ for (const [name,reply,reason] of [
   ['wrong provider',()=>response(call('list',{}),{provider:'Other'}),'wrong_identity'],
   ['positive cost',()=>response(call('list',{}),{usage:{cost:0.001}}),'nonzero_or_unknown_cost'],
   ['missing cost',()=>response(call('list',{}),{usage:{}}),'nonzero_or_unknown_cost'],
+  ['missing receipt',()=>response(call('list',{}),{id:null}),'invalid_completion'],
   ['duplicate tool key',()=>response(call('read','{"path":"x","\\u0070ath":"greeting.txt"}')),'invalid_completion'],
   ['unknown tool',()=>response(call('generate_report',{})),'invalid_completion'],
   ['malformed arguments',()=>response(call('read','{"path":')),'invalid_completion'],

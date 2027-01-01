@@ -4,7 +4,16 @@
 
 This is a protected, serial acceptance plan for the pinned candidate assembled from e71c6eff4a6105927b4d9b638f92035f89cecbbc plus the exact parent patch artifacts. It does not enable the feature, modify live configuration, publish/merge a PR, deploy, or notify Hermes. Controller/UI/provider fixtures are not live acceptance.
 
-**Compatibility gate: STOP.** The new Rust role controller speaks worker wire v2 (`ROLE-POLICY.md`), while `integrations/factory/worker.mjs` still accepts only v1 and runs only the legacy Codex entry. `role_targets` must stay absent/empty and no v2 job may be admitted until the worker has a separately reviewed v2 implementation that validates the protected registry, checkpoints, broker receipts and the requested role/target, then passes independent QA. `isJobAdmission` is not present as a symbol in this candidate; the corresponding admission boundary is `src/api/factory.rs::reply` (lines 84–160) → authenticated owner resolution, loopback/same-origin policy, exact body and idempotency-key validation → `Factory::start` (`src/application/factory.rs`). Test this real boundary; don't substitute an admission-only helper.
+**Keep admission off.** The candidate worker accepts wire v2 only for the pinned free `edit`/`fix` path; leave Plan/Review empty. Keep v1 projects on their existing registry and launcher. Install the exact broker/editor/worker set together for the fixture; a legacy broker that lacks the receipt frame cannot attest a checkpoint. Activate no live route until independent QA and separate operator approval. The admission boundary is `src/api/factory.rs::reply` → authenticated owner resolution, loopback/same-origin policy, body/idempotency validation → `Factory::start`. Test that boundary separately from the worker fixture below.
+
+## Executable offline rootless fixture
+
+Use a disposable Linux host, never a shared or live worker. The script does not install or pull anything and stops if the fixture-only registry or exact installed worker/tester bytes differ. Before running:
+
+1. Provision the dedicated `routewise-worker` account, private jobs directory and rootless systemd Podman per [README.md](README.md). Have Linux Node 26+ at `/usr/bin/node`; install the exact reviewed worker/tester files at their fixed paths in that document. No `/etc/routewise/factory/credentials` directory on this host. Keep controller admission off.
+2. Use a local bare mirror with `main` pointing to a one-file seed: `greeting.txt`, mode `100644`, contents `base\n` (one LF). Use the exact base commit as `revision`. Protect the mirror and the registry from worker writes. Create the dedicated `/run/routewise-factory-free` directory owned by the fixture worker (`0700`); the socket must not exist.
+3. Use the v1 project shape in [README.md](README.md) with one key, `factory-fixture`. Set `repo` to `fixture/sample`, `base` to `main`, `editable` to `["greeting.txt"]`, `free_target` to `pilot-free`, `model` to `recursive/flint-v1.1:free`, `broker_socket` to `/run/routewise-factory-free/inference.sock`, `retry_codes` to `[42]`, `max_fixes` to `1`, `edit_seconds` to `60` and `test_seconds` to `15`. Set `checks` to `["/usr/local/bin/factory-fixture-check"]`. The pinned local test image must contain the reviewed `factory-fixture-check` (mode 0755) at this path. Bake the pinned local editor from [FREE-PILOT.md](FREE-PILOT.md), with no test tools or credentials added. Set `editor_image` and `image` to their independently inspected, full local image IDs. Do not use floating tags or download in the fixture.
+4. From the verified export, as `routewise-worker`, run `integrations/factory/staging-free-fixture.mjs`. Require its exit status 0 and its correlated JSON: red commit/42 → green descendant commit and exact tested tree/0, zero remaining job containers, `published:false`. The harness uses the installed launcher and real Podman, with synthetic upstream behind the real Unix broker. It passes no real credential and never sends publish. Retain the small job records for audit; a failed/aborted invocation must be reconciled by the exact printed or recorded job label before any repeat. Never operate on another job's containers.
 
 ## Current evidence (do not overstate)
 
@@ -44,7 +53,7 @@ F. Once the exact PR/QA result is confirmed, initiate the Hermes flow from the a
 
 ## Stop conditions / blockers
 
-- v2 worker/checkpoint/receipt integration is absent and is a hard candidate compatibility stop; never enable `role_targets`.
+- Independent rootless execution of the combined candidate and a separately authorized live pilot are required; keep admission off until accepted.
 - Prior real model attempts failed; a new run needs explicit isolated staging scope and a bounded diagnostic change, plus verified zero-price account. Parallel-call parameter support is unknown.
 - Real rootless staging model edit/test must pass before PR.
 - Scoped publisher credential and authorized Hermes bot/DM are still missing; the operator's repo approval alone does not grant those credentials or destination.

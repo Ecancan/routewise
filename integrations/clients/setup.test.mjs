@@ -26,7 +26,10 @@ async function fixture(t) {
       const chunks = []
       for await (const part of req) chunks.push(part)
       const body = JSON.parse(Buffer.concat(chunks))
-      if (body.model === 'auto' && body.messages[0]?.content === 'fixture') {
+      if (body.model === 'auto' && body.messages.at(-1)?.content === 'fixture') {
+        assert.equal(body.messages[0]?.role, 'system')
+        assert.match(body.messages[0].content, /Routewise ACP/)
+        assert.match(body.messages[0].content, /Working directory:/)
         return reply(200, {choices: [{message: {content: 'fixture response'}}]})
       }
     }

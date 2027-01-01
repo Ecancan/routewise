@@ -1,5 +1,5 @@
 import { createConnection } from 'node:net';
-import { ERRORS, ROUTE, TURNS, Fault, need, reader, writer, shape, validArgs, validResult, text } from './free-wire.mjs';
+import { ERRORS, RECEIPT, ROUTE, TURNS, Fault, need, reader, writer, shape, validArgs, validResult, text } from './free-wire.mjs';
 
 async function loop() {
   const recv = reader(process.stdin), reply = writer(process.stdout);
@@ -15,7 +15,11 @@ async function loop() {
       const turn = await next();
       need(turn?.v === 1 && turn.id === id);
       if (shape(turn,'v','id','error') && ERRORS.has(turn.error)) throw new Fault(turn.error);
-      if (shape(turn,'v','id','done') && turn.done === true) return;
+      if (shape(turn,'v','id','done','receipt') && turn.done === true) {
+        need(typeof turn.receipt === 'string' && RECEIPT.test(turn.receipt) && !turn.receipt.endsWith('\n'));
+        await reply({v:1,id,receipt:turn.receipt});
+        return;
+      }
       need(shape(turn,'v','id','op','args') && validArgs(turn.op,turn.args),'invalid_completion');
       need(id < TURNS,'budget');
       await reply({v:1,id,op:turn.op,...turn.args});
