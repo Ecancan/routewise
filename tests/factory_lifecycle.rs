@@ -281,6 +281,103 @@ fn project_policy_is_admin_only_checked_and_durable() {
     );
 }
 
+#[test]
+fn role_policy_persists_and_controls_worker_order() {
+    let _scenario = FIXTURE_SCENARIO.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = setup(10);
+    let path = dir.path();
+    let file = path.join("projects.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    registry["sample"]["role_targets"] = json!({
+        "preferred":{"adapter":"free-v1","model":"fixture/preferred","billing":"free","roles":["edit"]},
+        "reserve":{"adapter":"free-v1","model":"fixture/reserve","billing":"free","roles":["plan","edit","fix","review"]}
+    });
+    fs::write(&file, registry.to_string()).unwrap();
+    fs::write(path.join("worker"), r#"#!/bin/sh
+set -eu
+IFS= read -r request
+printf '%s\n' "$request" >> "${0%/*}/invocations"
+case "$request" in
+  *'"stage":"publish"'*) printf '{"outcome":"published","pr_url":"https://github.com/fixture/sample/pull/12","commit_sha":"1123456789abcdef0123456789abcdef01234567"}\n' ;;
+  *'"task":"Revoke running edit"'*) sleep 8 ;;
+  *'"role":"plan"'*) printf '{"outcome":"planned","checkpoint":"0123456789abcdef0123456789abcdef01234567","evidence":{"actual_model":"fixture/reserve","billing":"free","receipt":"plan"}}\n' ;;
+  *'"role":"edit"'*'"id":"reserve"'*) printf '{"outcome":"retryable_test_failure","checkpoint":"2123456789abcdef0123456789abcdef01234567","evidence":{"actual_model":"fixture/reserve","billing":"free","receipt":"edit"}}\n' ;;
+  *'"role":"fix"'*'"checkpoint":"2123456789abcdef0123456789abcdef01234567"'*) printf '{"outcome":"ready","checkpoint":"1123456789abcdef0123456789abcdef01234567","evidence":{"actual_model":"fixture/reserve","billing":"free","receipt":"fix"}}\n' ;;
+  *'"role":"review"'*'"checkpoint":"1123456789abcdef0123456789abcdef01234567"'*) printf '{"outcome":"reviewed","checkpoint":"1123456789abcdef0123456789abcdef01234567","evidence":{"actual_model":"fixture/reserve","billing":"free","receipt":"review"}}\n' ;;
+  *'"id":"preferred"'*) printf '{"outcome":"not_started","reason":"quota"}\n' ;;
+  *) exit 2 ;;
+esac
+"#).unwrap();
+    let server = Server::boot(path, true);
+    let alice = ready_alice(&server);
+    let endpoint = "/api/factory/policies/sample";
+    let mut update = json!({"merge_mode":"manual","required_checks":[],"revision":0,
+        "roles":{"plan":["reserve"],"edit":["preferred","reserve"],"fix":["reserve"],"review":["reserve"]},"max_target_attempts":2});
+    assert_eq!(
+        server.start(&alice, "before-policy", "Ordinary fixture").0,
+        409
+    );
+    update["roles"]["plan"] = json!(["preferred"]);
+    assert_eq!(
+        server
+            .req("PUT", endpoint, &alice, "same", Some(update.clone()))
+            .0,
+        400
+    );
+    update["roles"]["plan"] = json!(["reserve"]);
+    let (code, saved, _) = server.req("PUT", endpoint, &alice, "same", Some(update.clone()));
+    assert_eq!(code, 200);
+    assert_eq!(saved["roles"], update["roles"]);
+    assert_eq!(
+        server.req("PUT", endpoint, &alice, "same", Some(update)).0,
+        409
+    );
+    drop(server);
+    let server = Server::boot(path, true);
+    let alice = server.login("alice", "fixture-updated-Alice");
+    assert_eq!(
+        server
+            .req("GET", "/api/factory/policies", &alice, "", None)
+            .1["policies"][0],
+        saved
+    );
+    let (code, admitted) = server.start(&alice, "role-run", "Ordinary fixture");
+    assert_eq!(code, 202);
+    let result = server.settled(&alice, &url(&admitted), "succeeded");
+    assert_eq!(result["role_policy_revision"], 1);
+    assert_eq!(result["role_attempts"][1]["reason"], "quota");
+    assert_eq!(
+        result["role_attempts"][2]["evidence"]["actual_model"],
+        "fixture/reserve"
+    );
+    let calls = invocations(path);
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls[0]["role"], "plan");
+    assert_eq!(calls[1]["target"]["id"], "preferred");
+    assert_eq!(calls[2]["target"]["id"], "reserve");
+    assert_eq!(calls[3]["role"], "fix");
+    assert_eq!(
+        calls[3]["checkpoint"],
+        "2123456789abcdef0123456789abcdef01234567"
+    );
+    assert_eq!(calls[4]["role"], "review");
+    assert_eq!(calls[5]["checkpoint"], COMMIT);
+    let (_, admitted) = server.start(&alice, "role-revoke", "Revoke running edit");
+    until(|| invocations(path).len() == 7);
+    let replacement = json!({"merge_mode":"manual","required_checks":[],"revision":1,
+        "roles":{"plan":[],"edit":["preferred"],"fix":[],"review":[]},"max_target_attempts":2});
+    assert_eq!(
+        server
+            .req("PUT", endpoint, &alice, "same", Some(replacement))
+            .0,
+        200
+    );
+    let result = server.settled(&alice, &url(&admitted), "interrupted");
+    assert_eq!(result["role_reason"], "policy_revoked");
+    assert_eq!(result["quarantined"], true);
+    assert_eq!(invocations(path).len(), 7);
+}
+
 fn url(job: &Value) -> String {
     format!("{JOBS}/{}", job["id"].as_str().unwrap())
 }

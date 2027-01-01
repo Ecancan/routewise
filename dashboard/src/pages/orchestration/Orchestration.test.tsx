@@ -89,6 +89,29 @@ test('saves the exact project policy and reverses the mode after reopening', asy
   expect(put).toHaveBeenCalledTimes(2)
 })
 
+test('saves and reloads the ordered edit allowlist', async () => {
+  const target = { adapter: 'free-v1', model: 'fixture/model', billing: 'free', roles: ['edit'] }
+  let entry = { project: 'example', merge_mode: 'manual', required_checks: [], revision: 0,
+    roles: { plan: [], edit: ['primary', 'reserve'], fix: [], review: [] }, max_target_attempts: 2,
+    role_targets: { primary: target, reserve: target } }
+  const { choose } = openOrchestration((_url, init) => {
+    if (init.method !== 'PUT') return Response.json({ policies: [entry] })
+    const draft = JSON.parse(String(init.body))
+    expect(draft.role_targets).toBeUndefined()
+    expect(draft.revision).toBe(0)
+    entry = { ...entry, ...draft, revision: 1 }
+    return Response.json(entry)
+  })
+  await choose('Factory policies')
+  await choose('Move reserve up for Edit')
+  await choose('Save policy')
+  expect(await screen.findByText('1', { selector: 'dd' })).toBeVisible()
+  expect(entry.roles.edit).toEqual(['reserve', 'primary'])
+  await choose('Agents')
+  await choose('Factory policies')
+  expect(await screen.findByRole('button', { name: 'Move reserve up for Edit' })).toBeDisabled()
+})
+
 test.each([401, 403])('denies policy writes for HTTP %s and drops the editor', async (status) => {
   const { user, choose } = openOrchestration((_url, init) => init.method === 'PUT'
     ? Response.json({ error: { message: 'private server detail' } }, { status })
