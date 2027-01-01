@@ -1,0 +1,3 @@
+name: routewise-factory
+description: Resume the private Routewise Factory outbox on gateway startup.
+events: ["gateway:startup"]

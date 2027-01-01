@@ -1,0 +1,20 @@
+#!/bin/sh
+# Bake into the approved Codex image at /usr/local/bin/factory-codex-entry.
+set -eu
+[ "$#" -eq 1 ] || exit 125
+[ -S /run/factory-inference.sock ] || exit 125
+umask 077
+mkdir -p "$CODEX_HOME"
+# Only the inference broker is reachable, over this container's private loopback.
+/usr/bin/socat TCP4-LISTEN:8769,bind=127.0.0.1,reuseaddr,fork,max-children=4 UNIX-CONNECT:/run/factory-inference.sock &
+bridge=$!
+trap 'kill "$bridge" 2>/dev/null || :' EXIT
+trap 'exit 143' TERM
+/usr/local/bin/codex --ask-for-approval never exec --model "$1" --sandbox workspace-write \
+  --ignore-user-config --ignore-rules --ephemeral --skip-git-repo-check --cd /work \
+  -c 'sandbox_workspace_write.network_access=false' \
+  -c 'model_provider="factory"' -c 'model_providers.factory.name="Factory inference"' \
+  -c 'model_providers.factory.base_url="http://127.0.0.1:8769/v1"' \
+  -c 'model_providers.factory.wire_api="responses"' -c 'model_providers.factory.requires_openai_auth=false' \
+  -c 'model_providers.factory.request_max_retries=0' -c 'model_providers.factory.stream_max_retries=0' \
+  --color never -

@@ -151,6 +151,18 @@ pub fn orchestration_runs_file() -> PathBuf {
     state_dir().join("routewise-dag.sqlite3")
 }
 
+pub(crate) fn factory_state_dir() -> PathBuf {
+    state_dir().join("factory-pilot")
+}
+
+pub(crate) fn factory_projects_file() -> Option<PathBuf> {
+    env::var_os("ROUTEWISE_FACTORY_PROJECTS").map(PathBuf::from)
+}
+
+pub(crate) fn factory_credentials_file() -> Option<PathBuf> {
+    env::var_os("ROUTEWISE_FACTORY_CREDENTIALS").map(PathBuf::from)
+}
+
 pub fn client_tokens_file() -> PathBuf {
     state_dir().join("routewise-clients.json")
 }

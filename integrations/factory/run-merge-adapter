@@ -1,0 +1,5 @@
+#!/bin/sh
+# Install apart from every worker/publisher environment, with these absolute paths.
+[ "$#" -eq 0 ] || exit 2
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 \
+  /usr/bin/node /usr/local/libexec/routewise/factory/merge-adapter.mjs

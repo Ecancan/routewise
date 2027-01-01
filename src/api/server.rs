@@ -21,6 +21,7 @@ pub const MAX_REQUEST: usize = 16 * 1024 * 1024;
 
 /// Process-wide router state (the Python `Handler` class attributes plus management globals).
 pub struct App {
+    pub(crate) factory: crate::application::factory::Pilot,
     pub progress: crate::api::client_progress::Registry,
     pub dag: crate::application::orchestration_dag::Engine,
     pub runtime: crate::application::orchestration_runtime::Runtime,
@@ -253,7 +254,13 @@ async fn handle(
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".into());
-    let bytes = if method == "PUT" && crate::api::orchestration_control::route_tail(parts.uri.path()).is_some() {
+    let bytes = if (method == "POST" && super::factory::tail(parts.uri.path()).is_some())
+        || (method == "PUT" && super::factory::policy_tail(parts.uri.path()).is_some()) {
+        let max = super::factory::MAX_BODY;
+        axum::body::to_bytes(body, max)
+            .await
+            .unwrap_or_else(|_| Bytes::from(vec![0; max + 1]))
+    } else if method == "PUT" && crate::api::orchestration_control::route_tail(parts.uri.path()).is_some() {
         let max = crate::api::orchestration_control::MAX_BODY;
         axum::body::to_bytes(body, max)
             .await
@@ -333,6 +340,12 @@ async fn handle(
 }
 
 fn dispatch(app: &App, req: &Req, sink: &Sink) {
+    if let Some(tail) = super::factory::policy_tail(req.route()) {
+        return super::factory::handle_policy(app, req, sink, tail);
+    }
+    if let Some(tail) = super::factory::tail(req.route()) {
+        return super::factory::handle(app, req, sink, tail);
+    }
     if req.route() == "/api/clients" {
         return crate::access::client_tokens::handle(app, req, sink);
     }
@@ -646,6 +659,7 @@ pub fn build_app(port: u16) -> Result<App, String> {
     info!("routewise.proxy", "key available={}", !key.is_empty());
     let _ = util::now();
     Ok(App {
+        factory: crate::application::factory::Pilot::load(),
         progress: Default::default(),
         dag: Default::default(),
         runtime: crate::application::orchestration_runtime::Runtime::new(&cfg)?,
