@@ -33,7 +33,7 @@ streams (Hermes: 180 s stale detector -> retry = duplicate worker run; OpenCode 
 timeout) stay connected. `timeout_seconds` (default 3600) is then the only limit.
 Non-streaming clients get no heartbeat and need their own HTTP timeout above it; the worker can touch anything the service user can,
 so keep the tool allow-list tight.
-Tests: the `claude_worker` unit tests in `src/claude_worker.rs` (`cargo test`).
+Tests: the `claude_worker` unit tests in `src/upstream/claude_worker.rs` (`cargo test`).
 
 ## Full-permission mode (agent-services deployment)
 
@@ -69,7 +69,7 @@ is the mechanism.
 
 ## Proactive context compaction (60%)
 
-`src/compaction.rs` runs before every upstream call (subscription candidates and OpenRouter;
+`src/application/compaction.rs` runs before every upstream call (subscription candidates and OpenRouter;
 skipped for image requests). When the estimated prompt (JSON chars / 4) passes
 `threshold` (default 0.6) of the target model's context window, the older messages are
 summarized into one system "Context compaction" message and only a recent tail (about
@@ -100,7 +100,7 @@ Built-in windows: Claude/Anthropic 200k, Codex/OpenAI 272k, others 128k, models 
 ## Context handoff on failover
 
 When a provider hits its limit and the chain moves to the next model, the harness only
-holds final assistant messages, so the new model used to start nearly cold. `src/handoff.rs`
+holds final assistant messages, so the new model used to start nearly cold. `src/application/handoff.rs`
 now compresses the earlier conversation into one system "handoff briefing" and keeps the
 current task (from the last user message on) verbatim, with old tool results clipped.
 The interrupted Claude worker's partial progress (tool calls, notes) is included.

@@ -1,6 +1,6 @@
 # Model Evolution v2 — canlı başarı ölçümü ve geri-beslemeli routing
 
-> Historical design note, written for the 0.3 Python service. The modules it names now live in `src/*.rs` and `src/evolution/*.rs` (for example `proxy.py` → `src/proxy.rs`); the offline importer is `routewise import-outcomes`.
+> Historical design note, written for the 0.3 Python service. The modules it names now live in `src/` (see the architecture guide) (for example `proxy.py` → `src/application/proxy.rs`); the offline importer is `routewise import-outcomes`.
 
 Tarih: 2026-12-10 · Baz: `1596ed7` · Durum: **plan (kod değişikliği yok)**
 

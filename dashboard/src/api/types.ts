@@ -1,4 +1,4 @@
-// Types mirror the real server responses exactly (src/ledger.rs / management.rs /
+// Types mirror the real server responses exactly (src/persistence/ledger.rs / src/api/management.rs /
 // proxy.rs). Never invent fields: every optional/nullable value here reflects
 // a case the server actually produces.
 

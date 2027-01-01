@@ -11,52 +11,21 @@
     clippy::type_complexity
 )]
 
-mod auth_health;
-mod apikey;
-mod catalog;
-mod claude_usage;
-mod claude_worker;
-mod clients;
-mod client_tokens;
-mod client_progress;
-mod credentials;
-mod custom;
-mod acp;
-mod codex;
-mod dashboard_users;
-mod device_login;
-mod doctor;
-mod evolution;
-mod go;
-mod compaction;
-mod handoff;
-mod http;
-mod inference;
-mod install;
-mod ledger;
-mod live_events;
-mod storage;
-mod orchestration_scheduler;
-mod management;
-mod orchestration_control;
-mod orchestration_compat;
-mod orchestration_dag;
-mod orchestration_runtime;
-mod matrix;
-mod paths;
-mod pool;
-mod proc;
-mod providers;
-mod flow;
-mod flow_history;
-mod proxy;
-mod router;
-mod server;
-mod skill_bridge;
+mod access;
+mod api;
+mod application;
+mod cli;
+mod persistence;
+mod routing;
+mod upstream;
 mod util;
-mod vision;
-mod validate;
 
+use access::{credentials::{self, Api}, dashboard_users};
+use api::server;
+use application::evolution;
+use cli::{doctor, install};
+use persistence::flow_history;
+use routing::{matrix, router};
 use std::sync::Arc;
 
 const COMMANDS: [(&str, &str); 9] = [
@@ -168,7 +137,7 @@ fn main() {
         "route" => router::main(rest),
         "install" => install::main(rest),
         "dashboard-user" => dashboard_users::cli(rest),
-        "build-matrix" => matrix::cli(rest, &proxy::openrouter_key()),
+        "build-matrix" => matrix::cli(rest, &credentials::key(Api::OpenRouter)),
         "setup-token" => match install::setup_token() {
             Ok(()) => 0,
             Err(e) => {

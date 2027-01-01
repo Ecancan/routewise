@@ -1,5 +1,21 @@
 # Architecture and request flow
 
+## Rust source layout
+
+Routewise is one Cargo package and one release binary. `src/main.rs` wires the CLI and server; the Rust modules are grouped by responsibility:
+
+| Module | Owns |
+| --- | --- |
+| `src/api/` | Axum ingress, request and SSE response handling, dashboard and orchestration HTTP endpoints |
+| `src/application/` | Chat execution and failover, orchestration scheduling and runs, compaction and session handoff |
+| `src/routing/` | Model catalog and matrix, eligibility and pool ranking, route decisions and validation |
+| `src/upstream/` | Provider HTTP transports, subscription CLI and ACP adapters, subprocess lifetimes |
+| `src/access/` | Managed keys, dashboard accounts, provider credentials and credential health |
+| `src/persistence/` | State paths, SQLite ledger, live events and flow history |
+| `src/cli/` | Install and diagnostic commands |
+
+For a chat request, start at `api::server`, follow `application::proxy` into policy and the chosen upstream, then follow the response and usage back through the response sink and ledger. The directory boundaries are not yet dependency boundaries: the application still uses the HTTP layer's `App`, `Req` and `Sink` types, and routing still calls provider adapters. Keep changes in the module that owns the behavior rather than widening the crate root with aliases.
+
 The checked-in example enables `subscription_pool`. A client's visible model remains `auto`; the selected upstream provider/model can differ for each request. The routing decision backend is configurable, so this diagram shows the shipped default rather than a universal provider guarantee.
 
 ```mermaid
@@ -76,7 +92,7 @@ flowchart TD
 
     UI["Dashboard UI"] -->|"e-mail + password"| Sess["POST /api/session -> HttpOnly cookie"]
     Sess --> API["/api/config · /api/stats · /api/integrations/*"]
-    API --> Mgmt["management.rs<br/>authenticated route/ledger/integration reads+writes"]
+    API --> Mgmt["src/api/management.rs<br/>authenticated route/ledger/integration reads+writes"]
 ```
 
 Detail and the full `/api/*` contract: [docs/README-dashboard.md](README-dashboard.md).
