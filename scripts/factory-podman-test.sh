@@ -10,10 +10,10 @@ job=$1 image=${2#sha256:} seconds=$3
 shift 3
 printf '%s\n' "$job" | grep -qxE '[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}' || fail 'invalid job ID'
 printf '%s\n' "$image" | grep -qxE '[a-f0-9]{64}' || fail 'expected a local image ID'
-printf '%s\n' "$seconds" | grep -qxE '[1-9][0-9]{0,3}' && [ "$seconds" -le 1800 ] || fail 'invalid deadline'
+if ! printf '%s\n' "$seconds" | grep -qxE '[1-9][0-9]{0,3}' || [ "$seconds" -gt 1800 ]; then fail 'invalid deadline'; fi
 case "$1" in /*) ;; *) fail 'expected an absolute container executable';; esac
 workspace=/var/lib/routewise-worker/jobs/$job/tree
-[ -d "$workspace" ] && [ "$(realpath -e -- "$workspace")" = "$workspace" ] || fail 'missing or redirected workspace'
+if [ ! -d "$workspace" ] || [ "$(realpath -e -- "$workspace")" != "$workspace" ]; then fail 'missing or redirected workspace'; fi
 cd /
 uid=$(id -u)
 gid=$(id -g)

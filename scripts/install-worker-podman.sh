@@ -20,6 +20,7 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ] || fail 'cgroup v2 is required.'
 
 if [ "$1" = --install ]; then
+    # shellcheck source=/dev/null
     . /etc/os-release
     [ "$ID" = debian ] || fail 'This installer supports Debian.'
     apt-get update
@@ -32,10 +33,11 @@ fi
 
 entry=$(getent passwd "$worker") || fail 'Worker account missing.'
 uid=$(id -u "$worker")
-[ "$uid" -ne 0 ] && [ "$(id -Gn "$worker")" = "$worker" ] && \
-    [ "$(printf '%s\n' "$entry" | cut -d: -f6-7)" = "$worker_home:/usr/sbin/nologin" ] || \
+if [ "$uid" -eq 0 ] || [ "$(id -Gn "$worker")" != "$worker" ] || \
+    [ "$(printf '%s\n' "$entry" | cut -d: -f6-7)" != "$worker_home:/usr/sbin/nologin" ]; then
     fail 'Refusing to use an unexpected worker account.'
-[ ! -L "$worker_home" ] && [ "$(stat -c %u "$worker_home")" = "$uid" ] || fail 'Unexpected worker home.'
+fi
+if [ -L "$worker_home" ] || [ "$(stat -c %u "$worker_home")" != "$uid" ]; then fail 'Unexpected worker home.'; fi
 for kind in /etc/subuid /etc/subgid; do
     awk -F: -v u="$worker" '$1==u && $3>=65536 {ok=1} END {exit !ok}' "$kind" || \
         fail "No subordinate ID range in $kind for $worker."
@@ -74,6 +76,8 @@ name=rw-smoke-$(cat /proc/sys/kernel/random/uuid)
 trap 'as_worker podman rm -f --ignore "$name" "$name-fail" >/dev/null 2>&1 || :' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Expansion belongs to the shell inside the test container.
+# shellcheck disable=SC2016
 smoke "$name" 'test "$(cat /sys/fs/cgroup/memory.max)" -eq 134217728; test "$(cat /sys/fs/cgroup/pids.max)" -eq 64; test -z "$(ip route)"; printf "PASS: resource limits and offline test\n"'
 rc=0
 smoke "$name-fail" 'exit 42' || rc=$?
