@@ -33,7 +33,9 @@ function clientRequest(method, params, timeoutMs = 120000) {
   })
 }
 
-class RoutewiseError extends Error {}
+class RoutewiseError extends Error {
+  constructor(message, code = -32603) { super(message); this.code = code }
+}
 
 async function headers(sessionId) {
   let token
@@ -41,7 +43,7 @@ async function headers(sessionId) {
     token = (useTokenFile ? await readFile(ROUTEWISE_TOKEN_FILE,'utf8') : ROUTEWISE_TOKEN).trim()
     if (!token || /[^\x21-\x7e]/.test(token)) throw Error()
   } catch {
-    throw new RoutewiseError(useTokenFile ? 'Cannot read a valid bearer from ROUTEWISE_TOKEN_FILE' : 'Invalid ROUTEWISE_TOKEN')
+    throw new RoutewiseError(useTokenFile ? 'Cannot read a valid bearer from ROUTEWISE_TOKEN_FILE' : 'Invalid ROUTEWISE_TOKEN', -32000)
   }
   return {Authorization:`Bearer ${token}`, 'X-Routewise-Client':'routewise-acp',
     'X-Routewise-Bridge':'acp', ...(sessionId ? {'X-Routewise-Session':sessionId} : {})}
@@ -51,7 +53,7 @@ async function request(url, options) {
   const response = await fetch(url, {...options, redirect:'error'})
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})
-    throw new RoutewiseError(`Routewise HTTP ${response.status}; check access and ACP settings`)
+    throw new RoutewiseError(`Routewise HTTP ${response.status}; check access and ACP settings`, response.status === 401 ? -32000 : -32603)
   }
   return response.json()
 }
@@ -513,11 +515,24 @@ async function toolGlob(session, a) {
   return await toolSearchFiles(session, {pattern:a.pattern, target:'files', path:a.path, limit:a.limit, hidden:a.hidden})
 }
 
+async function workingDirectoryError(path) {
+  try {
+    if (!(await stat(path)).isDirectory()) return `Working directory is not a directory: ${path}`
+    return null
+  } catch (error) {
+    return error.code === 'ENOENT' || error.code === 'ENOTDIR'
+      ? `Working directory does not exist: ${path}`
+      : `Working directory is not accessible (${error.code ?? 'unknown'}): ${path}`
+  }
+}
+
 async function toolTerminal(session, a, signal) {
   const command = str(a.command)
   if (!command.trim()) return err('terminal: missing required field \'command\'')
   const timeout = clampInt(a.timeout, 180, 1, 600)
   const workdir = a.workdir ? resolvePath(str(a.workdir), session.cwd) : session.cwd
+  const cwdError = await workingDirectoryError(workdir)
+  if (cwdError) return err(`terminal: ${cwdError}. Session project: ${session.cwd}`)
   return await new Promise(done => {
     const shell = existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh'
     let child
@@ -559,8 +574,10 @@ async function toolTerminal(session, a, signal) {
   })
 }
 
-function startBackground(session, command, workdirArg, signal) {
+async function startBackground(session, command, workdirArg, signal) {
   const workdir = workdirArg ? resolvePath(str(workdirArg), session.cwd) : session.cwd
+  const cwdError = await workingDirectoryError(workdir)
+  if (cwdError) return err(`shell: ${cwdError}. Session project: ${session.cwd}`)
   const logPath = join(tmpdir(), `routewise-acp-bg-${randomUUID()}.log`)
   const fd = openSync(logPath, 'a')
   const shell = existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh'
@@ -839,7 +856,7 @@ async function toolDelegateTask(session, a, signal) {
 }
 
 async function runSubagent(session, env, taskPrompt, context, signal, tools) {
-  const system = 'You are a focused subagent working in the session folder. Use the available tools to complete the task, then answer concisely; your final message is returned to the parent agent.'
+  const system = `${sessionEnvironment(session).content}\n\nYou are a focused subagent working in the session folder. Use the available tools to complete the task, then answer concisely; your final message is returned to the parent agent.`
   const messages = [{role:'system', content:context ? `${system}\n\nContext from the parent:\n${context}` : system},
     {role:'user', content:taskPrompt}]
   const rounds = 12
@@ -1423,6 +1440,20 @@ function normalizeAcpModel(model) {
   return model
 }
 
+function sessionEnvironment(session) {
+  return {role:'system', content:[
+    'You are Routewise ACP, a coding agent connected to an IDE.',
+    'Execution environment (authoritative for all client tools):',
+    `Working directory: ${session.cwd}`,
+    `Home directory: ${homedir()}`,
+    `Platform: ${process.platform}`,
+    'All offered file, terminal and code tools execute on this local adapter host, not on the remote inference server.',
+    'Use this working directory as the project root unless the user explicitly selects another project. Do not substitute server working directories, home paths or server-installed skills.',
+    'Use relative project paths when possible. Discover installed skills with skills_list and skill_view instead of guessing their paths.',
+    'For environment or access failures, inspect the exact tool error and the local project before claiming it is missing. Do not reconnect or switch hosts without user authorization.'
+  ].join('\n')}
+}
+
 function configOptions(ids, model) {
   return [{id:'model',name:'Model',category:'model',type:'select',currentValue:model,
     options:ids.map(value=>({value,name:value}))}]
@@ -1457,19 +1488,21 @@ async function handle(line) {
   if (method === 'session/new') {
     try {
       const ids = await discover(await headers())
-      if (!ids.length) return fail(-32000,'No Routewise models are available to this client')
+      if (!ids.length) return fail(-32603,'No Routewise models are available to this client')
       const rawModel = ROUTEWISE_MODEL ?? (ids.includes('auto') ? 'auto' : ids[0])
       const model = normalizeAcpModel(rawModel)
-      if (!ids.includes(model)) return fail(-32000,'ROUTEWISE_MODEL is not available to this client')
+      if (!ids.includes(model)) return fail(-32602,'ROUTEWISE_MODEL is not available to this client')
       const key = randomUUID()
       const cwd = typeof params?.cwd === 'string' && params.cwd.trim() ? resolve(params.cwd) : process.cwd()
+      const cwdError = await workingDirectoryError(cwd)
+      if (cwdError) return fail(-32602,cwdError)
       const mcpConfigs = Array.isArray(params?.mcpServers) ? params.mcpServers.map(parseMcpServerConfig).filter(Boolean) : []
       sessions.set(key,{id:key,messages:[],model,cwd,mcpConfigs,readFiles:new Map(),todos:[],active:null,toolEnv:null,
         mcp:new Map(),mcpToolMap:new Map()})
       return ok({sessionId:key,configOptions:configOptions(ids,model),
         models:{currentModelId:model,availableModels:ids.map(modelId=>({modelId,name:modelId}))}})
     } catch (error) {
-      return fail(-32000,error instanceof RoutewiseError ? error.message : 'Routewise model discovery failed')
+      return fail(error instanceof RoutewiseError ? error.code : -32603,error instanceof RoutewiseError ? error.message : 'Routewise model discovery failed')
     }
   }
   const selection = method === 'session/set_model' || method === 'session/set_config_option'
@@ -1486,9 +1519,10 @@ async function handle(line) {
     promptContent = await buildPromptContent(session, params.prompt)
     if (promptContent.error) return fail(-32602, promptContent.error)
   }
-  if (session.active) return fail(-32000,'Session busy')
+  if (session.active) return fail(-32600,'Session busy')
   const active = session.active = new AbortController()
   session.signal = active.signal
+  let messages = null
   try {
     const auth = await headers(sessionId)
     const ids = await discover(auth, AbortSignal.any([active.signal,AbortSignal.timeout(10000)]))
@@ -1497,7 +1531,7 @@ async function handle(line) {
       session.model = model
       return ok(method === 'session/set_model' ? {} : {configOptions:configOptions(ids,model)})
     }
-    if (!ids.includes(model)) return fail(-32000,'Selected model is no longer available; select another model or start a new session')
+    if (!ids.includes(model)) return fail(-32602,'Selected model is no longer available; select another model or start a new session')
     const policy = await fetchToolsPolicy(auth, active.signal)
     if (active.signal.aborted) return ok({stopReason:'cancelled'})
     const offeredLocal = selectTools(policy)
@@ -1515,11 +1549,11 @@ async function handle(line) {
     const offered = [...offeredLocal, ...mcpDefs]
     const offeredNames = new Set(offered.map(d => d.function.name))
     session.toolEnv = {model, auth, offered, depth:0}
-    let messages = [...session.messages]
+    messages = [...session.messages]
     if (promptContent.attachment) messages.push({role:'user', content:promptContent.attachment})
     messages.push({role:'user', content:promptContent.content})
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-      const payload = {model,stream:false,messages}
+      const payload = {model,stream:false,messages:[sessionEnvironment(session), ...messages]}
       if (offered.length) payload.tools = offered
       const response = await request(endpoint,{method:'POST',signal:AbortSignal.any([active.signal,AbortSignal.timeout(240000)]),
         headers:{...auth,'Content-Type':'application/json'},body:JSON.stringify(payload)})
@@ -1530,7 +1564,7 @@ async function handle(line) {
       if (!calls.length) {
         const text = message.content
         if (typeof text !== 'string') throw Error()
-        session.messages = [...messages,{role:'assistant',content:text}]
+        messages = [...messages,{role:'assistant',content:text}]
         send({method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}})
         return ok({stopReason:'end_turn'})
       }
@@ -1577,8 +1611,23 @@ async function handle(line) {
     return ok({stopReason:'end_turn'})
   } catch (error) {
     if (!selection && active.signal.aborted) ok({stopReason:'cancelled'})
-    else fail(-32000,error instanceof RoutewiseError ? error.message : 'Routewise request failed')
-  } finally {session.active = null; session.signal = null; session.toolEnv = null}
+    else fail(error instanceof RoutewiseError ? error.code : -32603,error instanceof RoutewiseError ? error.message : 'Routewise request failed')
+  } finally {
+    if (messages) {
+      // Keep accepted prompts and completed side effects across upstream failures.
+      // An interrupted batch must remain a valid tool transcript, never a replay queue.
+      const lastCall = messages.findLastIndex(m => m.role === 'assistant' && m.tool_calls?.length)
+      if (lastCall >= 0 && !messages.slice(lastCall + 1).some(m => m.role === 'assistant')) {
+        const completed = new Set(messages.slice(lastCall + 1).filter(m => m.role === 'tool').map(m => m.tool_call_id))
+        for (const call of messages[lastCall].tool_calls) {
+          if (!completed.has(call.id)) messages.push({role:'tool',tool_call_id:call.id,
+            content:'Turn interrupted before a tool result was recorded. Execution outcome is unknown; inspect current state before retrying. Do not automatically replay this call.'})
+        }
+      }
+      session.messages = messages
+    }
+    session.active = null; session.signal = null; session.toolEnv = null
+  }
 }
 const input = createInterface({input:process.stdin})
 input.on('line',handle)
