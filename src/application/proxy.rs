@@ -781,6 +781,38 @@ fn apply_affinity(
     }
 }
 
+/// Enabled profile whose active pool serves classified quick actions on Auto.
+const QUICK_PROFILE: &str = "auto-quick";
+
+/// The quick-action pick for a classified quick request: the fastest eligible
+/// member of the enabled `auto-quick` profile's active pool. Absent when the
+/// request is not quick, the profile is off or empty, the task continues the
+/// previous pick, or nothing in the pool qualified (then ordinary pool routing).
+fn quick_choice(
+    decision: &Value,
+    cfg: &Value,
+    ranked: &[pool::Candidate],
+    rows: &[Value],
+    affinity: (Affinity, Option<&str>),
+) -> Option<pool::Candidate> {
+    if affinity.0 == Affinity::Keep || util::str_or(decision, "task_kind", "standard") != "quick" {
+        return None;
+    }
+    let profile = orchestration_catalog::enabled_profile(cfg, QUICK_PROFILE)?;
+    let pool_id = profile["active_pool"].as_str()?;
+    let ids: Vec<String> = profile["pools"][pool_id]["models"]
+        .as_array()?
+        .iter()
+        .filter_map(|m| m.as_str().map(str::to_string))
+        .collect();
+    // After a reported failure, move to another model instead of retrying it.
+    let open: Vec<pool::Candidate> = match affinity {
+        (Affinity::Avoid, Some(prior)) => ranked.iter().filter(|c| c.ident() != prior).cloned().collect(),
+        _ => ranked.to_vec(),
+    };
+    pool::quick_pick(&open, rows, &pool::pool_members(&ids))
+}
+
 /// Rank the whole pool, let Jev choose from a diverse shortlist.
 #[allow(clippy::too_many_arguments)]
 fn pool_select(
@@ -834,15 +866,21 @@ fn pool_select(
     let affinity = if affinity.0 == Affinity::Keep && cfg["simple_reset_affinity"] != false && routine {
         (Affinity::None, None)
     } else { affinity };
-    let (chosen, reason) = match apply_affinity(&ranked, affinity) {
-        Ok(kept) => (kept, "same_task_sticky".to_string()),
-        Err(open) => {
-            let selected = shortlist_pick(prompt, &open, cfg, key, sink, flow, wl, &shares, routine);
-            if cfg["simple_economy"] != false && selected.1 == "model_low_confidence"
-                && decision["difficulty"] == "simple" && wl == "general" && !images.required()
-                && affinity.0 != Affinity::Avoid {
-                economical(&open, flow).map(|c| (c, "simple_low_confidence".into())).unwrap_or(selected)
-            } else { selected }
+    let (chosen, reason) = if let Some(pick) = quick_choice(decision, cfg, &ranked, &rows, affinity) {
+        // One deterministic pick, no second model-selection round trip: the whole
+        // point of a quick action is finishing it fast.
+        (pick, "quick_action".to_string())
+    } else {
+        match apply_affinity(&ranked, affinity) {
+            Ok(kept) => (kept, "same_task_sticky".to_string()),
+            Err(open) => {
+                let selected = shortlist_pick(prompt, &open, cfg, key, sink, flow, wl, &shares, routine);
+                if cfg["simple_economy"] != false && selected.1 == "model_low_confidence"
+                    && decision["difficulty"] == "simple" && wl == "general" && !images.required()
+                    && affinity.0 != Affinity::Avoid {
+                    economical(&open, flow).map(|c| (c, "simple_low_confidence".into())).unwrap_or(selected)
+                } else { selected }
+            }
         }
     };
     pool::remember(&chosen.provider, &chosen.model);
@@ -1366,6 +1404,10 @@ pub fn delegate_to_claude_worker(decision: Value, cfg: &Value) -> Value {
 /// A worker that just hit its limit (429) stays benched until its reset: forcing
 /// every turn back into it would fail again and pay a context handoff each time.
 fn delegate_with_health(decision: Value, cfg: &Value, health: &auth_health::Health) -> Value {
+    // A quick action is finished by one fast model: never hand it to the worker.
+    if util::get_str(&decision, "task_kind") == Some("quick") {
+        return decision;
+    }
     if !claude_worker::wants(cfg, &decision) {
         return decision;
     }
@@ -2518,10 +2560,11 @@ pub fn chat(app: &App, req: &Req, mut body: Value, sink: &Sink, scoped: &crate::
     };
     info!(
         LOG,
-        "session={} workload={} difficulty={} route={} provider={} model={} reason={} model_reason={} score={} shares24h=[{}]",
+        "session={} workload={} difficulty={} task_kind={} route={} provider={} model={} reason={} model_reason={} score={} shares24h=[{}]",
         sid,
         fmt_opt("workload", "general"),
         fmt_opt("difficulty", "-"),
+        fmt_opt("task_kind", "-"),
         fmt_opt("route", ""),
         fmt_opt("provider", ""),
         fmt_opt("model", ""),
@@ -2622,6 +2665,39 @@ mod tests {
         assert_eq!(pool_affinity("decision_error:runtime", false, 40_000.0), Affinity::Keep);
         // A reported failure moves away from the previous model.
         assert_eq!(pool_affinity("same_task", true, 40_000.0), Affinity::Avoid);
+    }
+
+    #[test]
+    fn quick_actions_use_the_auto_quick_pool() {
+        let c = |p: &str, m: &str, q: f64, cost: f64| pool::Candidate {
+            provider: p.into(), model: m.into(), score: q, quality: q, quota_cost: cost, breakdown: vec![],
+        };
+        let ranked = vec![c("openai-codex", "gpt-a", 0.96, 0.96), c("opencode-go", "glm-5.3-flash", 0.26, 0.06)];
+        let rows = vec![
+            json!({"provider": "openai-codex", "model": "gpt-a"}),
+            json!({"provider": "opencode-go", "model": "glm-5.3-flash"}),
+        ];
+        let cfg = json!({"orchestration": {"profiles": {"auto-quick": {
+            "enabled": true, "strategy": "auto-fast", "active_pool": "pool-1",
+            "pools": {"pool-1": {"name": "quick", "models": ["opencode-go/glm-5.3-flash"]}}
+        }}}});
+        let quick = json!({"task_kind": "quick"});
+        let pick = quick_choice(&quick, &cfg, &ranked, &rows, (Affinity::None, None)).unwrap();
+        assert_eq!(pick.model, "glm-5.3-flash");
+        // A same-task continuation keeps its previous pick instead.
+        assert!(quick_choice(&quick, &cfg, &ranked, &rows, (Affinity::Keep, Some("opencode-go::glm-5.3-flash"))).is_none());
+        // After a reported failure the failed quick model is not retried.
+        assert!(quick_choice(&quick, &cfg, &ranked, &rows, (Affinity::Avoid, Some("opencode-go::glm-5.3-flash"))).is_none());
+        // Only a confidently classified quick request takes the shortcut.
+        assert!(quick_choice(&json!({"task_kind": "standard"}), &cfg, &ranked, &rows, (Affinity::None, None)).is_none());
+        assert!(quick_choice(&json!({}), &cfg, &ranked, &rows, (Affinity::None, None)).is_none());
+        // A disabled or empty quick profile falls back to ordinary pool routing.
+        let mut off = cfg.clone();
+        off["orchestration"]["profiles"]["auto-quick"]["enabled"] = json!(false);
+        assert!(quick_choice(&quick, &off, &ranked, &rows, (Affinity::None, None)).is_none());
+        let mut missing = cfg;
+        missing["orchestration"]["profiles"]["auto-quick"]["pools"]["pool-1"]["models"] = json!(["opencode-go/x"]);
+        assert!(quick_choice(&quick, &missing, &ranked, &rows, (Affinity::None, None)).is_none());
     }
 
     #[test]
