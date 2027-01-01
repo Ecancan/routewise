@@ -358,7 +358,7 @@ test('runtime profiles, scoped grants and actual reviewer linkage', async t => {
   const call = metadata => fetch(rw.origin+'/v1/chat/completions',{method:'POST',headers,body:JSON.stringify({model:'auto-quality',messages:[{role:'user',content:'hello'}],metadata})})
   const { stdout, stderr } = await runClient(rw.origin, secret, ['chat', '--show-swarm-id'], {
     model: 'auto-quality', messages: [{ role: 'user', content: 'hello' }], metadata: { agent_id: 'lead' },
-  }, 'integrations/swarm/client.mjs')
+  })
   assert.equal(JSON.parse(stdout).model, 'auto-quality')
   assert.match(stderr, /^X-Routewise-Swarm: [0-9a-f]{32}\n$/)
   const swarm_id = stderr.trim().split(': ')[1]
