@@ -591,8 +591,8 @@ test('ACP connects to MCP servers from session/new and the dashboard policy, exp
     mcp:[{name:'policy_srv', command:process.execPath, args:[script]}]}
   const {sessionId} = (await start([{name:'session_srv', command:process.execPath, args:[script]}])).result
   const steps = [
-    {id:'m1', name:'mcp__session_srv__echo', args:{text:'hi'}},
-    {id:'m2', name:'mcp__policy_srv__echo', args:{text:'yo'}},
+    {id:'m1', name:'acp__session_srv__echo', args:{text:'hi'}},
+    {id:'m2', name:'acp__policy_srv__echo', args:{text:'yo'}},
   ]
   let turn = 0
   state.respond = () => {
@@ -606,8 +606,9 @@ test('ACP connects to MCP servers from session/new and the dashboard policy, exp
   const res = await prompt(sessionId,'use mcp')
   assert.equal(res.result.stopReason,'end_turn')
   const offered = state.chats[0].tools.map(t => t.function.name)
-  assert.ok(offered.includes('mcp__session_srv__echo'), offered.join(','))
-  assert.ok(offered.includes('mcp__policy_srv__echo'))
+  assert.ok(!offered.some(name => name.startsWith('mcp__')), 'Codex reserves mcp__')
+  assert.ok(offered.includes('acp__session_srv__echo'), offered.join(','))
+  assert.ok(offered.includes('acp__policy_srv__echo'))
   const toolMessages = state.chats.at(-1).messages.filter(m => m.role === 'tool').map(m => m.content)
   assert.equal(toolMessages[0], 'echo: hi')
   assert.equal(toolMessages[1], 'echo: yo')
@@ -624,12 +625,12 @@ test('MCP tools honor the allowed and blocked lists, including a server name pat
   const {sessionId} = (await start([{name:'session_srv', command:process.execPath, args:[script]}])).result
   await prompt(sessionId,'blocked server')
   const offered = state.chats[0].tools.map(t => t.function.name)
-  assert.ok(offered.includes('mcp__session_srv__echo'))
-  assert.ok(!offered.includes('mcp__policy_srv__echo'))
+  assert.ok(offered.includes('acp__session_srv__echo'))
+  assert.ok(!offered.includes('acp__policy_srv__echo'))
   state.policy = {enabled:true, tools:{enabled:true,allowed:['mcp__session_srv__echo'],blocked:[]},
     mcp:[{name:'policy_srv', command:process.execPath, args:[script]}]}
   await prompt(sessionId,'allowed one')
-  assert.deepEqual(state.chats[1].tools.map(t => t.function.name), ['mcp__session_srv__echo'])
+  assert.deepEqual(state.chats[1].tools.map(t => t.function.name), ['acp__session_srv__echo'])
 })
 
 test('ACP connects to a streamable HTTP MCP server and calls its tools', async t => {
@@ -661,12 +662,12 @@ test('ACP connects to a streamable HTTP MCP server and calls its tools', async t
   let turn = 0
   state.respond = () => {
     if (turn++ === 0) return {choices:[{message:{role:'assistant',content:null,tool_calls:[
-      {id:'h1',type:'function',function:{name:'mcp__http_srv__shout',arguments:JSON.stringify({text:'hello'})}}]}}]}
+      {id:'h1',type:'function',function:{name:'acp__http_srv__shout',arguments:JSON.stringify({text:'hello'})}}]}}]}
     return {choices:[{message:{role:'assistant',content:'http mcp done'}}]}
   }
   const res = await prompt(sessionId,'use http mcp')
   assert.equal(res.result.stopReason,'end_turn')
-  assert.ok(state.chats[0].tools.some(t => t.function.name === 'mcp__http_srv__shout'))
+  assert.ok(state.chats[0].tools.some(t => t.function.name === 'acp__http_srv__shout'))
   assert.equal(state.chats.at(-1).messages.filter(m => m.role === 'tool').at(-1).content, 'HELLO')
   assert.deepEqual(calls.filter(m => m !== 'notifications/initialized'), ['initialize', 'tools/list', 'tools/call'])
 })

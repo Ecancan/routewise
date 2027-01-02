@@ -956,6 +956,10 @@ async function toolDelegateTask(session, a, signal) {
   }
 }
 
+function localToolName(name) {
+  return name.replace(/^acp__/, 'mcp__')
+}
+
 async function runSubagent(session, env, taskPrompt, context, signal, tools) {
   const system = `${sessionEnvironment(session).content}\n\nYou are a focused subagent working in the session folder. Use the available tools to complete the task, then answer concisely; your final message is returned to the parent agent.`
   const messages = [{role:'system', content:context ? `${system}\n\nContext from the parent:\n${context}` : system},
@@ -985,7 +989,7 @@ async function runSubagent(session, env, taskPrompt, context, signal, tools) {
       let result
       if (!tools.some(t => t.function.name === name)) result = err(`Error: tool ${name || '(missing name)'} is not available`)
       else {
-        try { result = await runTool(session, name, args, signal) }
+        try { result = await runTool(session, localToolName(name), args, signal) }
         catch (e) { result = err(`Error executing tool '${name}': ${e.message}`) }
       }
       messages.push({role:'tool', tool_call_id:typeof call?.id === 'string' && call.id ? call.id : `sub_${randomUUID()}`,
@@ -1650,7 +1654,10 @@ async function handle(line) {
     if (active.signal.aborted) return ok({stopReason:'cancelled'})
     const mcpDefs = policy.enabled ? mcpDefinitions(session).filter(d => mcpToolAllowed(d.function.name, policy)) : []
     if (!policy.enabled) session.mcpToolMap = new Map()
-    const offered = [...offeredLocal, ...mcpDefs]
+    // Codex reserves mcp__ at thread/start. Alias only after policy checks;
+    // keep model history and subagent calls in the same wire namespace.
+    const offered = [...offeredLocal, ...mcpDefs.map(d => ({...d, function:{...d.function,
+      name:d.function.name.replace(/^mcp__/, 'acp__')}}))]
     const offeredNames = new Set(offered.map(d => d.function.name))
     session.toolEnv = {model, auth, offered, depth:0}
     messages = [...session.messages]
@@ -1691,7 +1698,8 @@ async function handle(line) {
       messages = [...messages,{role:'assistant',content:message.content ?? null,tool_calls:calls}]
       for (const call of calls) {
         if (active.signal.aborted) return ok({stopReason:'cancelled'})
-        const name = typeof call?.function?.name === 'string' ? call.function.name : ''
+        const wireName = typeof call?.function?.name === 'string' ? call.function.name : ''
+        const name = localToolName(wireName)
         const toolCallId = typeof call?.id === 'string' && call.id ? call.id : `call_${randomUUID()}`
         let args = {}
         let argError = null
@@ -1707,7 +1715,7 @@ async function handle(line) {
           ...(locations ? {locations} : {}),rawInput:args}}})
         let result
         if (argError) result = err(`Error: ${name || 'tool'}: ${argError}`)
-        else if (!offeredNames.has(name)) result = err(`Error: tool ${name || '(missing name)'} is not available in this ACP session`)
+        else if (!offeredNames.has(wireName)) result = err(`Error: tool ${name || '(missing name)'} is not available in this ACP session`)
         else {
           try { result = await runTool(session,name,args,active.signal) }
           catch (e) { result = err(`Error executing tool '${name}': ${e.message}`) }
