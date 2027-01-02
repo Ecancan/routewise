@@ -163,6 +163,14 @@ pub(crate) fn factory_credentials_file() -> Option<PathBuf> {
     env::var_os("ROUTEWISE_FACTORY_CREDENTIALS").map(PathBuf::from)
 }
 
+pub(crate) fn factory_connections_file() -> Option<PathBuf> {
+    env::var_os("ROUTEWISE_FACTORY_CONNECTIONS").map(PathBuf::from)
+}
+
+pub(crate) fn factory_test_policies_file() -> Option<PathBuf> {
+    env::var_os("ROUTEWISE_FACTORY_TEST_POLICIES").map(PathBuf::from)
+}
+
 pub fn client_tokens_file() -> PathBuf {
     state_dir().join("routewise-clients.json")
 }

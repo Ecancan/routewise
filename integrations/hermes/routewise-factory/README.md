@@ -6,14 +6,13 @@ This plugin is separate from `routewise` (inference) and `routewise-status`. Def
 
 - Use one standalone Hermes gateway profile with a **dedicated test bot** and **one authorized private Telegram DM with topics disabled**. Groups, topics, bots, relay ingress, CLI/Desktop, and multiplexed profiles are not supported. Keep the normal Hermes allowlist in force. Do not share the pilot bot with another running gateway.
 - Place `routewise-factory/` in that profile's `plugins/` and `hooks/routewise-factory/` in its `hooks/`. Enable just the Factory plugin in the pilot profile without replacing existing plugin settings. The startup hook is required for restart recovery. This uses Hermes' native slash command, startup hooks, and the running gateway's Telegram adapter; test those interfaces on the target Hermes release before enabling the pilot.
-- Create the profile's `routewise-factory/` **data** directory (outside `plugins/`), owned by the gateway user, mode `0700`. Create `settings.json` there (mode `0600`), with exact pilot project IDs and PR URL prefixes that match the server registry. Example (dummy values):
+- Create the profile's `routewise-factory/` **data** directory (outside `plugins/`), owned by the gateway user, mode `0700`. Create `settings.json` there (mode `0600`). Omit the old `projects` map to discover currently allowed projects from the server. Existing profiles can retain their explicit legacy map until their server and plugin are both upgraded. Example (dummy values):
 
   ```json
   {
     "origin": "https://routewise-pilot.example.test",
     "telegram_bot_id": "123456789",
-    "telegram_user_id": "234567890",
-    "projects": {"sample": "https://github.com/example/sample/pull/"}
+    "telegram_user_id": "234567890"
   }
   ```
 
@@ -22,7 +21,7 @@ This plugin is separate from `routewise` (inference) and `routewise-status`. Def
 
 ## Operate
 
-- `/factory start sample <non-sensitive task>` returns the stable job ID on acceptance. Duplicate inbound delivery uses the same request key and does not run a new job; sending a new Telegram message is a new request. `/factory status <job-id>` reports the last observed state for this route's jobs. `/factory cancel <job-id>` requests cancellation; it may not stop a publishing job. `/factory request <request-id>` checks a submission whose accept reply was unavailable.
+- `/factory projects` lists project IDs and canonical GitHub repositories available to the active Factory bearer. `/factory start sample <non-sensitive task>` returns the stable job ID on acceptance. In discovery mode the selector can also be exact `owner/repo`; use the stable ID if more than one allowed project maps to the repository. Duplicate inbound delivery uses the same request key and does not run a new job; sending a new Telegram message is a new request. `/factory status <job-id>` reports the last observed state for this route's jobs. `/factory cancel <job-id>` requests cancellation; it may not stop a publishing job. `/factory request <request-id>` checks a submission whose accept reply was unavailable.
 - The local SQLite journal stores the task only while submission is unresolved and automatically makes at most one recovery POST, with the same idempotency key, payload, origin and bearer (within 10 minutes). A changed credential, exhausted recovery or ambiguous rejection holds that request and blocks new submissions until operator reconciliation. Do not change owner, move/rebuild the server's durable store, or start under a fresh outbox to resolve a pending intent. Preserve the outbox across restarts. Keep the database and any backups private. Do not send credentials or confidential task text in chats; Hermes/Telegram have their own retention outside this journal.
 - The startup hook polls active jobs and persists terminal notices before sending them to the original, still-authorized DM. A successful result includes tested SHA, passing test outcome and the PR link. Failure includes a fixed state/reason without raw task, logs, server error bodies or credentials. V1 success records the `pr_opened` outcome internally; it is not a merged or deployed outcome. A future version can add explicit `merged` or `merge_blocked` terminal outcomes, with a verified merge SHA or allowlisted block reason, without changing how routes or deliveries are correlated. Do not infer either outcome from a PR URL or pass a merge token to Hermes.
 - A disconnected/wrong bot or revoked destination receives nothing. Telegram sends have no durable idempotency key: if the process dies or an ambiguous error occurs after the send is claimed, it is recorded as `delivery_unknown`, not automatically resent. `delivered` means Telegram returned a matching message receipt, not that the recipient read it. For `held` or `delivery_unknown`, stop issuing jobs, preserve the journal, correlate the request/job with the server record and read back the exact DM before any operator reconciliation. Do not replay jobs or send a duplicate notification to “verify” delivery.

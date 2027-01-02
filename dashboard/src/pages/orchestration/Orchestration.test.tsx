@@ -14,7 +14,9 @@ const saved: Orchestration = {
 }
 
 function openOrchestration(factory?: (url: string, init: RequestInit) => Response | Promise<Response>) {
-  const fetch = vi.fn(async (url: string, init: RequestInit) => url.startsWith('/api/factory/') && factory ? factory(url, init) : Response.json(url.endsWith('/options')
+  const fetch = vi.fn(async (url: string, init: RequestInit) => url === '/api/factory/project-registry'
+    ? Response.json({ projects: [], connections: [], test_policies: [] })
+    : url.startsWith('/api/factory/') && factory ? factory(url, init) : Response.json(url.endsWith('/options')
     ? { administrator: true, models: ['fixture/review'] } : saved))
   vi.stubGlobal('fetch', fetch)
   const user = userEvent.setup()

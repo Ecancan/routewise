@@ -9,11 +9,13 @@ import stat
 from urllib.parse import urlsplit
 
 JOBS = '/api/factory/jobs'
+PROJECTS = '/api/factory/projects'
 IDENTIFIER = re.compile(r'[A-Za-z0-9_-]{1,64}')
 HEX_ID = re.compile(r'[0-9a-f]{32}')
 GIT_SHA = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
 NUMBER = re.compile(r'[1-9][0-9]{0,19}')
 PR_PREFIX = re.compile(r'https://github\.com/[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}/pull/')
+REPO = re.compile(r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}')
 ACTIVE = {'working', 'cancelling', 'publishing'}
 FAILURES = {
     'failed': 'Job failed; a passing test result was not confirmed.',
@@ -73,17 +75,18 @@ class Config:
         if not stat.S_ISDIR(attrs.st_mode) or attrs.st_uid != os.getuid() or stat.S_IMODE(attrs.st_mode) != 0o700:
             raise FactoryError()
         settings = json.loads(private_read(directory / 'settings.json', 8192))
-        if not isinstance(settings, dict) or settings.keys() != {'origin', 'telegram_bot_id', 'telegram_user_id', 'projects'}:
+        required = {'origin', 'telegram_bot_id', 'telegram_user_id'}
+        if not isinstance(settings, dict) or settings.keys() not in (required, required | {'projects'}):
             raise FactoryError()
         self.origin = settings['origin']
         self.bot = settings['telegram_bot_id']
         self.user = settings['telegram_user_id']
-        self.projects = settings['projects']
+        self.projects = settings.get('projects')
         if (not allowed_origin(self.origin) or
                 not all(isinstance(v, str) and NUMBER.fullmatch(v) for v in (self.bot, self.user)) or
-                not isinstance(self.projects, dict) or not self.projects or
-                not all(IDENTIFIER.fullmatch(k) and isinstance(v, str) and PR_PREFIX.fullmatch(v)
-                        for k, v in self.projects.items())):
+                ('projects' in settings and (not isinstance(self.projects, dict) or not self.projects or
+                 not all(IDENTIFIER.fullmatch(k) and isinstance(v, str) and PR_PREFIX.fullmatch(v)
+                         for k, v in self.projects.items())))):
             raise FactoryError()
         self.route = digest(f'telegram:{self.bot}:{self.user}')
         self.scope = digest(f'{self.origin}:{self.route}')
@@ -113,14 +116,41 @@ def request(config, token, method, path, expected, payload=None, key=None):
         with conn.getresponse() as reply:
             if reply.status not in expected:
                 raise FactoryError(reply.status)
-            data = reply.read(8193)
-            if len(data) > 8192 or reply.getheader('Content-Encoding', 'identity') != 'identity':
+            limit = 32768 if path == PROJECTS else 8192
+            data = reply.read(limit + 1)
+            if len(data) > limit or reply.getheader('Content-Encoding', 'identity') != 'identity':
                 raise FactoryError()
             return json.loads(data)
     except (OSError, ValueError, http.client.HTTPException, RecursionError):
         raise FactoryError() from None
     finally:
         conn.close()
+
+
+def project_catalog(value):
+    entries = value.get('projects') if isinstance(value, dict) else None
+    if not isinstance(entries, list) or len(entries) > 64:
+        raise FactoryError()
+    result = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise FactoryError()
+        slug, repo = entry.get('project'), entry.get('repository')
+        if (not isinstance(slug, str) or not IDENTIFIER.fullmatch(slug) or slug in result
+                or not isinstance(repo, str) or not REPO.fullmatch(repo)
+                or any(part in {'.', '..'} for part in repo.split('/'))):
+            raise FactoryError()
+        result[slug] = repo
+    return result
+
+
+def resolve_project(catalog, hint):
+    if hint in catalog:
+        return hint, catalog[hint]
+    matches = [(slug, repo) for slug, repo in catalog.items() if repo.lower() == hint.lower()]
+    if len(matches) != 1:
+        raise FactoryError(409 if matches else 404)
+    return matches[0]
 
 
 def view(value, project, prefix, expected_id=None):

@@ -181,6 +181,80 @@ fn ready_alice(server: &Server) -> String {
     assert_eq!(server.req("POST", "/api/account/password", &cookie, "", Some(json!({"current_password":"fixture-initial-Alice","new_password":"fixture-updated-Alice"}))).0, 200);
     server.login("alice", "fixture-updated-Alice")
 }
+
+#[test]
+fn registered_projects_isolate_bearer_admission_and_panel_revocation() {
+    let _scenario = FIXTURE_SCENARIO.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = setup(10);
+    let path = tmp.path();
+    let registry_path = path.join("projects.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&registry_path).unwrap()).unwrap();
+    let repos = [("first", "fixture/sample", "first-app", 12), ("second", "other/fixture", "second-app", 34)];
+    for (project, repo, connection, id) in repos {
+        let mut pin = registry["sample"].clone();
+        pin["pr_url_prefix"] = json!(format!("https://github.com/{repo}/pull/"));
+        pin["enrollment"] = json!({"repository":repo,"repository_id":id,"connection":connection,
+            "branch":"main","test_policy":"a".repeat(64)});
+        registry[project] = pin;
+    }
+    registry.as_object_mut().unwrap().remove("sample");
+    fs::write(&registry_path, registry.to_string()).unwrap();
+    let auth = path.join("factory-credentials.json");
+    let token = format!("rw_factory_{}", "e".repeat(64));
+    fs::write(&auth, "{}").unwrap();
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = Server::boot(path, true);
+    let alice = ready_alice(&server);
+    let projects = "/api/factory/projects";
+    let admin = "/api/factory/project-registry";
+    assert_eq!(server.req("GET", projects, &alice, "", None).1, json!({"projects":[]}));
+    let accounts: Value = serde_json::from_slice(&fs::read(path.join("dashboard-users.json")).unwrap()).unwrap();
+    let owner = accounts["users"]["alice@example.test"]["factory_owner_id"].as_str().unwrap();
+    fs::write(&auth, json!({hex_digest(&token):owner}).to_string()).unwrap();
+    let bearer = format!("Bearer {token}");
+    assert_eq!(server.req("GET", admin, &bearer, "", None).0, 401);
+    assert_eq!(server.req("GET", projects, "", "", None).0, 401);
+    // Seed the already-GitHub-verified rows through test-only storage setup. No
+    // fixture transport or origin override exists in the production verifier.
+    let db = rusqlite::Connection::open(path.join("factory-pilot/jobs.sqlite3")).unwrap();
+    for (project, _, _, _) in repos {
+        let entry = json!({"binding":registry[project]["enrollment"],"base_sha":REV,
+            "grants":{"alice@example.test":owner},"revision":1,"enabled":true,"verified_at":1});
+        db.execute("INSERT INTO factory_enrollment VALUES(?1,?2,'fixture',1)", [project, &entry.to_string()]).unwrap();
+    }
+    let get = server.req("GET", admin, &alice, "", None).1;
+    assert_eq!(get["projects"].as_array().unwrap().len(), 2);
+    assert!(!get.to_string().contains(&token));
+    let submit = |project: &str, key: &str, body: Option<Value>| {
+        server.req("POST", JOBS, &bearer, key, body.or_else(|| Some(json!({"project":project,"task":"ok"}))))
+    };
+    for (project, repo, _, _) in repos {
+        let p = format!("{admin}/{project}");
+        let preserve = json!({"revision":1,"enabled":true,"accounts":["alice@example.test"]});
+        assert_eq!(server.req("PUT", &p, &alice, "https://foreign.example", Some(preserve.clone())).0, 403);
+        assert_eq!(server.req("PUT", &p, &alice, "same", Some(preserve)).0, 200);
+        assert_eq!(submit(project, "unsafe", Some(json!({"project":project,"task":"ok","branch":"other"}))).0, 400);
+        let (code, accepted, _) = submit(project, project, None);
+        assert_eq!(code, 202, "{accepted}");
+        assert_eq!(accepted["repository"], repo);
+        assert_eq!(accepted["branch"], "main");
+        assert_eq!(accepted["revision"], REV);
+        assert!(accepted.get("connection").is_none());
+        assert_eq!(submit(project, project, None).0, 200);
+        let state = if project == "first" { "succeeded" } else { "publication_unknown" };
+        let complete = server.settled(&bearer, &url(&accepted), state);
+        if project == "first" { assert_eq!(complete["pr_url"], PR); }
+        else { assert!(complete.get("pr_url").is_none()); }
+        assert_eq!(server.req("PUT", &p, &alice, "same", Some(json!({"revision":2,"enabled":true,"accounts":[]}))).0, 200);
+        assert_eq!(submit(project, "revoked", None).0, 404);
+    }
+    assert_eq!(server.req("GET", projects, &bearer, "", None).1, json!({"projects":[]}));
+}
+
+fn hex_digest(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
 #[test]
 fn project_policy_is_admin_only_checked_and_durable() {
     let _scenario = FIXTURE_SCENARIO.lock().unwrap_or_else(|e| e.into_inner());

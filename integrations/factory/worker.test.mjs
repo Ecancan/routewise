@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -126,6 +127,28 @@ test('publisher rejects mismatched manifest and conflicting remote branch', t =>
   assert.equal(f.factory.publish(r), 'publication_unknown');
   assert.equal(f.pushes, 0);
   assert.equal(f.creates, 0);
+});
+
+test('enrolled work and publication keep the trusted repo, policy and connection together', t => {
+  const f = fixture(t);
+  Object.assign(f.policy, { connection: 'demo-app', repository_id: 17 });
+  const p = f.policy;
+  const digest = createHash('sha256').update(JSON.stringify([p.image, p.checks, p.test_seconds, p.retry_codes])).digest('hex');
+  const binding = { repository: p.repo, branch: p.base, connection: p.connection, repository_id: 17, test_policy: digest };
+  const bound = { ...f.req, repository_binding: binding };
+  assert.deepEqual(request(Buffer.from(JSON.stringify(bound))), bound);
+  assert.throws(() => f.factory.work({ ...bound, repository_binding: { ...binding, connection: 'foreign-app' } }));
+  assert.throws(() => f.factory.work({ ...bound, repository_binding: { ...binding, test_policy: '0'.repeat(64) } }));
+  f.text = 'green\n';
+  assert.equal(f.factory.work(bound), 'ready');
+  const manifest = f.manifest();
+  assert.equal(manifest.connection, 'demo-app');
+  assert.equal(manifest.repository_id, 17);
+  assert.equal(f.factory.publish({ ...bound, stage: 'publish', repository_binding: { ...binding, repository_id: 18 } }), 'not_published');
+  assert.equal(f.creates, 0);
+  assert.equal(f.factory.publish({ ...bound, stage: 'publish' }).outcome, 'published');
+  assert.equal(f.remoteCommit, manifest.commit);
+  assert.equal(f.creates, 1);
 });
 
 test('pre-push refuses fast-forward if another writer creates the job branch between reads', t => {

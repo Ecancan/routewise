@@ -119,4 +119,4 @@ def register(ctx):
     # The separate lifecycle hook starts the registered instance, not another worker.
     command.factory_startup = gateway.startup
     ctx.register_command('factory', handler=command, description='Routewise Factory job (opt-in pilot)',
-                         args_hint='[start|status|cancel|request]')
+                         args_hint='[projects|start|status|cancel|request]')

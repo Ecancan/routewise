@@ -72,17 +72,26 @@ const record = (p, max = 32768) => JSON.parse(readRegular(p, max));
 export function request(buf) {
   need(buf.length <= 65536, 'request too large');
   const r = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf));
-  need(plain(r) && is(wireId, r.job_id) && is(slug, r.project) && is(oid, r.revision) &&
-    ['work', 'publish'].includes(r.stage) && range(r.attempt, 1, 4), 'invalid request');
+  need(plain(r) && is(slug, r.project) && is(oid, r.revision), 'invalid request');
+  const bound = Object.hasOwn(r, 'repository_binding') ? ' repository_binding' : '';
+  const b = r.repository_binding;
+  if (bound) need(fields(b, 'branch connection repository repository_id test_policy') &&
+    is(slug, b.connection) && is(imageId, b.test_policy) && Number.isSafeInteger(b.repository_id) && b.repository_id > 0,
+    'invalid repository binding');
+  if (r.stage === 'preflight') {
+    need(bound && [1, 2].includes(r.version) && fields(r, 'project repository_binding revision stage version'), 'invalid preflight');
+    return r;
+  }
+  need(is(wireId, r.job_id) && ['work', 'publish'].includes(r.stage) && range(r.attempt, 1, 4), 'invalid request');
   const task = () => typeof r.task === 'string' && !!r.task.trim() && Buffer.byteLength(r.task) <= 32768;
   if (r.version === 1) {
-    need(fields(r, 'attempt job_id project revision stage task version') && task(), 'invalid request');
+    need(fields(r, `attempt job_id project${bound} revision stage task version`) && task(), 'invalid request');
   } else {
     need(r.version === 2 && is(oid, r.checkpoint) && r.checkpoint !== '0'.repeat(40), 'invalid checkpoint');
     if (r.stage === 'publish') {
-      need(fields(r, 'attempt checkpoint job_id project revision stage version'), 'invalid publish request');
+      need(fields(r, `attempt checkpoint job_id project${bound} revision stage version`), 'invalid publish request');
     } else {
-      need(fields(r, 'attempt checkpoint job_id project revision role stage target target_attempt task version') && task() &&
+      need(fields(r, `attempt checkpoint job_id project${bound} revision role stage target target_attempt task version`) && task() &&
         ['plan', 'edit', 'fix', 'review'].includes(r.role) && range(r.target_attempt, 1, 3) &&
         fields(r.target, 'adapter billing id model') && is(RECEIPT, r.target.id) && is(RECEIPT, r.target.adapter) &&
         is(/^[A-Za-z0-9_:/.-]{1,160}$/, r.target.model) && ['free', 'subscription'].includes(r.target.billing), 'invalid work request');
@@ -93,7 +102,8 @@ export function request(buf) {
 function policy(config, r) {
   const p = Object.hasOwn(config, r.project) && config[r.project];
   const v2 = r.version === 2;
-  need(fields(p, `base broker_socket checks edit_seconds editable editor_image ${v2 ? 'free_target ' : ''}image max_fixes mirror model repo retry_codes revision test_seconds`) &&
+  const b = r.repository_binding;
+  need(fields(p, `base broker_socket checks${b ? ' connection' : ''} edit_seconds editable editor_image ${v2 ? 'free_target ' : ''}image max_fixes mirror model repo${b ? ' repository_id' : ''} retry_codes revision test_seconds`) &&
     p.revision === r.revision && is(oid, p.revision) && is(/^[\w-]{1,80}\/[\w.-]{1,100}$/, p.repo) &&
     is(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/, p.base) && abs(p.mirror) && abs(p.broker_socket) &&
     !p.broker_socket.includes(':') && is(imageId, p.image) && is(imageId, p.editor_image) &&
@@ -104,6 +114,9 @@ function policy(config, r) {
     p.checks.every(x => typeof x === 'string' && x.length <= 1024 && !x.includes('\0')) &&
     Array.isArray(p.editable) && range(p.editable.length, 1, 64) && p.editable.every(editable) &&
     Array.isArray(p.retry_codes) && p.retry_codes.every(x => range(x, 1, 123)), 'policy rejected');
+  if (b) need(b.repository === p.repo && b.branch === p.base && b.connection === p.connection &&
+    b.repository_id === p.repository_id && b.test_policy === hash(JSON.stringify([p.image, p.checks, p.test_seconds, p.retry_codes])),
+    'repository binding disagrees with worker policy');
   return p;
 }
 function invoke(bin, args, { env = clean, input, ms = 20000, maxBuffer = 1024 * 1024 } = {}) {
@@ -349,7 +362,8 @@ export class Factory {
     writeRecord(path.join(dir, 'manifest.json'), { version: v2 ? 2 : 1, job_id: r.job_id, project: r.project,
       repo: p.repo, base: p.base, revision: p.revision, attempt: r.attempt,
       binding: v2 ? hash(JSON.stringify(p)) : binding, image: p.image,
-      checks: p.checks, ref: `refs/heads/factory/${job}`, commit, tree });
+      checks: p.checks, ref: `refs/heads/factory/${job}`, commit, tree,
+      ...(r.repository_binding ? { connection: p.connection, repository_id: p.repository_id } : {}) });
     return reply('ready');
   }
   channel(_repo, m) { return github(m); }
@@ -364,7 +378,9 @@ export class Factory {
       const m = record(path.join(dir, 'manifest.json'));
       const repo = new Repo(path.join(dir, 'objects.git'));
       const v2 = r.version === 2;
-      need(fields(m, 'attempt base binding checks commit image job_id project ref repo revision tree version') &&
+      const b = r.repository_binding;
+      need(fields(m, `attempt base binding checks commit${b ? ' connection' : ''} image job_id project ref repo${b ? ' repository_id' : ''} revision tree version`) &&
+        (!b || (m.connection === b.connection && m.repository_id === b.repository_id)) &&
         m.version === (v2 ? 2 : 1) && m.job_id === r.job_id && m.project === r.project && m.attempt === r.attempt &&
         m.binding === hash(JSON.stringify(v2 ? p : [r.job_id, r.project, r.task, p])) &&
         m.repo === p.repo && m.base === p.base && m.revision === p.revision && m.image === p.image &&
@@ -426,7 +442,7 @@ function validPR(repo, url) {
 }
 
 function github(m) {
-  const tokenPath = path.join(policyRoot, 'credentials', m.project);
+  const tokenPath = path.join(policyRoot, 'credentials', m.connection ?? m.project);
   const st = fs.lstatSync(tokenPath);
   need(fs.realpathSync(tokenPath) === tokenPath && st.isFile() && st.uid === 0 &&
     (st.mode & 0o027) === 0, 'publisher credential is not private');
@@ -443,6 +459,13 @@ function github(m) {
   // Fail on missing auth, redirect/rename, slug mismatch or disabled repository.
   const identity = api('');
   need(identity.full_name === m.repo && identity.archived === false && identity.disabled === false, 'repository mismatch');
+  if (m.connection) {
+    need(token.startsWith('ghs_') && identity.id === m.repository_id, 'publisher identity mismatch');
+    const scope = JSON.parse(success(invoke(gh, ['api', '--hostname', 'github.com',
+      'installation/repositories?per_page=2'], { env })));
+    need(scope.total_count === 1 && scope.repositories?.length === 1 &&
+      scope.repositories[0].id === m.repository_id && scope.repositories[0].full_name === m.repo, 'publisher scope mismatch');
+  }
   const branch = m.ref.slice('refs/heads/'.length);
   const owner = m.repo.split('/')[0];
   const remote = `https://github.com/${m.repo}.git`;
@@ -497,6 +520,21 @@ function startup() {
   need(plain(registry), 'invalid project registry');
   return new Factory(jobsRoot, registry, tester);
 }
+function preflight(factory, r) {
+  const p = policy(factory.registry, r);
+  fs.accessSync(tester, fs.constants.X_OK);
+  need(fs.lstatSync(p.broker_socket).isSocket() && fs.realpathSync(p.broker_socket) === p.broker_socket, 'broker unavailable');
+  need(text(success(pod(['info', '--format', '{{.Host.Security.Rootless}}'], { ms: 3000 }))) === 'true', 'rootless Podman required');
+  for (const image of new Set([p.image, p.editor_image])) success(pod(['image', 'exists', image], { ms: 2000 }));
+  const ref = `refs/heads/${p.base}`;
+  const local = invoke(git, ['-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always',
+    'ls-remote', '--exit-code', '--refs', p.mirror, ref], { env: gitEnv, ms: 3000 });
+  need(text(success(local)) === `${p.revision}\t${ref}`, 'mirror revision mismatch');
+  const channel = github({ project: r.project, connection: p.connection, repository_id: p.repository_id,
+    repo: p.repo, base: p.base, ref: 'refs/heads/factory/preflight' });
+  need(channel.base() === p.revision, 'publisher base mismatch');
+  return 'preflight_ready';
+}
 function main() {
   let outcome = 'failed';
   try {
@@ -515,7 +553,7 @@ function main() {
       }
     } else {
       const factory = startup();
-      outcome = publisher ? factory.publish(r) : factory.work(r);
+      outcome = publisher ? factory.publish(r) : r.stage === 'preflight' ? preflight(factory, r) : factory.work(r);
     }
   } catch (e) {
     // Never emit child logs, provider details, prompt text, paths or credentials.

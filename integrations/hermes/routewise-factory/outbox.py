@@ -8,11 +8,11 @@ import os
 import sqlite3
 import time
 
-from .client import (ACTIVE, HEX_ID, JOBS, NUMBER, Config, FactoryError, digest, display,
-                     request, secure_fd, view)
+from .client import (ACTIVE, HEX_ID, JOBS, NUMBER, PROJECTS, Config, FactoryError, digest, display,
+                     project_catalog, request, resolve_project, secure_fd, view)
 
 LOG = logging.getLogger(__name__)
-HELP = ('Use /factory start <project> <task>, /factory status <job-id>, '
+HELP = ('Use /factory projects, /factory start <project or owner/repo> <task>, /factory status <job-id>, '
         '/factory cancel <job-id>, or /factory request <request-id>.')
 REJECTED = {400, 401, 403, 404, 409, 413, 422}
 MAX_POSTS = 2  # initial submission plus one recovery with the identical request and credential
@@ -67,7 +67,10 @@ class Factory:
 
     def _matches(self, row):
         return (row is not None and row['scope'] == self.config.scope and
-                self.config.projects.get(row['project']) == row['prefix'])
+                (self.config.projects is None or self.config.projects.get(row['project']) == row['prefix']))
+
+    async def _catalog(self, token):
+        return project_catalog(await self._api(token, 'GET', PROJECTS, (200,)))
 
     async def _api(self, token, method, path, statuses, **kw):
         return await asyncio.to_thread(request, self.config, token, method, path, statuses, **kw)
@@ -148,6 +151,10 @@ class Factory:
         async with self.lock:
             if self.db is None:
                 return 'Factory is disabled on this Hermes route.'
+            if action == 'projects' and len(args) == 1:
+                catalog = await self._catalog(self.config.bearer())
+                return ('Available projects (use the project ID):\n' + '\n'.join(
+                    f'{slug}: {repo}' for slug, repo in sorted(catalog.items())))[:3900] if catalog else 'No Factory projects available.'
             if action == 'start' and len(args) == 3:
                 return await self._start(args[1], args[2], message_id)
             if action == 'request' and len(args) == 2 and HEX_ID.fullmatch(args[1]):
@@ -168,14 +175,16 @@ class Factory:
         return HELP
 
     async def _start(self, project, task, message_id):
-        if (project not in self.config.projects or '\0' in task or not task.strip()
+        if (('\0' in task) or not task.strip()
                 or len(task.encode('utf-8', 'replace')) > 4096 or not NUMBER.fullmatch(message_id)):
             return 'Factory request rejected: unapproved project or invalid task.'
         key = digest(f'{self.config.route}:{message_id}')[:32]
         task_digest = digest(task)
         old = self._row(key)
         if old:
-            if not self._matches(old) or old['project'] != project or old['task_digest'] != task_digest:
+            repo = old['prefix'].removeprefix('https://github.com/').removesuffix('/pull/')
+            if (not self._matches(old) or (old['project'] != project and repo.lower() != project.lower())
+                    or old['task_digest'] != task_digest):
                 return 'Factory request conflicts with the original message; no new job submitted.'
             return self._summary(old)
         unresolved = self.db.execute("SELECT 1 FROM requests WHERE phase IN ('pending','held') LIMIT 1").fetchone()
@@ -185,9 +194,24 @@ class Factory:
             token = self.config.bearer()
         except FactoryError:
             return 'Factory credential unavailable; no job submitted.'
+        if self.config.projects is None:
+            try:
+                project, repo = resolve_project(await self._catalog(token), project)
+            except FactoryError as exc:
+                if exc.code == 409:
+                    return 'Multiple Factory projects match this repository; use an explicit project ID.'
+                if exc.code == 404:
+                    return 'Factory project unavailable; use /factory projects to check access.'
+                raise
+            prefix = f'https://github.com/{repo}/pull/'
+        else:
+            # Older installations can retain their explicit local allowlist during migration.
+            prefix = self.config.projects.get(project)
+            if prefix is None:
+                return 'Factory request rejected: unapproved project or invalid task.'
         self._update('''INSERT INTO requests(key, scope, project, prefix, task, task_digest,
                         credential, created, phase) VALUES(?,?,?,?,?,?,?,?,'pending')''',
-                     key, self.config.scope, project, self.config.projects[project], task,
+                     key, self.config.scope, project, prefix, task,
                      task_digest, digest(token), time.time())
         await self._submit(self._row(key))
         self.wake.set()
