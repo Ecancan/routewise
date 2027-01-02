@@ -20,6 +20,7 @@ pub(super) enum ResultCode {
     Stopped(&'static str),
     Reply(String),
     Published(Publication),
+    Role(super::roles::Outcome),
 }
 
 pub(super) struct Publication {
@@ -27,7 +28,7 @@ pub(super) struct Publication {
     pub commit_sha: String,
 }
 
-fn parse(out: &[u8], job: &Job) -> Option<ResultCode> {
+pub(super) fn parse(out: &[u8], job: &Job) -> Option<ResultCode> {
     let v: Value = serde_json::from_slice(out).ok()?;
     let size = v.as_object()?.len();
     let outcome = v["outcome"].as_str()?;

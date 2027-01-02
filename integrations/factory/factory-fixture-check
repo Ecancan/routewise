@@ -1,0 +1,13 @@
+#!/bin/sh
+# Fixture-only image entrypoint. Never install in a model editor image.
+set -eu
+[ ! -S /run/factory-free.sock ] || exit 125
+[ ! -S /run/factory-inference.sock ] || exit 125
+[ -r /proc/net/route ] || exit 125
+[ "$(wc -l < /proc/net/route)" -eq 1 ] || exit 125
+value=$(cat /work/greeting.txt) || exit 125
+case "$value" in
+  merhaba) exit 0 ;;
+  wrong|base) printf '%s\n' 'expected merhaba'; exit 42 ;;
+  *) exit 125 ;;
+esac

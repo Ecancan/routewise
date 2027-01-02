@@ -48,6 +48,7 @@
 
 mod merge;
 mod policy;
+mod roles;
 mod worker;
 
 use crate::{persistence::paths, util};
@@ -116,6 +117,7 @@ struct Project {
     timeout: u64,
     max_fixes: u32,
     merge: Option<merge::Config>,
+    role_targets: Option<roles::Catalog>,
 }
 
 pub(crate) fn identifier(s: &str) -> bool {
@@ -197,7 +199,10 @@ fn projects(file: &Path) -> Option<HashMap<String, Project>> {
     }
     rows.iter()
         .map(|(id, v)| {
-            if !identifier(id) || v.as_object()?.len() != 5 + usize::from(v.get("merge").is_some())
+            if !identifier(id)
+                || v.as_object()?.len()
+                    != 5 + usize::from(v.get("merge").is_some())
+                        + usize::from(v.get("role_targets").is_some())
             {
                 return None;
             }
@@ -233,6 +238,11 @@ fn projects(file: &Path) -> Option<HashMap<String, Project>> {
                 }
                 _ => return None,
             };
+            let role_targets = match v.get("role_targets") {
+                Some(value) if lower_hex(revision, revision.len()) => Some(roles::catalog(value)?),
+                Some(_) => return None,
+                None => None,
+            };
             Some((
                 id.clone(),
                 Project {
@@ -242,6 +252,7 @@ fn projects(file: &Path) -> Option<HashMap<String, Project>> {
                     timeout,
                     max_fixes: max_fixes as u32,
                     merge,
+                    role_targets,
                 },
             ))
         })
@@ -290,6 +301,7 @@ struct Job {
     project: String,
     task: String,
     pin: Project,
+    role_snapshot: Option<Value>,
 }
 
 impl Engine {
@@ -338,6 +350,7 @@ impl Engine {
         tx.execute(&format!("UPDATE jobs SET state=CASE WHEN state='publishing' THEN 'publication_unknown' ELSE 'interrupted' END,
             updated_at=?1, quarantine=1 WHERE state IN {ACTIVE}"), [util::now_i()])?;
         policy::schema(&tx)?;
+        roles::schema(&tx)?;
         merge::schema(&tx)?;
         tx.commit()?;
         Ok(Self {
@@ -401,16 +414,34 @@ impl Engine {
             return Err(Fault(409, "Factory runner is busy"));
         }
         let id = util::uuid_hex();
+        let role_snapshot = if let Some(catalog) = &pin.role_targets {
+            let mut snapshot = policy::get(&tx, project)?;
+            roles::present(&mut snapshot, Some(catalog));
+            if roles::validate(catalog, &snapshot).is_err()
+                || snapshot["roles"]["edit"]
+                    .as_array()
+                    .map_or(true, Vec::is_empty)
+            {
+                return Err(Fault(409, "Factory edit target required"));
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
         let job = Job {
             id: id.clone(),
             project: project.into(),
             task: task.into(),
             pin,
+            role_snapshot,
         };
         tx.execute("INSERT INTO jobs(id,owner,idem,task_digest,project,revision,worker,timeout_seconds,max_fix_attempts,pr_url_prefix,state,created_at,updated_at)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'working',?11,?11)",
             params![id,owner,key,digest,project,job.pin.revision,job.pin.worker.to_str().ok_or(DOWN)?,job.pin.timeout,job.pin.max_fixes,job.pin.pr_url_prefix,util::now_i()])?;
         merge::admit(&tx, &job)?;
+        if let Some(snapshot) = &job.role_snapshot {
+            roles::admit(&tx, &job, snapshot)?;
+        }
         let accepted = view(&tx, owner, &id)?;
         tx.commit()?;
         drop(db);
@@ -494,6 +525,9 @@ impl Engine {
     fn drive(&self, job: &Job) -> ResultOf<()> {
         use worker::ResultCode::*;
         let deadline = Instant::now() + Duration::from_secs(job.pin.timeout);
+        if let Some(snapshot) = &job.role_snapshot {
+            return self.drive_roles(job, snapshot, deadline);
+        }
         for attempt in 1..=job.pin.max_fixes + 1 {
             let outcome = worker::run(job, "work", attempt, deadline, || self.cancelling(&job.id));
             match outcome {
@@ -526,7 +560,9 @@ impl Engine {
                 }
                 BeforeStart(state) => return self.finish(&job.id, state, false),
                 Stopped(state) => return self.finish(&job.id, state, true),
-                Reply(_) | Published(_) => return self.finish(&job.id, "interrupted", true),
+                Reply(_) | Published(_) | Role(_) => {
+                    return self.finish(&job.id, "interrupted", true)
+                }
             }
         }
         Err(DOWN)
@@ -534,11 +570,13 @@ impl Engine {
 }
 
 fn view(db: &Connection, owner: &str, id: &str) -> ResultOf<Value> {
-    db.query_row(
+    let mut entry = db.query_row(
         &format!("SELECT {VIEW} FROM jobs j LEFT JOIN factory_merge m ON j.id=m.job_id WHERE j.owner=?1 AND j.id=?2"),
         params![owner, id],
         read_view,
     )
     .optional()?
-    .ok_or(MISSING)
+    .ok_or(MISSING)?;
+    roles::extend_view(db, id, &mut entry)?;
+    Ok(entry)
 }

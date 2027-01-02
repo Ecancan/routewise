@@ -7,6 +7,16 @@ import { test } from 'node:test';
 import { Factory, request } from './worker.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
+
+test('worker emits JSON when its installation directory is symlinked', t => {
+  const tmp = fs.mkdtempSync(path.join(root, '.factory-entry-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const alias = path.join(tmp, 'factory');
+  fs.symlinkSync(fileURLToPath(new URL('.', import.meta.url)), alias, 'dir');
+  const result = spawnSync(process.execPath, [path.join(alias, 'worker.mjs')], { input: '{}\n', encoding: 'utf8' });
+  assert.equal(result.status, 0);
+  assert.deepEqual(JSON.parse(result.stdout), { outcome: 'failed' });
+});
 function git(repo, ...args) {
   const r = spawnSync('/usr/bin/git', ['-C', repo, ...args], { encoding: 'utf8',
     env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1' } });
@@ -156,4 +166,61 @@ test('missing publisher auth cannot record a publication intent', t => {
   f.factory.channel = () => { throw Error('credential unavailable'); };
   assert.equal(f.factory.publish({ ...f.req, stage: 'publish' }), 'not_published');
   assert.equal(fs.existsSync(path.join(f.dir, 'publish-intent.json')), false);
+});
+
+test('v2 free edit and fix bind the tested checkpoint and leave publishing separate', t => {
+  const f = fixture(t);
+  const model = 'recursive/flint-v1.1:free';
+  const target = { id: 'pilot-free', adapter: 'openrouter-free-v1', model, billing: 'free' };
+  Object.assign(f.policy, { model, free_target: target.id,
+    broker_socket: '/run/routewise-factory-free/inference.sock' });
+  const originalEdit = f.factory.edit;
+  f.factory.edit = (...args) => { originalEdit(...args); return 'gen-fixture'; };
+  const r = { ...f.req, version: 2, role: 'edit', target_attempt: 1, target, checkpoint: f.req.revision };
+  const wire = input => request(Buffer.from(JSON.stringify(input)));
+  assert.equal(f.factory.work(wire({ ...r, target: { ...target, billing: 'subscription' } })).outcome, 'not_started');
+  assert.equal(fs.existsSync(f.dir), false);
+  const red = f.factory.work(wire(r));
+  assert.equal(red.outcome, 'retryable_test_failure');
+  assert.deepEqual(red.evidence, { actual_model: model, billing: 'free', receipt: 'gen-fixture' });
+  const fix = { ...r, role: 'fix', attempt: 2, checkpoint: red.checkpoint };
+  assert.throws(() => f.factory.work(wire({ ...fix, checkpoint: r.revision })));
+  f.text = 'green\n';
+  const green = f.factory.work(wire(fix));
+  assert.equal(green.outcome, 'ready');
+  assert.match(f.prompts[1], /expected green; saw red/);
+  assert.equal(f.pushes, 0);
+  assert.equal(f.creates, 0);
+  const objects = path.join(f.dir, 'objects.git');
+  assert.equal(git(objects, 'rev-parse', `${green.checkpoint}^`), red.checkpoint);
+  assert.equal(git(objects, 'show', `${green.checkpoint}:message.txt`), 'green');
+  assert.equal(f.manifest().commit, green.checkpoint);
+  assert.equal(f.manifest().tree, git(objects, 'rev-parse', `${green.checkpoint}^{tree}`));
+  for (const attempt of [1, 2]) assert.deepEqual(fs.readdirSync(path.join(f.dir, `attempt-${attempt}`)), attempt === 1 ? ['failure.json'] : []);
+  const publish = { version: 2, stage: 'publish', job_id: r.job_id, project: r.project,
+    revision: r.revision, attempt: 2, checkpoint: green.checkpoint };
+  assert.equal(f.factory.publish(wire({ ...publish, checkpoint: red.checkpoint })), 'not_published');
+  assert.equal(f.pushes, 0);
+  assert.equal(f.factory.publish(wire(publish)).commit_sha, green.checkpoint);
+  assert.equal(f.factory.publish(wire(publish)).commit_sha, green.checkpoint);
+  assert.equal(f.pushes, 1);
+  assert.equal(f.creates, 1);
+});
+
+test('v2 partial editor failure discards scratch and cannot retry or invoke the publisher', t => {
+  const f = fixture(t);
+  const model = 'recursive/flint-v1.1:free';
+  Object.assign(f.policy,{model,free_target:'pilot-free',broker_socket:'/run/routewise-factory-free/inference.sock'});
+  const r = { ...f.req, version: 2, role:'edit', target_attempt:1, checkpoint:f.req.revision,
+    target:{id:'pilot-free',adapter:'openrouter-free-v1',model,billing:'free'} };
+  const originalEdit = f.factory.edit;
+  f.factory.edit = (...args) => { originalEdit(...args); throw Error('editor did not finish'); };
+  assert.throws(() => f.factory.work(r),/did not finish/);
+  assert.deepEqual(fs.readdirSync(path.join(f.dir,'attempt-1')),[]);
+  assert.throws(() => f.factory.work({...r,role:'fix',attempt:2}));
+  assert.throws(() => f.factory.work(r));
+  assert.equal(f.checks,0);
+  assert.equal(f.factory.publish({version:2,stage:'publish',job_id:r.job_id,project:r.project,revision:r.revision,
+    attempt:1,checkpoint:r.revision}),'not_published');
+  assert.equal(f.creates+f.pushes,0);
 });

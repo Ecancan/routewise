@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+[ "$#" -eq 0 ] || exit 1
+exec /usr/local/bin/node /usr/local/lib/routewise-factory/free-editor.mjs

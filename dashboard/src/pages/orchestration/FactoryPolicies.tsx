@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { ApiError } from '@/api/client'
-import { listFactoryPolicies, saveFactoryPolicy } from '@/api/factory'
-import type { FactoryPolicy, MergeMode } from '@/api/factory'
+import { factoryRoles, listFactoryPolicies, saveFactoryPolicy } from '@/api/factory'
+import type { FactoryPolicy, FactoryRole, MergeMode, RoleOrder, RoleTarget } from '@/api/factory'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
@@ -72,7 +72,7 @@ export function FactoryPolicies() {
   return <section aria-labelledby={title} className="min-w-0 space-y-4">
     <header className="space-y-1">
       <h2 id={title} className="text-lg font-semibold">Factory policies</h2>
-      <p className="max-w-prose text-sm text-muted-foreground">Choose how Factory handles pull requests for each registered project.</p>
+      <p className="max-w-prose text-sm text-muted-foreground">Choose approved model targets and how Factory handles pull requests for each registered project.</p>
     </header>
     {list.status === 'loading' && <div className="space-y-3 rounded-lg border bg-card p-4">
       <p role="status" className="text-sm text-muted-foreground">Loading registered projects…</p>
@@ -120,6 +120,8 @@ function PolicyEditor({ saved, scope, reload, onSave, onDenied, onSaving }: {
   const id = useId()
   const [mode, setMode] = useState(saved.merge_mode)
   const [checkText, setCheckText] = useState(saved.required_checks.join('\n'))
+  const [roles, setRoles] = useState(saved.roles)
+  const [limit, setLimit] = useState(saved.max_target_attempts)
   const [state, setState] = useState<SaveState>({ status: 'idle' })
   const writing = useRef(false)
   const checks = checkText.split(/\r?\n/).map(check => check.trim()).filter(Boolean)
@@ -130,6 +132,7 @@ function PolicyEditor({ saved, scope, reload, onSave, onDenied, onSaving }: {
       : mode === 'after_tests' && checks.length === 0 ? 'Enter at least one check for auto-merge.' : ''
   const changed = mode !== saved.merge_mode || checks.length !== saved.required_checks.length
     || checks.some((check, index) => check !== saved.required_checks[index])
+    || JSON.stringify(roles) !== JSON.stringify(saved.roles) || limit !== saved.max_target_attempts
   const reloadRequired = state.status === 'error' && state.reload
   const frozen = state.status === 'saving' || reloadRequired
 
@@ -141,11 +144,14 @@ function PolicyEditor({ saved, scope, reload, onSave, onDenied, onSaving }: {
     onSaving(true)
     setState({ status: 'saving' })
     try {
-      const next = await saveFactoryPolicy(saved.project, { merge_mode: mode, required_checks: checks, revision: saved.revision }, signal)
+      const next = await saveFactoryPolicy(saved.project, { merge_mode: mode, required_checks: checks, revision: saved.revision,
+        ...(roles ? { roles, max_target_attempts: limit } : {}) }, signal)
       if (signal.aborted) return
       onSave(next)
       setMode(next.merge_mode)
       setCheckText(next.required_checks.join('\n'))
+      setRoles(next.roles)
+      setLimit(next.max_target_attempts)
       setState({ status: 'saved' })
       notifySaved('Factory policy updated')
     } catch (error) {
@@ -155,7 +161,7 @@ function PolicyEditor({ saved, scope, reload, onSave, onDenied, onSaving }: {
       else if (status === 409) setState({ status: 'error', reload: true,
         message: 'This policy changed since you loaded it. Reload policies before saving again. Reloading discards unsaved policy edits.' })
       else if (status === 400 || status === 422) setState({ status: 'error', reload: false,
-        message: 'The server rejected this policy. Review the check names, then try again.' })
+        message: 'The server rejected this policy. Review the check names and role targets, then try again.' })
       else setState({ status: 'error', reload: true,
         message: 'Could not confirm the save. Reload policies to see what is saved before trying again. Reloading discards unsaved policy edits.' })
     } finally {
@@ -196,6 +202,21 @@ function PolicyEditor({ saved, scope, reload, onSave, onDenied, onSaving }: {
         onChange={event => { setCheckText(event.target.value); markEdited() }} />
       {checkError && <p id={`${id}-check-error`} className="text-sm text-destructive">{checkError}</p>}
     </div>
+    {roles && saved.role_targets && limit !== undefined && <fieldset disabled={frozen} className="min-w-0 space-y-4 border-t pt-4">
+      <div className="space-y-1">
+        <h4 className="text-sm font-medium">Role targets</h4>
+        <p className="max-w-prose text-sm text-muted-foreground">Factory tries approved targets in order. It can try another target only if the previous one did not start. Metered targets are not allowed.</p>
+      </div>
+      <div className="space-y-2">
+        <Label htmlFor={`${id}-limit`}>Maximum target attempts per role pass</Label>
+        <select id={`${id}-limit`} className="block min-h-11 rounded-md border bg-background px-3 text-sm" value={limit}
+          onChange={event => { setLimit(Number(event.target.value)); markEdited() }}>
+          {[1, 2, 3].map(n => <option key={n}>{n}</option>)}
+        </select>
+      </div>
+      {factoryRoles.map(role => <RoleEditor key={role} role={role} targets={saved.role_targets!} order={roles[role]}
+        change={order => { setRoles({ ...roles, [role]: order } satisfies RoleOrder); markEdited() }} />)}
+    </fieldset>}
     <div className="space-y-3 border-t pt-4">
       <p className="max-w-prose text-sm text-muted-foreground">Saving Manual stops new auto-merges without a restart. Enabling auto-merge applies only to jobs started after you save.</p>
       {state.status === 'error' && <p role="alert" className="text-sm text-destructive">{state.message}</p>}
@@ -208,4 +229,50 @@ function PolicyEditor({ saved, scope, reload, onSave, onDenied, onSaving }: {
       </div>
     </div>
   </form>
+}
+
+const roleLabels: Record<FactoryRole, string> = { plan: 'Plan', edit: 'Edit', fix: 'Fix', review: 'Review' }
+const emptyRole: Record<FactoryRole, string> = {
+  plan: 'New jobs skip planning.', edit: 'New jobs cannot start without an edit target.',
+  fix: 'A failed test stops the job.', review: 'New jobs skip model review; merge checks still apply.',
+}
+
+function RoleEditor({ role, targets, order, change }: {
+  role: FactoryRole; targets: Record<string, RoleTarget>; order: string[]; change: (order: string[]) => void
+}) {
+  const id = useId()
+  const label = roleLabels[role]
+  const available = Object.entries(targets).filter(([key, target]) => target.roles.includes(role) && !order.includes(key))
+  function move(index: number, delta: number) {
+    const next = [...order]
+    const other = index + delta
+    if (other < 0 || other >= next.length) return
+    ;[next[index], next[other]] = [next[other], next[index]]
+    change(next)
+  }
+  return <section aria-labelledby={id} className="min-w-0 space-y-2 border-t pt-3">
+    <h5 id={id} className="text-sm font-medium">{label}</h5>
+    {order.length === 0 && <p className="text-sm text-muted-foreground">{emptyRole[role]}</p>}
+    <ol className="space-y-2">
+      {order.map((key, index) => {
+        const target = Object.hasOwn(targets, key) ? targets[key] : undefined
+        return <li key={key} className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2">
+          <div className="min-w-0 wrap-anywhere text-sm">
+            <p className="font-medium">{index + 1}. {key}</p>
+            <p className="text-muted-foreground">{target?.roles.includes(role) ? `${target.model} · ${target.billing}` : 'No longer approved for this role'}</p>
+          </div>
+          <div className="flex flex-wrap gap-1">
+            <Button type="button" variant="ghost" className="min-h-11" aria-label={`Move ${key} up for ${label}`} disabled={index === 0} onClick={() => move(index, -1)}>Up</Button>
+            <Button type="button" variant="ghost" className="min-h-11" aria-label={`Move ${key} down for ${label}`} disabled={index === order.length - 1} onClick={() => move(index, 1)}>Down</Button>
+            <Button type="button" variant="ghost" className="min-h-11" aria-label={`Remove ${key} from ${label}`} onClick={() => change(order.filter(id => id !== key))}>Remove</Button>
+          </div>
+        </li>
+      })}
+    </ol>
+    {available.length > 0 && <select aria-label={`Add target for ${label}`} value="" className="block min-h-11 w-full max-w-xs rounded-md border bg-background px-3 text-sm"
+      onChange={event => { if (event.target.value) change([...order, event.target.value]) }}>
+      <option value="" disabled>Add approved target</option>
+      {available.map(([key, target]) => <option key={key} value={key}>{key} · {target.model}</option>)}
+    </select>}
+  </section>
 }
