@@ -995,7 +995,8 @@ test('Codex PNG: scoped retrieval without MEDIA, no text-path reads or replay', 
   t.after(rw.stop)
   const headers = {authorization:'Bearer ' + rw.token,'x-routewise-session':'s','x-routewise-images':'png','content-type':'application/json'}
   const get = (session='s', extra={}) => fetch(rw.origin+'/v1/worker/live?session='+session,{headers:{...headers,accept:'image/png',...extra}})
-  for (const [content, key] of [['text-only','a'],['generate','b']]) {
+  const second = await managedKey(rw.origin, rw.session, { label: 'Second' })
+  for (const [content, key] of [['text-only','a'],['generate','b'],['text-only','d']]) {
     headers['x-routewise-progress'] = key.repeat(64)
     const res = await fetch(rw.origin+'/v1/chat/completions',{method:'POST',headers,body:JSON.stringify({model:'auto',messages:[{role:'user',content}]})})
     assert.equal(res.status,200)
@@ -1006,7 +1007,12 @@ test('Codex PNG: scoped retrieval without MEDIA, no text-path reads or replay', 
       assert.equal((await get('other')).status,404)
       assert.equal((await get('s',{'x-routewise-progress':'c'.repeat(64)})).status,404)
       assert.equal((await get('s',{authorization:'Bearer invalid'})).status,401)
-      assert.deepEqual(Buffer.from(await (await get()).arrayBuffer()),png)
+      assert.equal((await get('s',{authorization:'Bearer ' + second})).status,404)
+      const attempts = await Promise.all([get(), get()])
+      assert.deepEqual(attempts.map(r => r.status).sort(), [200,404])
+      const image = attempts.find(r => r.ok)
+      assert.equal(image.headers.get('content-type'), 'image/png')
+      assert.deepEqual(Buffer.from(await image.arrayBuffer()), png)
     } else assert.ok(!text.includes('[routewise:png]'))
     assert.equal((await get()).status,404)
   }
