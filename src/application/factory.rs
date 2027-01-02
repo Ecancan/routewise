@@ -48,6 +48,7 @@
 
 mod merge;
 mod policy;
+pub(crate) mod registry;
 mod roles;
 mod worker;
 
@@ -118,6 +119,7 @@ struct Project {
     max_fixes: u32,
     merge: Option<merge::Config>,
     role_targets: Option<roles::Catalog>,
+    binding: Option<registry::Binding>,
 }
 
 pub(crate) fn identifier(s: &str) -> bool {
@@ -194,7 +196,7 @@ fn pr_prefix(s: &str) -> bool {
 fn projects(file: &Path) -> Option<HashMap<String, Project>> {
     let doc = read_registry(file, false)?;
     let rows = doc.as_object()?;
-    if !(1..=64).contains(&rows.len()) {
+    if rows.len() > 64 {
         return None;
     }
     rows.iter()
@@ -203,6 +205,7 @@ fn projects(file: &Path) -> Option<HashMap<String, Project>> {
                 || v.as_object()?.len()
                     != 5 + usize::from(v.get("merge").is_some())
                         + usize::from(v.get("role_targets").is_some())
+                        + usize::from(v.get("enrollment").is_some())
             {
                 return None;
             }
@@ -238,6 +241,17 @@ fn projects(file: &Path) -> Option<HashMap<String, Project>> {
                 }
                 _ => return None,
             };
+            let binding = match v.get("enrollment") {
+                Some(value)
+                    if merge.is_none()
+                        && id.as_bytes()[0].is_ascii_alphanumeric()
+                        && !id.bytes().any(|b| b.is_ascii_uppercase()) =>
+                {
+                    Some(registry::Binding::parse(value, prefix, revision)?)
+                }
+                Some(_) => return None,
+                None => None,
+            };
             let role_targets = match v.get("role_targets") {
                 Some(value) if lower_hex(revision, revision.len()) => Some(roles::catalog(value)?),
                 Some(_) => return None,
@@ -253,6 +267,7 @@ fn projects(file: &Path) -> Option<HashMap<String, Project>> {
                     max_fixes: max_fixes as u32,
                     merge,
                     role_targets,
+                    binding,
                 },
             ))
         })
@@ -350,6 +365,7 @@ impl Engine {
         tx.execute(&format!("UPDATE jobs SET state=CASE WHEN state='publishing' THEN 'publication_unknown' ELSE 'interrupted' END,
             updated_at=?1, quarantine=1 WHERE state IN {ACTIVE}"), [util::now_i()])?;
         policy::schema(&tx)?;
+        registry::schema(&tx)?;
         roles::schema(&tx)?;
         merge::schema(&tx)?;
         tx.commit()?;
@@ -399,6 +415,9 @@ impl Engine {
             return Ok((200, view(&tx, owner, &id)?));
         }
         let pin = self.projects.get(project).ok_or(MISSING)?.clone();
+        if !registry::allowed(&tx, project, &pin, owner)? {
+            return Err(MISSING);
+        }
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE quarantine=1)",
             [],
@@ -439,6 +458,7 @@ impl Engine {
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'working',?11,?11)",
             params![id,owner,key,digest,project,job.pin.revision,job.pin.worker.to_str().ok_or(DOWN)?,job.pin.timeout,job.pin.max_fixes,job.pin.pr_url_prefix,util::now_i()])?;
         merge::admit(&tx, &job)?;
+        registry::pin(&tx, &job)?;
         if let Some(snapshot) = &job.role_snapshot {
             roles::admit(&tx, &job, snapshot)?;
         }
@@ -578,5 +598,18 @@ fn view(db: &Connection, owner: &str, id: &str) -> ResultOf<Value> {
     .optional()?
     .ok_or(MISSING)?;
     roles::extend_view(db, id, &mut entry)?;
+    if let Some(binding) = registry::bound(db, id)? {
+        entry["repository"] = json!(binding.repository);
+        entry["branch"] = json!(binding.branch);
+    }
     Ok(entry)
+}
+
+impl Job {
+    fn bind(&self, mut input: Value) -> Value {
+        if let Some(binding) = &self.pin.binding {
+            input["repository_binding"] = json!(binding);
+        }
+        input
+    }
 }

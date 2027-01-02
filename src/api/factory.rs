@@ -1,6 +1,4 @@
-//! Session-only pilot control API. An idempotency key belongs to an account,
-//! not to the cookie, IP, or any caller-supplied owner or client identifier.
-
+//! Factory separates administrator panel operations from account-scoped job access.
 use super::{
     management,
     server::{App, Req, Sink},
@@ -9,36 +7,53 @@ use crate::{
     access::dashboard_users,
     application::factory::{self, Fault, Pilot},
 };
+use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 const JOBS: &str = "/api/factory/jobs";
 const POLICIES: &str = "/api/factory/policies";
+const REGISTRY: &str = "/api/factory/project-registry";
+pub(super) const PROJECTS: &str = "/api/factory/projects";
 pub(super) const MAX_BODY: usize = 28 * 1024;
 
-pub(super) fn policy_tail(path: &str) -> Option<&str> {
-    path.strip_prefix(POLICIES)
+fn subpath<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    path.strip_prefix(prefix)
         .filter(|v| v.is_empty() || v.starts_with('/'))
 }
+pub(super) fn policy_tail(path: &str) -> Option<&str> {
+    subpath(path, POLICIES)
+}
+pub(super) fn registry_tail(path: &str) -> Option<&str> {
+    subpath(path, REGISTRY)
+}
+pub(super) fn tail(path: &str) -> Option<&str> {
+    subpath(path, JOBS)
+}
 
-pub(super) fn handle_policy(app: &App, req: &Req, sink: &Sink, tail: &str) {
-    match policy_reply(app, req, tail) {
+fn send(sink: &Sink, result: Result<(u16, Value), Fault>) {
+    match result {
         Ok((code, body)) => sink.send_json(code, &body),
         Err(Fault(code, reason)) => sink.error(code, reason),
     }
 }
 
-fn policy_reply(app: &App, req: &Req, tail: &str) -> Result<(u16, Value), Fault> {
+pub(super) fn handle_policy(app: &App, req: &Req, sink: &Sink, tail: &str, registry: bool) {
+    send(sink, policy_reply(app, req, tail, registry));
+}
+
+fn same_site(req: &Req) -> bool {
+    matches!(req.header("Sec-Fetch-Site"), "" | "same-origin" | "none")
+}
+
+fn policy_reply(app: &App, req: &Req, tail: &str, registry: bool) -> Result<(u16, Value), Fault> {
     if matches!(app.factory, Pilot::Disabled) {
         return Err(Fault(404, "not found"));
     }
     if !management::local_request(app, req)
-        || (req.method == "PUT" && req.header("Origin").is_empty())
+        || !same_site(req)
+        || (matches!(req.method.as_str(), "PUT" | "POST") && req.header("Origin").is_empty())
     {
-        return Err(Fault(403, "same-origin panel request required"));
-    }
-    // Same-origin browser GET does not generally send Origin. Reject browser
-    // cross-site reads explicitly, without requiring the browser to forge it.
-    if req.method == "GET" && !matches!(req.header("Sec-Fetch-Site"), "" | "same-origin" | "none") {
         return Err(Fault(403, "same-origin panel request required"));
     }
     let _accounts = app
@@ -56,39 +71,64 @@ fn policy_reply(app: &App, req: &Req, tail: &str) -> Result<(u16, Value), Fault>
     let Pilot::Enabled(engine) = &app.factory else {
         return Err(Fault(503, "Factory unavailable; contact the operator"));
     };
-    match (req.method.as_str(), tail) {
-        ("GET", "") => engine.policies(),
-        ("PUT", project) if project.strip_prefix('/').is_some_and(factory::identifier) => {
-            if req.body.len() > MAX_BODY {
-                return Err(Fault(413, "Factory request too large"));
-            }
+    if req.body.len() > MAX_BODY {
+        return Err(Fault(413, "Factory request too large"));
+    }
+    match (registry, req.method.as_str(), tail) {
+        (false, "GET", "") => engine.policies(),
+        (true, "GET", "") => engine.admin_projects(),
+        (true, "POST", "") => {
+            let input: factory::registry::Registration = serde_json::from_slice(&req.body)
+                .map_err(|_| {
+                    Fault(
+                        400,
+                        "Expected project, owner/repository, branch, connection and test policy",
+                    )
+                })?;
+            engine.register(&actor, input)
+        }
+        (false, "PUT", project) if project.strip_prefix('/').is_some_and(factory::identifier) => {
             engine.update_policy(&actor, &project[1..], &req.body)
         }
-        ("PUT", _) => Err(Fault(404, "not found")),
+        (true, "PUT", project) if project.strip_prefix('/').is_some_and(factory::identifier) => {
+            let invalid = Fault(
+                400,
+                "Expected revision, enabled and ready dashboard account emails",
+            );
+            let change: factory::registry::Change =
+                serde_json::from_slice(&req.body).map_err(|_| invalid)?;
+            if change.revision < 0 || change.accounts.len() > 32 {
+                return Err(invalid);
+            }
+            let mut grants = BTreeMap::new();
+            for email in &change.accounts {
+                if email.len() > 254 || grants.contains_key(email) {
+                    return Err(invalid);
+                }
+                let owner = dashboard_users::factory_owner(email)
+                    .map_err(|_| Fault(503, "accounts unavailable"))?
+                    .ok_or(invalid)?;
+                grants.insert(email.clone(), owner);
+            }
+            engine.enroll(&project[1..], &actor, change, grants)
+        }
+        (_, "PUT", _) | (true, "GET", _) => Err(Fault(404, "not found")),
         _ => Err(Fault(405, "method not allowed")),
     }
 }
 
-pub(super) fn tail(path: &str) -> Option<&str> {
-    path.strip_prefix(JOBS)
-        .filter(|tail| tail.is_empty() || tail.starts_with('/'))
+pub(super) fn handle(app: &App, req: &Req, sink: &Sink, tail: Option<&str>) {
+    send(sink, reply(app, req, tail));
 }
 
-pub(super) fn handle(app: &App, req: &Req, sink: &Sink, tail: &str) {
-    match reply(app, req, tail) {
-        Ok((code, body)) => sink.send_json(code, &body),
-        Err(Fault(code, reason)) => sink.error(code, reason),
-    }
-}
-
-fn reply(app: &App, req: &Req, tail: &str) -> Result<(u16, Value), Fault> {
+fn reply(app: &App, req: &Req, tail: Option<&str>) -> Result<(u16, Value), Fault> {
     if matches!(app.factory, Pilot::Disabled) {
         return Err(Fault(404, "not found"));
     }
-    if !management::local_request(app, req) {
-        return Err(Fault(403, "same-origin loopback required"));
+    if !management::local_request(app, req) || !same_site(req) {
+        return Err(Fault(403, "same-origin request required"));
     }
-    // Serialize owner resolution and admission with account removal/recreation.
+    // Serialize account resolution, admission and revocation with account mutations.
     let _accounts = app
         .account_lock
         .lock()
@@ -121,20 +161,25 @@ fn reply(app: &App, req: &Req, tail: &str) -> Result<(u16, Value), Fault> {
             .map_err(unavailable)?
             .ok_or_else(unauth)?
     };
-    let engine = match &app.factory {
-        Pilot::Enabled(engine) => engine,
-        _ => return Err(Fault(503, "Factory unavailable; contact the operator")),
+    let Pilot::Enabled(engine) = &app.factory else {
+        return Err(Fault(503, "Factory unavailable; contact the operator"));
     };
     if req.body.len() > MAX_BODY {
         return Err(Fault(413, "Factory request too large"));
     }
+    let Some(tail) = tail else {
+        return if req.method == "GET" {
+            engine.discover_projects(&owner)
+        } else {
+            Err(Fault(405, "method not allowed"))
+        };
+    };
     if tail.is_empty() {
         if req.method != "POST" {
             return Err(Fault(405, "method not allowed"));
         }
-
-        let keys = req.headers.get_all("idempotency-key");
-        let mut keys = keys.iter();
+        let headers = req.headers.get_all("idempotency-key");
+        let mut keys = headers.iter();
         let key = keys
             .next()
             .and_then(|v| v.to_str().ok())
@@ -143,21 +188,22 @@ fn reply(app: &App, req: &Req, tail: &str) -> Result<(u16, Value), Fault> {
         if keys.next().is_some() {
             return Err(Fault(400, "One Idempotency-Key required"));
         }
-        let invalid = Fault(400, "Expected project and non-empty task only");
-        let body = serde_json::from_slice::<Value>(&req.body).map_err(|_| invalid)?;
-        let invalid = || Fault(400, "Expected project and non-empty task only");
-        if body.as_object().map_or(true, |v| v.len() != 2) {
-            return Err(invalid());
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Submission {
+            project: String,
+            task: String,
         }
-        let project = body["project"]
-            .as_str()
-            .filter(|s| factory::identifier(s))
-            .ok_or_else(invalid)?;
-        let task = body["task"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= factory::MAX_TASK && !s.contains('\0'))
-            .ok_or_else(invalid)?;
-        return engine.start(&owner, key, project, task);
+        let invalid = Fault(400, "Expected project and non-empty task only");
+        let body: Submission = serde_json::from_slice(&req.body).map_err(|_| invalid)?;
+        if !factory::identifier(&body.project)
+            || body.task.trim().is_empty()
+            || body.task.len() > factory::MAX_TASK
+            || body.task.contains('\0')
+        {
+            return Err(invalid);
+        }
+        return engine.start(&owner, key, &body.project, &body.task);
     }
     let rest = &tail[1..];
     let (id, cancel) = rest

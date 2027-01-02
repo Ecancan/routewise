@@ -6,6 +6,7 @@ import { AgentEditor, GraphEditor, SchedulerEditor } from './orchestration/Edito
 import { useWorkspace } from './orchestration/useWorkspace'
 import { LiveRuns } from './orchestration/LiveRuns'
 import { FactoryPolicies } from './orchestration/FactoryPolicies'
+import { FactoryRegistry } from './orchestration/FactoryRegistry'
 
 const views = ['Agents', 'Workflows', 'Live runs', 'Scheduler', 'Factory policies'] as const
 
@@ -28,7 +29,7 @@ function Workspace() {
     <nav aria-label="Orchestration sections" className="flex flex-wrap gap-1 border-b pb-2">
       {views.map(name => <Button key={name} size="sm" className="h-10 sm:h-8" variant={view === name ? 'secondary' : 'ghost'} aria-pressed={view === name} disabled={busy} onClick={() => { setView(name); if (orchestration && options) setError(''); setStatus('') }}>{name}</Button>)}
     </nav>
-    {view === 'Factory policies' && <FactoryPolicies />}
+    {view === 'Factory policies' && <><FactoryPolicies /><FactoryRegistry /></>}
     <div hidden={view === 'Factory policies'} className="space-y-4">
     {error && <p role="alert" className="rounded-md border p-3 text-sm text-destructive">{error}</p>}
     {status && <p role="status" className="text-sm text-muted-foreground">{status}</p>}

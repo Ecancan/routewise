@@ -246,9 +246,9 @@ impl Engine {
                 }
                 ordinal += 1;
                 let target = catalog.get(id).ok_or(DOWN)?;
-                let input = json!({"version":2,"job_id":job.id,"project":job.project,"revision":job.pin.revision,
+                let input = job.bind(json!({"version":2,"job_id":job.id,"project":job.project,"revision":job.pin.revision,
                     "task":job.task,"stage":"work","attempt":generation,"role":role,"target_attempt":ordinal,
-                    "checkpoint":checkpoint,"target":{"id":id,"adapter":target.adapter,"model":target.model,"billing":target.billing}});
+                    "checkpoint":checkpoint,"target":{"id":id,"adapter":target.adapter,"model":target.model,"billing":target.billing}}));
                 let mut revoked = false;
                 let result = worker::invoke(
                     &job.pin.worker,
@@ -369,8 +369,8 @@ impl Engine {
         if claimed == 0 {
             return self.finish(&job.id, "cancelled", false);
         }
-        let input = json!({"version":2,"job_id":job.id,"project":job.project,"revision":job.pin.revision,
-            "stage":"publish","attempt":generation,"checkpoint":checkpoint});
+        let input = job.bind(json!({"version":2,"job_id":job.id,"project":job.project,"revision":job.pin.revision,
+            "stage":"publish","attempt":generation,"checkpoint":checkpoint}));
         match worker::invoke(
             &job.pin.worker,
             &input,

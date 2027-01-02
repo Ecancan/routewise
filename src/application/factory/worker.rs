@@ -1,7 +1,7 @@
 //! Fixed-executable, no-shell process boundary. Nonblocking pipes keep both
 //! the cancellation check and the single absolute deadline independent of EOF.
 
-use super::{Job, ResultOf};
+use super::{Job, Project, ResultOf};
 use serde_json::{json, Value};
 use std::{
     io::{self, Read, Write},
@@ -120,11 +120,31 @@ pub(super) fn run(
     deadline: Instant,
     cancelled: impl FnMut() -> ResultOf<bool>,
 ) -> ResultCode {
-    let input = json!({"version":1,"job_id":job.id,"project":job.project,
-        "revision":job.pin.revision,"task":job.task,"stage":stage,"attempt":attempt});
+    let input = job.bind(json!({"version":1,"job_id":job.id,"project":job.project,
+        "revision":job.pin.revision,"task":job.task,"stage":stage,"attempt":attempt}));
     invoke(&job.pin.worker, &input, deadline, None, cancelled, |out| {
         parse(out, job)
     })
+}
+
+pub(super) fn preflight(pin: &Project, project: &str, binding: &super::registry::Binding) -> bool {
+    let input = json!({"version":if pin.role_targets.is_some() { 2 } else { 1 }, "stage":"preflight",
+        "project":project, "revision":pin.revision, "repository_binding":binding});
+    matches!(
+        invoke(
+            &pin.worker,
+            &input,
+            Instant::now() + Duration::from_secs(20),
+            None,
+            || Ok(false),
+            |output| {
+                let reply: Value = serde_json::from_slice(output).ok()?;
+                (reply == json!({"outcome":"preflight_ready"}))
+                    .then(|| ResultCode::Reply("preflight_ready".into()))
+            }
+        ),
+        ResultCode::Reply(_)
+    )
 }
 
 pub(super) fn invoke(

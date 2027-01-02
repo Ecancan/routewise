@@ -255,7 +255,8 @@ async fn handle(
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".into());
     let bytes = if (method == "POST" && super::factory::tail(parts.uri.path()).is_some())
-        || (method == "PUT" && super::factory::policy_tail(parts.uri.path()).is_some()) {
+        || (method == "PUT" && super::factory::policy_tail(parts.uri.path()).is_some())
+        || (matches!(method.as_str(), "POST" | "PUT") && super::factory::registry_tail(parts.uri.path()).is_some()) {
         let max = super::factory::MAX_BODY;
         axum::body::to_bytes(body, max)
             .await
@@ -341,10 +342,16 @@ async fn handle(
 
 fn dispatch(app: &App, req: &Req, sink: &Sink) {
     if let Some(tail) = super::factory::policy_tail(req.route()) {
-        return super::factory::handle_policy(app, req, sink, tail);
+        return super::factory::handle_policy(app, req, sink, tail, false);
+    }
+    if let Some(tail) = super::factory::registry_tail(req.route()) {
+        return super::factory::handle_policy(app, req, sink, tail, true);
+    }
+    if req.route() == super::factory::PROJECTS {
+        return super::factory::handle(app, req, sink, None);
     }
     if let Some(tail) = super::factory::tail(req.route()) {
-        return super::factory::handle(app, req, sink, tail);
+        return super::factory::handle(app, req, sink, Some(tail));
     }
     if req.route() == "/api/clients" {
         return crate::access::client_tokens::handle(app, req, sink);
