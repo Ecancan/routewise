@@ -255,6 +255,9 @@ impl Server {
                 }
                 "item/started" => live_events::codex(sid, &method, params),
                 "item/completed" => {
+                    if params["turnId"] == turn_id {
+                        out.answer.image(&params["item"]);
+                    }
                     out.answer.consider(&params["item"]);
                     live_events::codex(sid, &method, params);
                 }
@@ -393,11 +396,20 @@ fn nonexecuting_item(item: &Value) -> bool {
 /// Older servers omit phase; never let those messages override an explicit final.
 #[derive(Default)]
 struct Answer {
+    png: Option<String>,
     text: String,
     explicit: bool,
 }
 
 impl Answer {
+    fn image(&mut self, item: &Value) {
+        if item["type"] == "imageGeneration" && item["status"] == "completed" {
+            if let Some(path) = item["savedPath"].as_str() {
+                self.png = Some(path.to_owned());
+            }
+        }
+    }
+
     fn consider(&mut self, item: &Value) {
         if item["type"] != "agentMessage" {
             return;
@@ -556,7 +568,7 @@ fn attempt(body: &Value, model: &str, sid: &str, exact: bool, seconds: Option<u6
         .ok_or_else(|| Failure::new("KeyError", Kind::Other, "'turn'"))?;
     // Use the acknowledged start: turn/started can arrive before the RPC response.
     live_events::codex(sid, "turn_start", json!({}));
-    let reply = finish_turn(&mut server, sid, turn_id, selected_model.clone(), clock)
+    let reply = finish_turn(&mut server, sid, turn_id, thread_id.as_str().unwrap_or_default(), selected_model.clone(), clock)
         .map_err(|mut f| { f.actual_model = selected_model.as_str().map(str::to_owned); f });
     live_events::codex(sid, if reply.is_ok() { "done" } else { "error" }, json!({}));
     reply
@@ -566,6 +578,7 @@ fn finish_turn(
     server: &mut Server,
     sid: &str,
     turn_id: &str,
+    thread_id: &str,
     selected_model: Value,
     clock: Option<crate::upstream::inference::Clock>,
 ) -> Result<Value, Failure> {
@@ -592,6 +605,7 @@ fn finish_turn(
             for item in t["items"].as_array().into_iter().flatten() {
                 result.saw_possible_execution |= !nonexecuting_item(item);
                 result.saw_text |= item["type"] == "agentMessage" && nonempty_text(&item["text"]);
+                result.answer.image(item);
                 result.answer.consider(item);
                 if item["type"] == "toolCall" && item["toolCallType"] == "function" {
                     calls.push(item.clone());
@@ -600,6 +614,16 @@ fn finish_turn(
             calls
         }
     };
+    if result.completed.is_some() && tool_calls.is_empty() {
+        if let Some(path) = result.answer.png.as_deref() {
+            let home = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from)
+                .unwrap_or_else(|| crate::persistence::paths::home().join(".codex"));
+            if crate::api::client_progress::attach_png(|| generated_png(&home, thread_id, path)) {
+                result.answer.text = result.answer.text.replace(&format!("MEDIA:{path}"), "").replace(path, "");
+                result.answer.text.push_str("\n[routewise:png]");
+            }
+        }
+    }
     if result.answer.text.is_empty() && tool_calls.is_empty() {
         let turn = &completed["turn"];
         let clean = turn["status"] == "completed" && turn["items"].is_array()
@@ -723,6 +747,27 @@ fn system_messages_from_body(body: &Value) -> String {
         .map(|m| content_text(util::get(m, "content")))
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+// Only a completed native event in this fresh thread can nominate an output.
+// Pin the file now; never resolve assistant text or client-supplied paths.
+fn generated_png(home: &std::path::Path, thread: &str, saved: &str) -> Option<std::fs::File> {
+    use std::{fs, path::Path};
+    if thread.is_empty() || !thread.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') { return None; }
+    let dir = home.join("generated_images").join(thread);
+    let path = Path::new(saved);
+    if !path.is_absolute() || path.parent()? != dir || path.extension()? != "png"
+        || dir.canonicalize().ok()? != home.canonicalize().ok()?.join("generated_images").join(thread) { return None; }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if !path.symlink_metadata().ok()?.is_file() { return None; }
+    let f = options.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    (meta.is_file() && (8..=10 * 1024 * 1024).contains(&meta.len())).then_some(f)
 }
 
 fn image_url(part: &Value) -> String {
