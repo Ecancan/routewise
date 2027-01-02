@@ -1,6 +1,6 @@
 name: routewise-images
 version: 1.0.0
-description: Deliver scoped native Routewise PNG output to WhatsApp via the Hermes image cache.
+description: Deliver request-scoped native Codex PNGs from Routewise to WhatsApp.
 author: Routewise
-provides_hooks: [transform_llm_output]
 provides_middleware: [llm_request]
+provides_hooks: [transform_llm_output]
