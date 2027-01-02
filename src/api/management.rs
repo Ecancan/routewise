@@ -139,7 +139,7 @@ pub fn legacy_config(mut cfg: Value) -> Value {
     cfg
 }
 
-fn session_cookie(req: &Req) -> Option<String> {
+pub(super) fn session_cookie(req: &Req) -> Option<String> {
     req.header("Cookie").split(';').find_map(|part| {
         let (k, v) = part.trim().split_once('=')?;
         (k.trim() == "rw_session").then(|| v.trim().trim_matches('"').to_string())

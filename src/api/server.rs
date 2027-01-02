@@ -379,7 +379,7 @@ fn dispatch(app: &App, req: &Req, sink: &Sink) {
 
 // ------------------------------------------------------------------ dashboard
 
-const REACT_DASHBOARD_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const REACT_DASHBOARD_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com";
 
 fn mime_for(ext: &str) -> Option<&'static str> {
     Some(match ext {

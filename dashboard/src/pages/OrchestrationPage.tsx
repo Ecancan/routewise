@@ -18,7 +18,7 @@ export function OrchestrationPage() {
 }
 
 function Workspace() {
-  const [view, setView] = useState<typeof views[number]>('Agents')
+  const [view, setView] = useState<typeof views[number]>(() => window.location.hash.includes('?factory=github') ? 'Factory policies' : 'Agents')
   const [selectedRun, setSelectedRun] = useState('')
   const { orchestration, options, error, setError, status, setStatus, busy, run, load, act, save, remove } = useWorkspace('Orchestration')
   const editor = { save, remove, busy }

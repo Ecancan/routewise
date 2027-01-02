@@ -49,6 +49,7 @@
 mod merge;
 mod policy;
 pub(crate) mod registry;
+pub(crate) mod github_app;
 mod roles;
 mod worker;
 
@@ -156,7 +157,7 @@ fn read_registry(file: &Path, private: bool) -> Option<Value> {
     serde_json::from_slice(&data).ok()
 }
 
-fn lower_hex(value: &str, len: usize) -> bool {
+pub(crate) fn lower_hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value
             .bytes()
@@ -366,6 +367,7 @@ impl Engine {
             updated_at=?1, quarantine=1 WHERE state IN {ACTIVE}"), [util::now_i()])?;
         policy::schema(&tx)?;
         registry::schema(&tx)?;
+        github_app::schema(&tx)?;
         roles::schema(&tx)?;
         merge::schema(&tx)?;
         tx.commit()?;
@@ -542,6 +544,10 @@ impl Engine {
         Ok(())
     }
 
+    fn publisher_token(&self, job: &Job) -> ResultOf<Option<String>> {
+        match job.pin.binding.as_ref() { Some(binding) => self.github_token(binding), None => Ok(None) }
+    }
+
     fn drive(&self, job: &Job) -> ResultOf<()> {
         use worker::ResultCode::*;
         let deadline = Instant::now() + Duration::from_secs(job.pin.timeout);
@@ -549,7 +555,7 @@ impl Engine {
             return self.drive_roles(job, snapshot, deadline);
         }
         for attempt in 1..=job.pin.max_fixes + 1 {
-            let outcome = worker::run(job, "work", attempt, deadline, || self.cancelling(&job.id));
+            let outcome = worker::run(job, "work", attempt, deadline, None, || self.cancelling(&job.id));
             match outcome {
                 Reply(ref s) if s == "retryable_test_failure" && attempt <= job.pin.max_fixes => {
                     let updated = self.db()?.execute(
@@ -568,7 +574,12 @@ impl Engine {
                     if claimed == 0 {
                         return self.finish(&job.id, "cancelled", false);
                     }
-                    return match worker::run(job, "publish", attempt, deadline, || Ok(false)) {
+                    let token = match self.publisher_token(job) {
+                        Ok(token) => token, Err(_) => return self.finish(&job.id, "failed", false),
+                    };
+                    let outcome = worker::run(job, "publish", attempt, deadline, token.as_deref(), || Ok(false));
+                    if let Some(token) = token { github_app::revoke(&token); }
+                    return match outcome {
                         Published(result) => self.published(job, &result),
                         Reply(s) if s == "not_published" => self.finish(&job.id, "failed", false),
                         BeforeStart(_) => self.finish(&job.id, "failed", false),

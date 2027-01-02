@@ -369,16 +369,29 @@ impl Engine {
         if claimed == 0 {
             return self.finish(&job.id, "cancelled", false);
         }
-        let input = job.bind(json!({"version":2,"job_id":job.id,"project":job.project,"revision":job.pin.revision,
-            "stage":"publish","attempt":generation,"checkpoint":checkpoint}));
-        match worker::invoke(
+        let mut input = job.bind(
+            json!({"version":2,"job_id":job.id,"project":job.project,"revision":job.pin.revision,
+            "stage":"publish","attempt":generation,"checkpoint":checkpoint}),
+        );
+        let token = match self.publisher_token(job) {
+            Ok(token) => token,
+            Err(_) => return self.finish(&job.id, "failed", false),
+        };
+        if let Some(token) = &token {
+            input["publisher_token"] = json!(token);
+        }
+        let outcome = worker::invoke(
             &job.pin.worker,
             &input,
             deadline,
             None,
             || Ok(false),
             |out| worker::parse(out, job),
-        ) {
+        );
+        if let Some(token) = token {
+            super::github_app::revoke(&token);
+        }
+        match outcome {
             Published(result) if result.commit_sha == checkpoint => self.published(job, &result),
             Reply(s) if s == "not_published" => self.finish(&job.id, "failed", false),
             BeforeStart(_) => self.finish(&job.id, "failed", false),

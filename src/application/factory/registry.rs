@@ -7,6 +7,7 @@ use crate::{persistence::paths, util};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Read};
 
 const VERIFY_FAILED: Fault = Fault(
@@ -66,7 +67,7 @@ impl Binding {
     }
 }
 
-fn valid_id(id: u64) -> bool {
+pub(super) fn valid_id(id: u64) -> bool {
     (1..=9_007_199_254_740_991).contains(&id)
 }
 fn valid_sha(sha: &str) -> bool {
@@ -81,6 +82,49 @@ pub(crate) struct Registration {
     branch: String,
     connection: String,
     test_policy: String,
+    #[serde(default)]
+    custom_test_policy: Option<TestPolicy>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TestPolicy {
+    image: String,
+    checks: Vec<String>,
+    test_seconds: u32,
+    retry_codes: Vec<u8>,
+}
+
+impl TestPolicy {
+    fn digest(&self) -> ResultOf<String> {
+        if !lower_hex(&self.image, 64)
+            || !(1..=1800).contains(&self.test_seconds)
+            || !(1..=64).contains(&self.checks.len())
+            || !self.checks[0].starts_with("/")
+            || self
+                .checks
+                .iter()
+                .any(|s| s.len() > 1024 || s.contains(char::from(0)))
+            || self.retry_codes.len() > 123
+            || self
+                .retry_codes
+                .iter()
+                .any(|code| !(1..=123).contains(code))
+        {
+            return Err(Fault(
+                400,
+                "Enter a pinned image, absolute test executable, and valid test limits",
+            ));
+        }
+        let bytes = serde_json::to_vec(&(
+            &self.image,
+            &self.checks,
+            self.test_seconds,
+            &self.retry_codes,
+        ))
+        .map_err(|_| DOWN)?;
+        Ok(util::hex(&Sha256::digest(bytes)))
+    }
 }
 
 #[derive(Deserialize)]
@@ -99,6 +143,8 @@ struct Enrollment {
     revision: i64,
     enabled: bool,
     verified_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_spec: Option<TestPolicy>,
 }
 
 pub(super) fn schema(db: &Connection) -> ResultOf<()> {
@@ -178,6 +224,14 @@ fn test_policies() -> BTreeMap<String, String> {
         .collect()
 }
 
+pub(super) fn installation_token(token: &str) -> bool {
+    token.strip_prefix("ghs_").is_some_and(|s| {
+        (20..=4096).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    })
+}
+
 // Fixed REST origin, no redirects, ambient proxy or credential forwarding.
 fn verify(binding: &Binding) -> ResultOf<(u64, String)> {
     let doc = connections().ok_or(VERIFY_FAILED)?;
@@ -185,9 +239,7 @@ fn verify(binding: &Binding) -> ResultOf<(u64, String)> {
         .get(&binding.connection)
         .and_then(Value::as_str)
         .ok_or(VERIFY_FAILED)?;
-    if !token.strip_prefix("ghs_").is_some_and(|s| {
-        (20..=255).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    }) {
+    if !installation_token(token) {
         return Err(VERIFY_FAILED);
     }
     let agent = ureq::AgentBuilder::new()
@@ -219,7 +271,7 @@ fn verify(binding: &Binding) -> ResultOf<(u64, String)> {
     })
 }
 
-fn verify_with(
+pub(super) fn verify_with(
     binding: &Binding,
     mut get: impl FnMut(&str) -> ResultOf<Value>,
 ) -> ResultOf<(u64, String)> {
@@ -264,10 +316,18 @@ fn row(project: &str, e: &Enrollment, pin: Option<&Project>) -> Value {
     json!({"project":project,"repository":e.binding.repository,"repository_id":e.binding.repository_id,
         "branch":e.binding.branch,"base_sha":e.base_sha,"connection":e.binding.connection,
         "test_policy":e.binding.test_policy,"enabled":e.enabled && pin.is_some_and(|p| matched(e,p)),"worker_configured":configured,
-        "verified_at":e.verified_at,"revision":e.revision,"accounts":e.grants.keys().collect::<Vec<_>>()})
+        "verified_at":e.verified_at,"test_spec":e.test_spec,"revision":e.revision,"accounts":e.grants.keys().collect::<Vec<_>>()})
 }
 
 impl Engine {
+    fn verify_connection(&self, binding: &Binding) -> ResultOf<(u64, String)> {
+        if binding.connection == super::github_app::CONNECTION {
+            self.github_verify(binding)
+        } else {
+            verify(binding)
+        }
+    }
+
     pub(crate) fn discover_projects(&self, owner: &str) -> Response {
         let db = self.db()?;
         let mut entries = Vec::new();
@@ -302,7 +362,7 @@ impl Engine {
                 Ok(row(&id, &entry, self.projects.get(&id)))
             })
             .collect::<ResultOf<Vec<_>>>()?;
-        let refs = connections()
+        let mut refs = connections()
             .and_then(|doc| {
                 doc.as_object().map(|obj| {
                     obj.keys()
@@ -313,17 +373,26 @@ impl Engine {
                 })
             })
             .unwrap_or_default();
+        let github_app = self.github_slug(&db)?;
+        refs.retain(|c| c != super::github_app::CONNECTION);
+        if github_app.is_some() {
+            refs.push(super::github_app::CONNECTION.into());
+        }
         Ok((
             200,
-            json!({"projects":entries,"connections":refs,"test_policies":test_policies().into_keys().collect::<Vec<_>>()}),
+            json!({"projects":entries,"connections":refs,"github_app":github_app,"test_policies":test_policies().into_keys().collect::<Vec<_>>()}),
         ))
     }
 
     pub(crate) fn register(&self, actor: &str, mut input: Registration) -> Response {
-        input.test_policy = test_policies()
-            .remove(&input.test_policy)
-            .ok_or(Fault(400, "Select an approved test policy"))?;
-        self.register_with(actor, input, verify)
+        input.test_policy = match &input.custom_test_policy {
+            Some(policy) if input.test_policy.is_empty() => policy.digest()?,
+            Some(_) => return Err(Fault(400, "Choose one test policy")),
+            None => test_policies()
+                .remove(&input.test_policy)
+                .ok_or(Fault(400, "Select or define a test policy"))?,
+        };
+        self.register_with(actor, input, |binding| self.verify_connection(binding))
     }
 
     fn register_with(
@@ -374,6 +443,7 @@ impl Engine {
             revision: 1,
             enabled: false,
             verified_at: util::now_i(),
+            test_spec: input.custom_test_policy,
         };
         save(&tx, &project, actor, &e)?;
         tx.commit()?;
@@ -387,7 +457,9 @@ impl Engine {
         change: Change,
         grants: BTreeMap<String, String>,
     ) -> Response {
-        self.enroll_with(project, actor, change, grants, verify)
+        self.enroll_with(project, actor, change, grants, |binding| {
+            self.verify_connection(binding)
+        })
     }
 
     fn enroll_with(
@@ -420,7 +492,12 @@ impl Engine {
                         "Pinned worker branch revision does not match GitHub",
                     ));
                 }
-                if !super::worker::preflight(pin, project, &e.binding) {
+                let token = self.github_token(&e.binding)?;
+                let ready = super::worker::preflight(pin, project, &e.binding, token.as_deref());
+                if let Some(token) = token {
+                    super::github_app::revoke(&token);
+                }
+                if !ready {
                     return Err(Fault(
                         422,
                         "Worker or publisher readiness could not be verified",
