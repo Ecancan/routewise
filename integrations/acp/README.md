@@ -22,6 +22,8 @@ Only missing/invalid credentials or HTTP 401 return ACP authentication-required 
 
 ## Router-side ACP client
 
+The native Codex model transport keeps client-owned dynamic tools in direct function-call mode for every model. Its tool history is replayed into a fresh ephemeral thread for each request; it cannot resume a suspended Code Mode execution. This is a transport invariant, not a per-model exception. Text-only requests retain the model's original tool-mode defaults. Timeouts and outcome-unknown replay protections are unchanged.
+
 Off by default. The router service looks for `codex-acp` and `claude-agent-acp` on PATH (packages `@agentclientprotocol/codex-acp` and `@agentclientprotocol/claude-agent-acp`). Use only on an isolated worker host with trusted local executables. Presence does not prove authentication, subscription coverage, or model support. Verify billing before enabling. Native keeps the existing CLI path; Auto prefers ACP for compatible text chats. Forced ACP rejects missing adapters or unsupported messages. API-only providers stay on HTTP. No automatic grants of ACP permission requests. This is not a sandbox: adapters may use their own server-side tools. Each outgoing turn starts a new adapter session.
 
 Run `node integrations/acp/test.mjs` for the isolated IDE bridge test.

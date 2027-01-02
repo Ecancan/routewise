@@ -932,7 +932,7 @@ for (const mode of ['recover', 'disconnect', 'partial', 'pre-ack', 'pre-ack-no-r
   })
 }
 
-for (const model of ['gpt-6.1-terra', 'gpt-6.2-sol']) test(`Codex client tools: ${model} uses direct calls without changing text-only turns`, async t => {
+for (const model of ['gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6-luna', 'gpt-future-client-tools']) test(`Codex client tools: ${model} uses direct calls without changing text-only turns`, async t => {
   const bin = mkdtempSync(join(tmpdir(), 'rw-codex-tools-'))
   t.after(() => rmSync(bin, { recursive: true, force: true }))
   const requests = join(bin, 'requests')
@@ -967,6 +967,62 @@ for (const model of ['gpt-6.1-terra', 'gpt-6.2-sol']) test(`Codex client tools: 
   assert.equal(text.config['features.code_mode'], undefined)
   assert.deepEqual(tooled.dynamicTools.map(tool => tool.name), ['probe_echo'])
   assert.deepEqual(tooled.config['features.code_mode'], { enabled: false, direct_only_tool_namespaces: ['functions'] })
+})
+
+test('Codex client tools replay across fresh threads without entering Code Mode or duplicating calls', async t => {
+  const bin = mkdtempSync(join(tmpdir(), 'rw-codex-replay-'))
+  t.after(() => rmSync(bin, {recursive:true,force:true}))
+  const audit = join(bin,'audit')
+  writeFileSync(join(bin,'codex'), `#!${process.execPath}
+    if (process.argv[2] === 'login') { console.log('Logged in'); process.exit(0) }
+    const fs = require('node:fs')
+    const send = event => console.log(JSON.stringify(event))
+    let config, outputs = []
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {id,method,params} = JSON.parse(line)
+      if (!id) return
+      if (method === 'thread/start') config = params.config
+      if (method === 'thread/inject_items') outputs = params.items.filter(i => i.type === 'function_call_output')
+      fs.appendFileSync(process.env.AUDIT, JSON.stringify({method,params})+'\\n')
+      const results = {
+        'account/read':{account:{type:'chatgpt'}},
+        'thread/start':{thread:{id:'thread'},model:'gpt-6.1-sol'},
+        'turn/start':{turn:{id:'turn'}},
+      }
+      send({id,result:results[method] || {}})
+      if (method !== 'turn/start') return
+      if (config['features.code_mode']?.enabled !== false) {
+        return send({method:'item/started',params:{turnId:'turn',item:{type:'customToolCall',name:'exec'}}})
+      }
+      const step = outputs.length
+      if (step < 3) return send({id:'dynamic',method:'item/tool/call',params:{turnId:'turn',callId:'probe-'+step,tool:'probe_echo',arguments:{step}}})
+      send({method:'turn/completed',params:{turn:{id:'turn',status:'completed',items:[{type:'agentMessage',phase:'final_answer',text:'REPLAY-OK'}]}}})
+    })
+  `, {mode:0o700})
+  const rw = await boot({route:{provider:'openai-codex',model:'gpt-6.1-sol'},env:{PATH:bin,AUDIT:audit},configure(cfg) { cfg.inference_timeout_seconds = 2 }})
+  t.after(rw.stop)
+  const tools = [{type:'function',function:{name:'probe_echo',parameters:{type:'object',properties:{step:{type:'integer'}},required:['step']}}}]
+  const messages = [{role:'user',content:'Use the three client probes once each, then finish'}]
+  const executed = []
+  for (let step=0;step<4;step++) {
+    const response = await rw.ask({tools,messages},'replay-session')
+    assert.equal(response.status,200,await response.clone().text())
+    const message = (await response.json()).choices[0].message
+    if (step === 3) { assert.equal(message.content,'REPLAY-OK'); assert.ok(!message.tool_calls?.length); break }
+    assert.equal(message.tool_calls.length,1)
+    const call = message.tool_calls[0]
+    assert.equal(call.function.name,'probe_echo')
+    assert.equal(JSON.parse(call.function.arguments).step,step)
+    assert.equal(call.id,'probe-'+step)
+    assert.ok(!executed.includes(call.id),'a client tool was replayed')
+    executed.push(call.id)
+    messages.push(message,{role:'tool',tool_call_id:call.id,content:'result-'+step})
+  }
+  assert.deepEqual(executed,['probe-0','probe-1','probe-2'])
+  const requests = readFileSync(audit,'utf8').trim().split('\n').map(JSON.parse)
+  assert.equal(requests.filter(r=>r.method==='turn/start').length,4,'unexpected hidden retry')
+  const histories = requests.filter(r=>r.method==='thread/inject_items')
+  assert.deepEqual(histories.map(r=>r.params.items.filter(i=>i.type==='function_call_output').length),[1,2,3])
 })
 
 for (const mode of ['empty', 'partial', 'tool-activity', 'late-tool', 'late-text', 'unclean-exit']) test(`Codex completed without a final answer: ${mode}`, async t => {

@@ -487,10 +487,11 @@ fn attempt(body: &Value, model: &str, sid: &str, exact: bool, seconds: Option<u6
         "web_search": "disabled",
         "mcp_servers": {}
     });
-    if matches!(model, "gpt-6.1-terra" | "gpt-6.2-sol")
-        && tools.as_array().is_some_and(|tools| !tools.is_empty())
-    {
-        // Client tool results are replayed as direct calls, not as a suspended Code Mode exec.
+    if tools.as_array().is_some_and(|tools| !tools.is_empty()) {
+        // This transport replays client tool results as direct function calls in a
+        // fresh ephemeral thread. A suspended Code Mode exec cannot be resumed by
+        // that history format. Enforce the transport contract for every model,
+        // including newly advertised models; a per-model allowlist is incomplete.
         config["features.code_mode"] = json!({
             "enabled": false,
             "direct_only_tool_namespaces": ["functions"]
