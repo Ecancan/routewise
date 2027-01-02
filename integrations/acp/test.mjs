@@ -12,12 +12,85 @@ import { test } from 'node:test'
 const direct = 'custom/vendor/chat/model'
 const profile = 'auto-research'
 
+test('long ACP retries denied admission without replaying the shell', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  Object.assign(state,{failChatAt:2, failChatStatus:429, admission:true, deadline:10000})
+  state.respond = (_,n) => ({choices:[{message:n===1 ? {tool_calls:[{id:'one',type:'function',function:{name:'shell',arguments:'{"command":"printf x >> counter"}'}}]} : {content:'done'}}]})
+  assert.equal((await prompt(sessionId,'record')).result?.stopReason,'end_turn')
+  assert.equal(state.chats.length,3)
+  assert.deepEqual(state.chats[1],state.chats[2])
+  assert.equal(await readFile(join(dir,'counter'),'utf8'),'x')
+})
+
+test('long ACP stages 64 ordered pieces across a 502 and limits wire history', async t => {
+  const {state,start,prompt,dir} = await fixture(t)
+  const {sessionId} = (await start()).result
+  const part = 'abcdef'.repeat(3000)
+  const pieces = Array.from({length:64},(_,i)=>`${i}:${part}`)
+  state.deadline = 15000
+  state.failChatAt = 5
+  let i=0
+  state.respond = () => {
+    if (i===pieces.length) return {choices:[{message:{content:'finished'}}]}
+    const args={path:'big.txt',part:i,more:i<63,content:pieces[i]}
+    return {choices:[{message:{tool_calls:[{id:`p${i++}`,type:'function',function:{name:'write_file',arguments:JSON.stringify(args)}}]}}]}
+  }
+  assert.match((await prompt(sessionId,'build large file')).error.message,/502/)
+  assert.match(state.chats[1].messages.at(-1).content,/ACP checkpoint: next part 1/)
+  await assert.rejects(readFile(join(dir,'big.txt')),{code:'ENOENT'})
+  const r = await prompt(sessionId,'continue')
+  assert.equal(r.result?.stopReason,'end_turn')
+  assert.equal(i,64)
+  assert.ok(Math.max(...state.chats.map(c=>Buffer.byteLength(JSON.stringify(c))))<200000)
+  assert.equal((await readFile(join(dir,'big.txt'),'utf8'))===pieces.join(''),true)
+})
+
+test('long ACP shrinks bulk on admission refusal without losing call IDs', async t => {
+  const {state,start,prompt} = await fixture(t)
+  const {sessionId} = (await start()).result
+  Object.assign(state,{failChatAt:4,failChatStatus:429,admission:true,deadline:10000})
+  state.respond = (_,n) => ({choices:[{message:n<=3 ? {tool_calls:[{id:`w${n}`,type:'function',function:{name:'write_file',arguments:JSON.stringify({path:`file${n}`,content:'a'.repeat(14000)})}}]} : {content:'done'}}]})
+  assert.equal((await prompt(sessionId,'build')).result.stopReason,'end_turn')
+  const [before,after] = state.chats.slice(-2)
+  assert.ok(JSON.stringify(after).length < JSON.stringify(before).length-25000)
+  assert.deepEqual(after.messages.filter(m=>m.role==='tool').map(m=>m.tool_call_id),['w1','w2','w3'])
+})
+
+test('progress guard continues past 512 distinct rounds with bounded paired history', async t => {
+  const {state,start,prompt} = await fixture(t)
+  const {sessionId} = (await start()).result
+  state.deadline=60000
+  await writeFile(join(state.dir,'many.txt'),Array.from({length:520},(_,i)=>String(i)).join('\n'))
+  state.respond = (_,n) => ({choices:[{message:n>520 ? {content:'finished'} : {tool_calls:[{id:`l${n}`,type:'function',function:{name:'read_file',arguments:JSON.stringify({path:'many.txt',offset:n,limit:1})}}]}}]})
+  const reply=await prompt(sessionId,'inspect paths')
+  assert.equal(reply.updates.at(-1).update.content.text,'finished')
+  assert.equal(reply.updates.filter(x=>x.update.status==='completed').length,520)
+  assert.equal(state.chats.length,521)
+  const m=state.chats.at(-1).messages
+  assert.ok(m.length<180)
+  assert.equal(m.find(x=>x.role==='user').content,'inspect paths')
+  assert.equal(m.at(-1).tool_call_id,'l520')
+  assert.deepEqual(m.flatMap(x=>x.tool_calls?.map(c=>c.id)??[]),m.filter(x=>x.role==='tool').map(x=>x.tool_call_id))
+})
+
+test('progress guard pauses repeated identical calls without reporting completion', async t => {
+  const {state,start,prompt} = await fixture(t)
+  const {sessionId} = (await start()).result
+  state.respond=(_,n)=>({choices:[{message:n>10?{content:'not expected'}:{tool_calls:[{id:`r${n}`,type:'function',function:{name:'list',arguments:'{}'}}]}}]})
+  const r=await prompt(sessionId,'inspect')
+  assert.equal(r.result?.stopReason,'max_turn_requests')
+  assert.ok(state.chats.length<10)
+  state.respond=null
+  assert.equal((await prompt(sessionId,'resume')).result.stopReason,'end_turn')
+})
+
 async function fixture(t, env = {}, tokenFile = false) {
   const dir = await mkdtemp(fileURLToPath(new URL('.stdio-', import.meta.url)))
   t.after(() => rm(dir, {recursive:true, force:true}))
   const file = join(dir, 'bearer')
   const initial = randomUUID()
-  const state = {ids:['auto', direct, profile], bearer:initial, calls:[], chats:[],
+  const state = {dir,ids:['auto', direct, profile], bearer:initial, calls:[], chats:[],
     policy:{enabled:true,tools:{enabled:true,allowed:[],blocked:[]}}, respond:null}
   const server = createServer(async (req,res) => {
     state.calls.push(req.url)
@@ -41,6 +114,7 @@ async function fixture(t, env = {}, tokenFile = false) {
       state.chats.push({...chat, sessionId:req.headers['x-routewise-session']})
       if (state.failChatAt === state.chats.length) {
         res.statusCode = state.failChatStatus ?? 502
+        if (state.admission) return res.end(JSON.stringify({error:{message:'Inference admission denied'}}))
         return res.end(JSON.stringify({error:'fixture upstream detail must stay private'}))
       }
       const reply = state.respond ? state.respond(chat, state.chats.length) : {choices:[{message:{content:'fixture reply'}}]}
@@ -68,7 +142,7 @@ async function fixture(t, env = {}, tokenFile = false) {
     const updates = []
     let timer
     try {
-      const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(Error(`ACP response timed out: ${method}`)), 3000) })
+      const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(Error(`ACP response timed out: ${method}`)), state.deadline ?? 3000) })
       for (;;) {
         const {value,done} = await Promise.race([lines.next(), deadline])
         assert.equal(done,false,`adapter exited before ${method} response`)
@@ -112,6 +186,7 @@ test('ACP supplies the local session environment on every turn without leaking a
     assert.ok(message.content.includes(`Platform: ${process.platform}`))
     assert.match(message.content, /tools execute.*adapter.*not.*inference server/i)
     assert.match(message.content, /skills_list.*skill_view/)
+    assert.match(message.content, /small, independent edits.*one tool call at a time/i)
     assert.equal(state.chats[index].messages.filter(m => m.role === 'system').length, 1)
   }
 })
@@ -173,6 +248,7 @@ test('only HTTP 401 requests ACP authentication, not forbidden, quota or upstrea
     assert.equal(response.error.code, status === 401 ? -32000 : -32603)
     assert.match(response.error.message, new RegExp(`HTTP ${status}`))
     assert.doesNotMatch(response.error.message, /fixture upstream detail/)
+    if (status >= 500) assert.doesNotMatch(response.error.message, /check access/i)
   }
 })
 

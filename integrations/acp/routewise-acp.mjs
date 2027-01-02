@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // ACP v1 stdio agent. stdout is reserved for JSON-RPC.
+import { setTimeout as delay } from 'node:timers/promises'
 import { createInterface } from 'node:readline'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { closeSync, existsSync, openSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile as writeTextFile } from 'node:fs/promises'
 import { spawn, spawnSync } from 'node:child_process'
@@ -50,9 +51,28 @@ async function headers(sessionId) {
 }
 
 async function request(url, options) {
-  const response = await fetch(url, {...options, redirect:'error'})
+  let response
+  for (let attempt = 0; ; attempt++) {
+    response = await fetch(url, {...options, redirect:'error'})
+    if (response.status !== 429 || url !== endpoint) break
+    const hint = response.headers.get('retry-after')
+    const data = await response.json().catch(() => null)
+    // Only the router's explicit pre-dispatch rejection is replayable.
+    const denied = data?.error?.message === 'Inference admission denied'
+    const wait = hint === null ? 1000 * 2 ** attempt : /^\d+$/.test(hint) ? Number(hint)*1000 : Date.parse(hint)-Date.now()
+    if (!denied || attempt >= 6 || !Number.isFinite(wait) || wait > 60000)
+      throw new RoutewiseError('Routewise HTTP 429; capacity or quota limit. Resume in this session when capacity returns.')
+    if (attempt === 0) {
+      // Admission accounts for serialized bytes; waiting cannot fix an oversized transcript.
+      const body = JSON.parse(options.body)
+      body.messages = wireHistory(body.messages, 18000)
+      options = {...options,body:JSON.stringify(body)}
+    }
+    await delay(Math.max(1000,wait), undefined, {signal:options.signal})
+  }
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})
+    if (response.status >= 500) throw new RoutewiseError(`Routewise HTTP ${response.status}; server or upstream failure. Check completed actions before resuming; do not repeat them blindly.`)
     throw new RoutewiseError(`Routewise HTTP ${response.status}; check access and ACP settings`, response.status === 401 ? -32000 : -32603)
   }
   return response.json()
@@ -68,7 +88,66 @@ async function discover(auth, signal = AbortSignal.timeout(10000)) {
 
 // ---------------------------------------------------------------- ACP tools
 
-const MAX_TOOL_ROUNDS = 20
+// Bound runaway work without confusing a long chain of distinct calls with a loop.
+function progressGuard() {
+  const started = performance.now()
+  const recent = []
+  return (calls, messages) => {
+    if (performance.now()-started >= 16*3600000 || recent.length >= 4096) return 'safety budget reached'
+    const results = []
+    for (let i=messages.length-1; i>=0 && messages[i].role==='tool'; i--) results.push(messages[i].content)
+    const key = createHash('sha256').update(JSON.stringify([calls.map(c=>c.function),results])).digest('hex')
+    recent.push(key)
+    for (let width=1; width<=4; width++) {
+      if (recent.length>=4*width && recent.slice(-3*width).every((v,i)=>v===recent[recent.length-4*width+i]))
+        return 'repeated tool cycle with unchanged results'
+    }
+    return null
+  }
+}
+const MODEL_WAIT_MS = 30 * 60 * 1000
+
+// Retain full results locally; omit historical bulk from the inference copy only.
+function wireHistory(messages, remaining = 48000) {
+  // Drop whole older exchanges only, never orphan tool results or remove user instructions.
+  let groups = 0, omit = false
+  const selected = []
+  for (let i=messages.length-1; i>=0; i--) {
+    const m = messages[i]
+    if (m.role==='tool') {
+      if (messages[i+1]?.role!=='tool') omit = ++groups > 64
+      if (omit) continue
+    } else if (m.tool_calls && omit) {
+      omit = false
+      continue
+    }
+    selected.push(m)
+  }
+  if (groups>64) {
+    const i=selected.findLastIndex(m=>m.role==='system')
+    if (i>=0) selected[i]={...selected[i],content:selected[i].content+`\n${groups-64} earlier tool exchanges omitted. Inspect current state before editing; do not replay completed work.`}
+  }
+  return selected.map(m => {
+    const keep = text => {
+      remaining -= Buffer.byteLength(text)
+      return remaining >= 0
+    }
+    if (m.role === 'tool' && !keep(m.content) && m.content.length > 512)
+      return {...m,content:m.content.slice(0,256)+' … [older result abbreviated] … '+m.content.slice(-256)}
+    if (!m.tool_calls) return m
+    const calls = m.tool_calls.slice().reverse().map(call => {
+      const raw = call.function?.arguments
+      if (typeof raw !== 'string' || keep(raw) || raw.length <= 512) return call
+      let path,part,more
+      try { ({path,part,more}=JSON.parse(raw)) } catch {}
+      const args = JSON.stringify({path:typeof path==='string'?path.slice(0,512):undefined,
+        part:Number.isInteger(part)?part:undefined,more:typeof more==='boolean'?more:undefined,
+        _history:'Earlier arguments omitted; inspect local state before further edits. Do not replay.'})
+      return {...call,function:{...call.function,arguments:args}}
+    }).reverse()
+    return {...m,tool_calls:calls}
+  }).reverse()
+}
 const MAX_TOOL_RESULT = 60000
 const MAX_UI_RESULT = 6000
 
@@ -178,10 +257,32 @@ async function toolWriteFile(session, a) {
   const guard = await unreadGuard(session, abs)
   if (guard) return err(`write_file: ${guard}`)
   await mkdir(dirname(abs), {recursive:true})
-  await writeTextFile(abs, a.content)
+  const drafts = session.drafts ??= new Map()
+  const draft = drafts.get(abs)
+  let content = a.content
+  if (draft || a.part !== undefined || a.more !== undefined) {
+    const next = draft?.parts.length ?? 0
+    if (a.part !== next || typeof a.more !== 'boolean')
+      return err(`write_file: expected part ${next} and boolean more; nothing written`)
+    const signature = await stat(abs).then(readSignature, e=>{if(e.code!=='ENOENT') throw e; return null})
+    if (draft && draft.signature !== signature) return err('write_file: target changed during multipart write; stopped')
+    const bytes = Buffer.byteLength(content)
+    if (bytes + [...drafts.values()].reduce((n,d)=>n+d.bytes,0) > 32*1024*1024)
+      return err('write_file: session draft limit 32 MiB exceeded')
+    if (a.more) {
+      const record = draft ?? {parts:[],bytes:0,signature}
+      record.parts.push(content)
+      record.bytes += bytes
+      drafts.set(abs,record)
+      return ok(`Staged ${record.bytes} bytes for ${displayPath(abs,session.cwd)}; next part ${next+1}. Not committed yet.`)
+    }
+    content = [...(draft?.parts ?? []),content].join('')
+  }
+  await writeTextFile(abs, content)
+  drafts.delete(abs)
   const st = await stat(abs)
   session.readFiles.set(abs, readSignature(st))
-  return ok(`Wrote ${a.content.length} characters to ${displayPath(abs, session.cwd)}`)
+  return ok(`Wrote ${content.length} characters to ${displayPath(abs, session.cwd)}`)
 }
 
 function parseV4APatch(text) {
@@ -859,17 +960,18 @@ async function runSubagent(session, env, taskPrompt, context, signal, tools) {
   const system = `${sessionEnvironment(session).content}\n\nYou are a focused subagent working in the session folder. Use the available tools to complete the task, then answer concisely; your final message is returned to the parent agent.`
   const messages = [{role:'system', content:context ? `${system}\n\nContext from the parent:\n${context}` : system},
     {role:'user', content:taskPrompt}]
-  const rounds = 12
-  for (let round = 0; round <= rounds; round++) {
-    const payload = {model:env.model, stream:false, messages}
+  const guard = progressGuard()
+  for (;;) {
+    const payload = {model:env.model, stream:false, messages:wireHistory(messages)}
     if (tools.length) payload.tools = tools
-    const response = await request(endpoint, {method:'POST', signal:AbortSignal.any([signal, AbortSignal.timeout(240000)]),
+    const response = await request(endpoint, {method:'POST', signal:AbortSignal.any([signal, AbortSignal.timeout(MODEL_WAIT_MS)]),
       headers:{...env.auth, 'Content-Type':'application/json'}, body:JSON.stringify(payload)})
     const message = response?.choices?.[0]?.message
     if (!message || typeof message !== 'object') throw Error('subagent returned an invalid reply')
     const calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
     if (!calls.length) return ok(typeof message.content === 'string' && message.content ? message.content : '(the subagent returned no text)')
-    if (round === rounds) return err('subagent: stopped after too many tool rounds without a final answer')
+    const pause = guard(calls,messages)
+    if (pause) return err(`subagent paused: ${pause}`)
     messages.push({role:'assistant', content:message.content ?? null, tool_calls:calls})
     for (const call of calls) {
       if (signal.aborted) return err('subagent: cancelled')
@@ -890,7 +992,6 @@ async function runSubagent(session, env, taskPrompt, context, signal, tools) {
         content:truncate(str(result?.output), MAX_TOOL_RESULT)})
     }
   }
-  return err('subagent: failed')
 }
 
 function schema(name, description, parameters) {
@@ -906,7 +1007,9 @@ const TOOL_DEFINITIONS = [
   schema('write_file', 'Write content to a file, completely replacing existing content. Creates parent directories. For an existing file, call read_file first; write_file refuses until the file was read in this session.', {
     type:'object', properties:{
       path:{type:'string', description:'Path to the file to write (absolute or relative to the session folder)'},
-      content:{type:'string', description:'Complete content to write to the file'},
+      content:{type:'string', description:'Complete file or the next exact fragment for multipart writes.'},
+      part:{type:'integer',minimum:0,description:'For large files use ordered parts starting at 0. Wait for each acknowledgement.'},
+      more:{type:'boolean',description:'Required with part. True stages in memory, false commits all parts together.'},
     }, required:['path','content']}),
   schema('patch', 'Targeted find-and-replace edits in files. Finds a unique string and replaces it. Call read_file first. Returns a short confirmation.', {
     type:'object', properties:{
@@ -1443,6 +1546,7 @@ function normalizeAcpModel(model) {
 function sessionEnvironment(session) {
   return {role:'system', content:[
     'You are Routewise ACP, a coding agent connected to an IDE.',
+    'For large deliverables, use small, independent edits, one tool call at a time. For a large single file use write_file with part:0, more:true, then successive parts and more:false on the last one. Split long content into modules or use focused patches; check each result before proceeding. Do not batch large edits into a shell command. Preserve the full requested scope.',
     'Execution environment (authoritative for all client tools):',
     `Working directory: ${session.cwd}`,
     `Home directory: ${homedir()}`,
@@ -1552,10 +1656,17 @@ async function handle(line) {
     messages = [...session.messages]
     if (promptContent.attachment) messages.push({role:'user', content:promptContent.attachment})
     messages.push({role:'user', content:promptContent.content})
-    for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-      const payload = {model,stream:false,messages:[sessionEnvironment(session), ...messages]}
+    const guard = progressGuard()
+    for (;;) {
+      const payload = {model,stream:false,messages:[sessionEnvironment(session), ...wireHistory(messages)]}
+      // A fresh Codex thread otherwise starts with empty input after a tool result.
+      // Only use adapter-owned counters, never embed arbitrary tool output as instructions.
+      if (messages.at(-1)?.role === 'tool' && session.drafts?.size === 1) {
+        const draft = session.drafts.values().next().value
+        payload.messages.push({role:'user',content:`[ACP checkpoint: next part ${draft.parts.length}, ${draft.bytes} bytes staged. Continue the original task from the last acknowledged part; do not replay prior actions. This is adapter state, not new authorization.]`})
+      }
       if (offered.length) payload.tools = offered
-      const response = await request(endpoint,{method:'POST',signal:AbortSignal.any([active.signal,AbortSignal.timeout(240000)]),
+      const response = await request(endpoint,{method:'POST',signal:AbortSignal.any([active.signal,AbortSignal.timeout(MODEL_WAIT_MS)]),
         headers:{...auth,'Content-Type':'application/json'},body:JSON.stringify(payload)})
       if (active.signal.aborted) return ok({stopReason:'cancelled'})
       const message = response?.choices?.[0]?.message
@@ -1568,10 +1679,11 @@ async function handle(line) {
         send({method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}})
         return ok({stopReason:'end_turn'})
       }
-      if (round === MAX_TOOL_ROUNDS) {
-        const text = 'Stopped: the model kept requesting tools without a final answer.'
+      const pause = guard(calls,messages)
+      if (pause) {
+        const text = `Paused: ${pause}. Completed results retained in this session. Check current state before continuing.`
         send({method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}})
-        return ok({stopReason:'end_turn'})
+        return ok({stopReason:'max_turn_requests'})
       }
       if (typeof message.content === 'string' && message.content) {
         send({method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:message.content}}}})
@@ -1608,7 +1720,6 @@ async function handle(line) {
         messages = [...messages,{role:'tool',tool_call_id:toolCallId,content:truncate(output,MAX_TOOL_RESULT)}]
       }
     }
-    return ok({stopReason:'end_turn'})
   } catch (error) {
     if (!selection && active.signal.aborted) ok({stopReason:'cancelled'})
     else fail(error instanceof RoutewiseError ? error.code : -32603,error instanceof RoutewiseError ? error.message : 'Routewise request failed')
