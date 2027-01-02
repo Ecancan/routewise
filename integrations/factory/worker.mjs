@@ -75,21 +75,25 @@ export function request(buf) {
   need(plain(r) && is(slug, r.project) && is(oid, r.revision), 'invalid request');
   const bound = Object.hasOwn(r, 'repository_binding') ? ' repository_binding' : '';
   const b = r.repository_binding;
+  const authorizedStage = r.stage === "publish" || r.stage === "preflight";
+  const needsToken = authorizedStage && b?.connection === "routewise-github-app";
+  const credential = needsToken ? " publisher_token" : "";
+  if (needsToken) need(is(/^ghs_[a-zA-Z0-9_.-]{20,4096}$/, r.publisher_token), "invalid publisher credential");
   if (bound) need(fields(b, 'branch connection repository repository_id test_policy') &&
     is(slug, b.connection) && is(imageId, b.test_policy) && Number.isSafeInteger(b.repository_id) && b.repository_id > 0,
     'invalid repository binding');
   if (r.stage === 'preflight') {
-    need(bound && [1, 2].includes(r.version) && fields(r, 'project repository_binding revision stage version'), 'invalid preflight');
+    need(bound && [1, 2].includes(r.version) && fields(r, `project${credential} repository_binding revision stage version`), 'invalid preflight');
     return r;
   }
   need(is(wireId, r.job_id) && ['work', 'publish'].includes(r.stage) && range(r.attempt, 1, 4), 'invalid request');
   const task = () => typeof r.task === 'string' && !!r.task.trim() && Buffer.byteLength(r.task) <= 32768;
   if (r.version === 1) {
-    need(fields(r, `attempt job_id project${bound} revision stage task version`) && task(), 'invalid request');
+    need(fields(r, `attempt job_id project${credential}${bound} revision stage task version`) && task(), 'invalid request');
   } else {
     need(r.version === 2 && is(oid, r.checkpoint) && r.checkpoint !== '0'.repeat(40), 'invalid checkpoint');
     if (r.stage === 'publish') {
-      need(fields(r, `attempt checkpoint job_id project${bound} revision stage version`), 'invalid publish request');
+      need(fields(r, `attempt checkpoint job_id project${credential}${bound} revision stage version`), 'invalid publish request');
     } else {
       need(fields(r, `attempt checkpoint job_id project${bound} revision role stage target target_attempt task version`) && task() &&
         ['plan', 'edit', 'fix', 'review'].includes(r.role) && range(r.target_attempt, 1, 3) &&
@@ -366,7 +370,7 @@ export class Factory {
       ...(r.repository_binding ? { connection: p.connection, repository_id: p.repository_id } : {}) });
     return reply('ready');
   }
-  channel(_repo, m) { return github(m); }
+  channel(_repo, m, token) { return github(m, token); }
   publish(r) {
     let lock;
     let release = false;
@@ -399,7 +403,7 @@ export class Factory {
       external = fs.existsSync(lock) || fs.existsSync(path.join(dir, 'publish-intent.json'));
       fs.mkdirSync(lock, { mode: 0o700 });
       release = true;
-      const c = this.channel(repo, m);
+      const c = this.channel(repo, m, r.publisher_token);
       const existing = () => c.lookup(m);
       const confirmed = (pr, head) => pr?.commit === m.commit && head === m.commit &&
         validPR(m.repo, pr.pr_url) ? { outcome: 'published', commit_sha: m.commit, pr_url: pr.pr_url } : 'publication_unknown';
@@ -441,13 +445,17 @@ function validPR(repo, url) {
   return typeof url === 'string' && url.startsWith(prefix) && is(/^[1-9][0-9]{0,14}$/, url.slice(prefix.length));
 }
 
-function github(m) {
-  const tokenPath = path.join(policyRoot, 'credentials', m.connection ?? m.project);
-  const st = fs.lstatSync(tokenPath);
-  need(fs.realpathSync(tokenPath) === tokenPath && st.isFile() && st.uid === 0 &&
-    (st.mode & 0o027) === 0, 'publisher credential is not private');
-  const token = text(readRegular(tokenPath, 1024));
-  need(is(/^(?:github_pat_|ghs_)[a-zA-Z0-9_]+$/, token), 'missing repo-scoped publisher credential');
+function github(m, issued) {
+  let token = issued;
+  if (m.connection !== 'routewise-github-app') {
+    need(issued === undefined, 'unexpected publisher credential');
+    const tokenPath = path.join(policyRoot, 'credentials', m.connection ?? m.project);
+    const st = fs.lstatSync(tokenPath);
+    need(fs.realpathSync(tokenPath) === tokenPath && st.isFile() && st.uid === 0 &&
+      (st.mode & 0o027) === 0, 'publisher credential is not private');
+    token = text(readRegular(tokenPath, 1024));
+  }
+  need(is(/^(?:github_pat_|ghs_)[a-zA-Z0-9_.-]{20,4096}$/, token), 'missing repo-scoped publisher credential');
   const env = { ...gitEnv, GH_TOKEN: token, GH_CONFIG_DIR: '/nonexistent', GH_PROMPT_DISABLED: '1',
     GH_HOST: 'github.com', GIT_CONFIG_COUNT: '4',
     GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
@@ -531,7 +539,7 @@ function preflight(factory, r) {
     'ls-remote', '--exit-code', '--refs', p.mirror, ref], { env: gitEnv, ms: 3000 });
   need(text(success(local)) === `${p.revision}\t${ref}`, 'mirror revision mismatch');
   const channel = github({ project: r.project, connection: p.connection, repository_id: p.repository_id,
-    repo: p.repo, base: p.base, ref: 'refs/heads/factory/preflight' });
+    repo: p.repo, base: p.base, ref: 'refs/heads/factory/preflight' }, r.publisher_token);
   need(channel.base() === p.revision, 'publisher base mismatch');
   return 'preflight_ready';
 }

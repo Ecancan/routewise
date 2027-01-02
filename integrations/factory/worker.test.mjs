@@ -247,3 +247,16 @@ test('v2 partial editor failure discards scratch and cannot retry or invoke the 
     attempt:1,checkpoint:r.revision}),'not_published');
   assert.equal(f.creates+f.pushes,0);
 });
+
+test('GitHub App credential is accepted only for publisher and preflight', () => {
+  const binding = { branch: 'main', connection: 'routewise-github-app', repository: 'example/demo', repository_id: 17, test_policy: 'a'.repeat(64) };
+  const base = { version: 1, project: 'demo', revision: 'b'.repeat(40), repository_binding: binding };
+  const job = { ...base, job_id: 'e25c8c44a50f4d4391da838530593508', attempt: 1, task: 'test' };
+  const token = ['ghs', 'A'.repeat(40)].join('_');
+  const parse = r => request(Buffer.from(JSON.stringify(r)));
+  assert.throws(() => parse({ ...job, stage: 'work', publisher_token: token }));
+  assert.throws(() => parse({ ...job, stage: 'publish' }));
+  assert.equal(parse({ ...job, stage: 'publish', publisher_token: token }).publisher_token, token);
+  assert.equal(parse({ ...base, stage: 'preflight', publisher_token: token }).publisher_token, token);
+  assert.throws(() => parse({ ...job, stage: 'publish', publisher_token: token, repository_binding: { ...binding, connection: 'other' } }));
+});

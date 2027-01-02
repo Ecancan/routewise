@@ -39,6 +39,18 @@ fn send(sink: &Sink, result: Result<(u16, Value), Fault>) {
 }
 
 pub(super) fn handle_policy(app: &App, req: &Req, sink: &Sink, tail: &str, registry: bool) {
+    if registry && req.route() == factory::github_app::RETURN && req.method == "GET" {
+        if !management::local_request(app, req) { return sink.error(403, "Dashboard origin required"); }
+        let query = req.query();
+        let unique = |key| query.get(key).filter(|v| v.len() == 1).map(|v| v[0].as_str());
+        let location = match (unique("code"), unique("state")) {
+            (Some(code), Some(state)) if factory::github_app::valid_code(code) && factory::lower_hex(state, 64) =>
+                format!("/dashboard#/orchestration?factory=github&code={code}&state={state}"),
+            _ => "/dashboard#/orchestration?factory=github".into(),
+        };
+        return sink.send(303, vec![("Location".into(), location), ("Cache-Control".into(), "no-store".into()),
+            ("Referrer-Policy".into(), "no-referrer".into())], vec![]);
+    }
     send(sink, policy_reply(app, req, tail, registry));
 }
 
@@ -77,6 +89,15 @@ fn policy_reply(app: &App, req: &Req, tail: &str, registry: bool) -> Result<(u16
     match (registry, req.method.as_str(), tail) {
         (false, "GET", "") => engine.policies(),
         (true, "GET", "") => engine.admin_projects(),
+        (true, "POST", "/github/start") => {
+            let origin = req.header("Origin");
+            if !management::allowed_host_request(app, req) { return Err(Fault(403, "Use the HTTPS dashboard to connect GitHub")); }
+            engine.github_start(origin, &management::session_cookie(req).ok_or(unauth)?)
+        }
+        (true, "POST", "/github/finish") => {
+            let input = serde_json::from_slice(&req.body).map_err(|_| Fault(400, "Invalid GitHub callback"))?;
+            engine.github_finish(&management::session_cookie(req).ok_or(unauth)?, input)
+        }
         (true, "POST", "") => {
             let input: factory::registry::Registration = serde_json::from_slice(&req.body)
                 .map_err(|_| {

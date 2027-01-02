@@ -118,18 +118,30 @@ pub(super) fn run(
     stage: &str,
     attempt: u32,
     deadline: Instant,
+    token: Option<&str>,
     cancelled: impl FnMut() -> ResultOf<bool>,
 ) -> ResultCode {
-    let input = job.bind(json!({"version":1,"job_id":job.id,"project":job.project,
+    let mut input = job.bind(json!({"version":1,"job_id":job.id,"project":job.project,
         "revision":job.pin.revision,"task":job.task,"stage":stage,"attempt":attempt}));
+    if let Some(token) = token {
+        input["publisher_token"] = json!(token);
+    }
     invoke(&job.pin.worker, &input, deadline, None, cancelled, |out| {
         parse(out, job)
     })
 }
 
-pub(super) fn preflight(pin: &Project, project: &str, binding: &super::registry::Binding) -> bool {
-    let input = json!({"version":if pin.role_targets.is_some() { 2 } else { 1 }, "stage":"preflight",
+pub(super) fn preflight(
+    pin: &Project,
+    project: &str,
+    binding: &super::registry::Binding,
+    token: Option<&str>,
+) -> bool {
+    let mut input = json!({"version":if pin.role_targets.is_some() { 2 } else { 1 }, "stage":"preflight",
         "project":project, "revision":pin.revision, "repository_binding":binding});
+    if let Some(token) = token {
+        input["publisher_token"] = json!(token);
+    }
     matches!(
         invoke(
             &pin.worker,
