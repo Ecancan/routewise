@@ -1,0 +1,5 @@
+# Native Codex images for remote WhatsApp
+
+Install this directory as `routewise-images` in the Hermes plugins directory, enable with `hermes plugins enable routewise-images`, then restart an idle gateway. Requires `llm_request` middleware and `transform_llm_output`, the Routewise provider at `ROUTEWISE_STATUS_URL` (HTTPS origin) plus `/v1`, and the matching managed `ROUTEWISE_REMOTE_API_KEY`. Disable the plugin to revert. Do not combine with another progress scope or output rewrite.
+
+For each WhatsApp completion the plugin opts in with `X-Routewise-Images: png` and a fresh progress nonce. Only a successful native Codex final turn can attach its last completed PNG (10 MiB maximum). The marker triggers one authenticated `GET /v1/worker/live?session=…` with the same progress nonce and `Accept: image/png` within the progress lifetime. No path parameter, public URL or image data in the chat history. Hermes caches the bytes locally for its existing media policy and adapter. A download does not prove handset receipt.
