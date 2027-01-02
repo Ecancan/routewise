@@ -21,9 +21,11 @@ pub struct Registry(Mutex<HashMap<Key, Arc<Request>>>);
 
 pub struct Request {
     session: String,
+    images: bool,
     state: Mutex<State>,
 }
 struct State {
+    image: Option<std::fs::File>,
     until: Instant,
     done: bool,
     events: VecDeque<Value>,
@@ -99,8 +101,10 @@ impl Registry {
             return Err((429, "Progress capacity reached"));
         }
         let request = Arc::new(Request {
+            images: req.header("x-routewise-images") == "png",
             session: session.into(),
             state: Mutex::new(State {
+                image: None,
                 until: now + ACTIVE_TTL,
                 done: false,
                 events: VecDeque::new(),
@@ -150,6 +154,22 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
     let Some(request) = request.filter(|r| Some(r.session.as_str()) == session) else {
         return sink.error(404, "Progress scope not found");
     };
+    if req.route() == "/v1/worker/image" {
+        let mut state = request.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.until > Instant::now() {
+            if let Some(file) = state.image.take() {
+                drop(state);
+                if let Some(bytes) = image::read(file) {
+                    return sink.send(200, vec![
+                        ("Content-Type".into(), "image/png".into()),
+                        ("Cache-Control".into(), "no-store".into()),
+                        ("X-Content-Type-Options".into(), "nosniff".into()),
+                    ], bytes);
+                }
+            }
+        }
+        return sink.error(404, "Image unavailable");
+    }
     let after = req
         .q1("after")
         .and_then(|s| s.parse::<u64>().ok())
@@ -175,6 +195,8 @@ pub fn get(app: &App, req: &Req, sink: &Sink) {
     drop(state);
     sink.send_json(200, &page);
 }
+
+pub(crate) mod image;
 
 /// Input is the allowlisted lifecycle projection, never a worker payload.
 pub fn emit(source: &str, kind: &str, detail: &Value, seq: impl FnOnce() -> u64) {

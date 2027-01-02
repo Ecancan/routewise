@@ -171,6 +171,62 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"vm-report","session_
   return { ask, models, client, session, token, stop, logs: () => logs, origin: `http://127.0.0.1:${port}`, env: full, activity, account: async () => session, workerRuns: () => readFileSync(runs, 'utf8'), workerPreflights: () => readFileSync(preflights, 'utf8') }
 }
 
+test('native Codex PNG is opt-in, scoped and single use', async t => {
+  const bin = mkdtempSync(join(tmpdir(), 'rw-png-'))
+  t.after(() => rmSync(bin, { recursive: true, force: true }))
+  const dir = join(bin, 'generated_images', 'thread')
+  mkdirSync(dir, { recursive: true })
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  writeFileSync(join(dir, 'img.png'), png)
+  writeFileSync(join(bin, 'codex'), `#!${process.execPath}
+    if (process.argv[2] === 'login') { console.log('Logged in'); process.exit(0) }
+    const send = event => console.log(JSON.stringify(event))
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {id,method} = JSON.parse(line)
+      if (!id) return
+      const results = {'account/read':{account:{type:'chatgpt'}},'thread/start':{thread:{id:'thread'},model:'gpt-test'},'turn/start':{turn:{id:'turn'}}}
+      send({id,result:results[method] || {}})
+      if (method !== 'turn/start') return
+      const mode = require('node:fs').readFileSync(process.env.CODEX_HOME+'/mode','utf8')
+      const savedPath = process.env.CODEX_HOME+'/generated_images/thread/img.png'
+      const item = {type:'imageGeneration',status:mode==='failed'?'failed':'completed',savedPath}
+      const items = [{type:'agentMessage',phase:'final_answer',text:'Done'}]
+      if (mode==='terminal') items.push(item)
+      if (mode!=='text' && mode!=='terminal') send({method:'item/completed',params:{turnId:mode==='foreign'?'other':'turn',item}})
+      send({method:'turn/completed',params:{turn:{id:'turn',status:'completed',items}}})
+    })
+  `, {mode:0o700})
+  const rw = await boot({route:{provider:'openai-codex',model:'gpt-test'},env:{PATH:bin,CODEX_HOME:bin}})
+  t.after(rw.stop)
+  const other = await managedKey(rw.origin, rw.session, {label:'Second'})
+  for (const [i,mode] of ['native','text','foreign','failed','disabled','terminal'].entries()) {
+    writeFileSync(join(bin,'mode'),mode)
+    const nonce = String(i).repeat(64)
+    const headers = {authorization:`Bearer ${rw.token}`, 'x-routewise-progress':nonce, 'x-routewise-session':'same', 'content-type':'application/json'}
+    if (mode !== 'disabled') headers['x-routewise-images'] = 'png'
+    const res = await fetch(rw.origin+'/v1/chat/completions',{method:'POST',headers,
+      body:JSON.stringify({model:'auto',messages:[{role:'user',content:mode}]})})
+    assert.equal(res.status,200)
+    const expected = mode === 'native' || mode === 'terminal'
+    assert.equal((await res.json()).choices[0].message.content, expected ? 'Done\n[[routewise-png]]' : 'Done')
+    const get = (session='same', key=rw.token, scope=nonce) => fetch(rw.origin+'/v1/worker/image?session='+session,
+      {headers:{authorization:`Bearer ${key}`,'x-routewise-progress':scope}})
+    if (expected) {
+      assert.equal((await get('other')).status,404)
+      assert.equal((await get('same',other)).status,404)
+      assert.equal((await get('same','invalid')).status,401)
+      assert.equal((await get('same',rw.token,'a'.repeat(64))).status,404)
+      const results = await Promise.all([get(),get()])
+      assert.deepEqual(results.map(r=>r.status).sort(),[200,404])
+      const ok = results.find(r=>r.ok)
+      assert.equal(ok.headers.get('content-type'),'image/png')
+      assert.equal(ok.headers.get('cache-control'),'no-store')
+      assert.deepEqual(Buffer.from(await ok.arrayBuffer()),png)
+    }
+    assert.equal((await get()).status,404)
+  }
+})
+
 test('ACP dashboard persists policy and gates bridge traffic', async t => {
   const mock = await startMock()
   t.after(() => mock.server.close())

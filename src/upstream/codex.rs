@@ -141,6 +141,7 @@ impl Server {
             completed: None,
             tool_calls: Vec::new(),
             answer: Answer::default(),
+            image: None,
             saw_text: false,
             saw_possible_execution: false,
         };
@@ -255,6 +256,9 @@ impl Server {
                 }
                 "item/started" => live_events::codex(sid, &method, params),
                 "item/completed" => {
+                    if params["turnId"] == turn_id {
+                        crate::api::client_progress::image::observe(&mut out.image, &params["item"]);
+                    }
                     out.answer.consider(&params["item"]);
                     live_events::codex(sid, &method, params);
                 }
@@ -355,6 +359,7 @@ fn codex_progress(method: &str, params: &Value) -> bool {
 }
 
 struct TurnResult {
+    image: Option<String>,
     completed: Option<Value>,
     tool_calls: Vec<Value>,
     answer: Answer,
@@ -556,7 +561,7 @@ fn attempt(body: &Value, model: &str, sid: &str, exact: bool, seconds: Option<u6
         .ok_or_else(|| Failure::new("KeyError", Kind::Other, "'turn'"))?;
     // Use the acknowledged start: turn/started can arrive before the RPC response.
     live_events::codex(sid, "turn_start", json!({}));
-    let reply = finish_turn(&mut server, sid, turn_id, selected_model.clone(), clock)
+    let reply = finish_turn(&mut server, sid, &thread_id, turn_id, selected_model.clone(), clock)
         .map_err(|mut f| { f.actual_model = selected_model.as_str().map(str::to_owned); f });
     live_events::codex(sid, if reply.is_ok() { "done" } else { "error" }, json!({}));
     reply
@@ -565,6 +570,7 @@ fn attempt(body: &Value, model: &str, sid: &str, exact: bool, seconds: Option<u6
 fn finish_turn(
     server: &mut Server,
     sid: &str,
+    thread_id: &Value,
     turn_id: &str,
     selected_model: Value,
     clock: Option<crate::upstream::inference::Clock>,
@@ -593,6 +599,7 @@ fn finish_turn(
                 result.saw_possible_execution |= !nonexecuting_item(item);
                 result.saw_text |= item["type"] == "agentMessage" && nonempty_text(&item["text"]);
                 result.answer.consider(item);
+                crate::api::client_progress::image::observe(&mut result.image, item);
                 if item["type"] == "toolCall" && item["toolCallType"] == "function" {
                     calls.push(item.clone());
                 }
@@ -600,6 +607,11 @@ fn finish_turn(
             calls
         }
     };
+    if tool_calls.is_empty() && result.tool_calls.is_empty() && completed["turn"]["status"] == "completed" {
+        if let (Some(thread), Some(path)) = (thread_id.as_str(), result.image.as_deref()) {
+            crate::api::client_progress::image::publish(thread, path, &mut result.answer.text);
+        }
+    }
     if result.answer.text.is_empty() && tool_calls.is_empty() {
         let turn = &completed["turn"];
         let clean = turn["status"] == "completed" && turn["items"].is_array()

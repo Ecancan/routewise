@@ -506,7 +506,7 @@ fn do_get(app: &App, req: &Req, sink: &Sink) {
     if !management::local_request(app, req) {
         return sink.error(403, "loopback host required");
     }
-    if req.route() == "/v1/worker/live" {
+    if matches!(req.route(), "/v1/worker/live" | "/v1/worker/image") {
         return crate::api::client_progress::get(app, req, sink);
     }
     if req.path.starts_with("/api/") && management::get(app, req, sink) {
